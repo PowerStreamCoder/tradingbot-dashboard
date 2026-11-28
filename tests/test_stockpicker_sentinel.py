@@ -293,12 +293,20 @@ def test_sentinel_persists_to_firestore(mock_score, mock_hydrate):
     summary = audit_in_flight_positions(db=mock_db)
 
     assert summary["status"] == "success"
-    # Verify write to bots/bot_5
-    mock_bot_doc.set.assert_called_once()
-    saved_bot_payload = mock_bot_doc.set.call_args[0][0]
+    # Verify writes to bots/bot_5: telemetry plus the entry-score snapshot feed.
+    assert mock_bot_doc.set.call_count == 2
+    saved_bot_payload = next(
+        args[0] for args, _ in mock_bot_doc.set.call_args_list
+        if "thesis_telemetry" in args[0]
+    )
     assert saved_bot_payload["client_id"] == 5
     assert saved_bot_payload["symbol"] == "KTOS"
     assert "thesis_telemetry" in saved_bot_payload
+    snapshot_payload = next(
+        args[0] for args, _ in mock_bot_doc.set.call_args_list
+        if "sentinel_score_snapshot" in args[0]
+    )
+    assert snapshot_payload["sentinel_score_snapshot"]["score"] == 85.0
 
 
 @patch("stockpicker.sentinel._hydrate_active_positions")
