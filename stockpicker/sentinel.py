@@ -167,6 +167,7 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
         # instead of scoring against a fabricated baseline (the old 75.0) we
         # skip the position and surface it for the operator.
         if entry_score is None:
+            _publish_fresh_score_snapshot(db, client_id, symbol, now_iso)
             summary["degraded"].append({
                 "symbol": symbol,
                 "reason": "no initial_score on record - ΔS baseline unknown",
@@ -176,6 +177,7 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
         try:
             entry_score = float(entry_score)
         except (TypeError, ValueError):
+            _publish_fresh_score_snapshot(db, client_id, symbol, now_iso)
             summary["degraded"].append({
                 "symbol": symbol,
                 "reason": f"entry_score {entry_score!r} is not numeric - ΔS baseline unknown",
@@ -183,6 +185,7 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
             logger.warning(f"[SENTINEL] Skipping {symbol}: unparseable entry score")
             continue
         if not _is_valid_sentinel_score(entry_score):
+            _publish_fresh_score_snapshot(db, client_id, symbol, now_iso)
             summary["degraded"].append({
                 "symbol": symbol,
                 "reason": f"entry_score {entry_score!r} outside baseline-50 0-100 invariant",
@@ -211,6 +214,10 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
             })
             logger.warning(f"[SENTINEL] Skipping {symbol}: fresh score violates score invariant")
             continue
+
+        # Refresh the entry-baseline source on every audit. The bot only freezes
+        # it at the moment a new position opens.
+        _persist_score_snapshot(db, client_id, symbol, today_score, now_iso)
 
         summary["positions_checked"] += 1
         delta_s = round(today_score - entry_score, 2)
@@ -314,6 +321,44 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
     logger.info(f"[SENTINEL] Audit complete: checked {summary['positions_checked']} positions, "
                 f"actions: {summary['actions_summary']}")
     return summary
+
+
+def _persist_score_snapshot(db, client_id: Any, symbol: str, score: Any,
+                            now_iso: str) -> None:
+    """Publish today's dashboard score to the bot document for entry-time capture.
+
+    The bot freezes this value as `initial_score` when it opens a position, so
+    S_entry and S_today always come from the same scoring formula. A bot-local
+    CFS score is deliberately NOT used: it is a different 0–100 model and would
+    create a spurious ΔS even when the thesis has not moved.
+    """
+    if db is None or client_id is None or not symbol or not _is_valid_sentinel_score(score):
+        return
+    try:
+        db.collection("bots").document(f"bot_{client_id}").set({
+            "sentinel_score_snapshot": {
+                "symbol": symbol,
+                "score": float(score),
+                "evaluated_at": now_iso,
+                "source": "dashboard_stockpicker",
+            }
+        }, merge=True)
+    except Exception as e:
+        logger.warning(f"[SENTINEL] Failed to publish score snapshot for {symbol}: {e}")
+
+
+def _publish_fresh_score_snapshot(db, client_id: Any, symbol: str,
+                                  now_iso: str) -> None:
+    """Best-effort snapshot for a candidate that has no verified entry baseline."""
+    if db is None or client_id is None or not symbol:
+        return
+    try:
+        from stockpicker.core import compute_fundamental_score
+        score = float(compute_fundamental_score(symbol).get("score"))
+    except Exception as e:
+        logger.debug(f"[SENTINEL] No score snapshot available for {symbol}: {e}")
+        return
+    _persist_score_snapshot(db, client_id, symbol, score, now_iso)
 
 
 def _bot_key_client_id(bot_key: Any) -> Optional[int]:
@@ -493,6 +538,26 @@ def _hydrate_active_positions(db) -> List[Dict[str, Any]]:
                         positions.append(entry)
         except Exception as e:
             logger.warning(f"[SENTINEL] Could not read already_accepted from Firestore: {e}")
+
+    # Priority 3: an entry-time baseline captured by the bot itself. Only accept
+    # a dashboard-sourced score, so a bot-local CFS value can never be compared
+    # against the dashboard's S_today. An explicit config stamp still wins.
+    if db:
+        for pos in positions:
+            if pos.get("entry_score") is not None or pos.get("client_id") is None:
+                continue
+            try:
+                doc = db.collection("bots").document(f"bot_{pos['client_id']}").get()
+                data = doc.to_dict() or {}
+                score = data.get("initial_score")
+                if (data.get("initial_score_source") == "dashboard_stockpicker"
+                        and _is_valid_sentinel_score(score)):
+                    pos["entry_score"] = float(score)
+            except Exception as e:
+                logger.warning(
+                    f"[SENTINEL] Could not read captured initial_score for "
+                    f"{pos.get('symbol')}: {e}"
+                )
 
     return positions
 
