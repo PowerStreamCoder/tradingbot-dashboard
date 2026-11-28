@@ -20,7 +20,7 @@ import logging
 import math
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 UTC = timezone.utc
@@ -101,6 +101,8 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
             },
             "results": [],
             "degraded": [],
+            "unmapped": [],
+            "suppressed_advisories": [],
         }
 
     summary = {
@@ -118,6 +120,8 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
         },
         "results": [],
         "degraded": [],
+        "unmapped": [],
+        "suppressed_advisories": [],
     }
 
     # 1. Hydrate active bot positions
@@ -132,6 +136,21 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
     for pos in active_positions:
         symbol = pos.get("symbol", "").upper().strip()
         client_id = pos.get("client_id")
+        if client_id is None:
+            # No bots/bot_{client_id} document can be written for this symbol,
+            # so it is visible in stock_picks/current but cannot drive a bot.
+            summary["unmapped"].append({
+                "symbol": symbol,
+                "reason": "no client_id - no bot document for telemetry consumption",
+            })
+            logger.warning(
+                f"[SENTINEL] {symbol} has no bot client_id; telemetry will be "
+                "mirrored but cannot drive a bot action."
+            )
+        # Open-position state gates Tier-2 advisories only. Tier-1 posture is a
+        # legitimate pre-market instruction for the coming session even when the
+        # bot is flat (bots open positions after the 09:30 ET open).
+        has_open_position = bool(pos.get("has_open_position", False))
         bot_id = pos.get("bot_id") or f"{symbol.lower()}_sma"
         # Canonical mode vocabulary is INCOME / TOTAL_RETURN (agent_orchestration_spec
         # §1). "GROWTH" was a third, non-authoritative term and made Track-2
@@ -237,6 +256,26 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
             except Exception as e:
                 logger.warning(f"[SENTINEL] Options suitability check failed for {symbol}: {e}")
 
+        # Tier-2 actions tell the operator to exit/harvest an existing holding.
+        # With no open position (the normal 08:30 ET pre-market state) there is
+        # nothing to act on, so do not deliver them to the bot. The finding is
+        # still counted, mirrored into stock_picks/current and surfaced in the
+        # summary. Tier-1 posture instructions are still delivered: they apply
+        # to the position the bot opens later in the session.
+        suppressed_advisory = None
+        if (action in ("THESIS_INVALIDATION_EXIT", "EARLY_CALL_HARVEST")
+                and not has_open_position):
+            suppressed_advisory = action
+            summary["suppressed_advisories"].append({
+                "symbol": symbol,
+                "action": action,
+                "reason": "no open position in bot_overview/current at audit time",
+            })
+            flags.append("Advisory suppressed: no open position detected")
+            logger.info(
+                f"[SENTINEL] Suppressed {action} advisory for {symbol}: bot is flat"
+            )
+
         # Update summary counters
         summary["actions_summary"][action] = summary["actions_summary"].get(action, 0) + 1
 
@@ -249,6 +288,8 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
             "invalidation_flags": flags,
             "action_instruction": action,
             "recommended_stop_tightening": recommended_stop_tightening,
+            "has_open_position": has_open_position,
+            "suppressed_advisory": suppressed_advisory,
         }
 
         pos_result = {
@@ -261,7 +302,9 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
         summary["results"].append(pos_result)
 
         # 5a. Persist per-bot telemetry (independent documents - no race).
-        if db:
+        # Suppressed advisories are deliberately not written to the bot: writing
+        # them would trigger the operator notification path for a flat bot.
+        if db and not suppressed_advisory:
             _persist_bot_telemetry(db, pos_result)
 
     # 5b. Mirror all telemetry into stock_picks/current with a single write.
@@ -273,10 +316,116 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
     return summary
 
 
+def _bot_key_client_id(bot_key: Any) -> Optional[int]:
+    """Extract a numeric client_id from a `bot_overview/current` key like `bot8`."""
+    text = str(bot_key or "")
+    if not text.lower().startswith("bot"):
+        return None
+    suffix = text[3:]
+    return int(suffix) if suffix.isdigit() else None
+
+
+def _info_has_open_position(info: Dict[str, Any]) -> bool:
+    """Apply the dashboard flatness-gate rules to one bot_overview/current entry.
+
+    Mirrors the checks used by the profile-switch safety gate in `main.py`: a
+    non-zero share/quantity, a positive entry price, or an open short option
+    counts as a live position. Stale bucket shells (entryPrice None, quantity 0)
+    do not.
+    """
+    for key in ("shares", "quantity"):
+        try:
+            if abs(float(info.get(key) or 0.0)) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    for key, bucket in info.items():
+        if not str(key).startswith("bucket") or not isinstance(bucket, dict):
+            continue
+        for qty_key in ("shares", "quantity"):
+            try:
+                if abs(float(bucket.get(qty_key) or 0.0)) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        entry = bucket.get("entryPrice") or bucket.get("entry_price")
+        try:
+            if entry is not None and float(entry) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        if bucket.get("optionSold") is True or bucket.get("option_sold") is True:
+            return True
+        if str(bucket.get("optionState") or bucket.get("option_state") or "").upper() in (
+            "OPEN", "CLOSING", "RECONCILE_FAILED", "UNRECOVERABLE"
+        ):
+            return True
+        for contracts_key in ("optionContracts", "option_contracts"):
+            try:
+                if float(bucket.get(contracts_key) or 0.0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return False
+
+
+def _load_position_snapshot(db) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """Read `bot_overview/current` once for open-position state and symbol→client_id.
+
+    Returns ``(state_by_symbol, client_id_by_symbol)``. A Firestore failure is
+    non-fatal: the caller falls back to "no open position" and logs a warning.
+    """
+    state_by_symbol: Dict[str, Dict[str, Any]] = {}
+    client_id_by_symbol: Dict[str, int] = {}
+    if db is None:
+        return state_by_symbol, client_id_by_symbol
+    try:
+        doc = db.collection("bot_overview").document("current").get()
+        data = (doc.to_dict() or {}).get("data") or {}
+        if not isinstance(data, dict):
+            return state_by_symbol, client_id_by_symbol
+        for bot_key, info in data.items():
+            if not isinstance(info, dict):
+                continue
+            symbol = str(info.get("symbol") or "").upper().strip()
+            client_id = _bot_key_client_id(bot_key)
+            if symbol and client_id is not None:
+                client_id_by_symbol.setdefault(symbol, client_id)
+            if not symbol:
+                continue
+            has_open = _info_has_open_position(info)
+            previous = state_by_symbol.get(symbol) or {}
+            state_by_symbol[symbol] = {
+                "has_open_position": bool(has_open or previous.get("has_open_position")),
+                "source": "bot_overview/current",
+            }
+    except Exception as e:
+        logger.warning(f"[SENTINEL] Could not read bot_overview/current position snapshot: {e}")
+    return state_by_symbol, client_id_by_symbol
+
+
 def _hydrate_active_positions(db) -> List[Dict[str, Any]]:
-    """Load active bot positions from bots.json and/or Firestore."""
+    """Load bot candidates from bots.json and/or Firestore, enriched with live state.
+
+    Configured bots with `enabled: false` are skipped — a disabled bot cannot
+    consume telemetry, so auditing it would only create stale advisories.
+    Open-position state comes from the canonical `bot_overview/current` snapshot
+    and is used downstream to decide whether a Tier-2 advisory is applicable.
+    """
     positions = []
     seen_symbols = set()
+    state_by_symbol, client_id_by_symbol = _load_position_snapshot(db)
+
+    def _base_fields(sym: str, client_id: Any) -> Dict[str, Any]:
+        state = state_by_symbol.get(sym) or {}
+        return {
+            "symbol": sym,
+            "client_id": (client_id if client_id is not None
+                          else client_id_by_symbol.get(sym)),
+            "has_open_position": bool(state.get("has_open_position", False)),
+            "position_source": state.get("source", "unavailable"),
+        }
 
     # Priority 1: Check bots.json config
     bots_config_path = _find_bots_config()
@@ -285,32 +434,55 @@ def _hydrate_active_positions(db) -> List[Dict[str, Any]]:
             with open(bots_config_path, "r") as f:
                 cfg = json.load(f)
             for b in cfg.get("bots", []):
-                sym = b.get("symbol", "").upper().strip()
+                if not isinstance(b, dict):
+                    continue
+                enabled = b.get("enabled", True)
+                if enabled is False or str(enabled).strip().lower() in ("false", "0", "no"):
+                    logger.info(
+                        f"[SENTINEL] Skipping disabled bot {b.get('name') or b.get('symbol')}"
+                    )
+                    continue
+                sym = str(b.get("symbol") or "").upper().strip()
                 if sym and sym not in seen_symbols:
                     seen_symbols.add(sym)
-                    positions.append({
-                        "symbol": sym,
-                        "client_id": b.get("client_id"),
+                    entry = _base_fields(sym, b.get("client_id"))
+                    entry.update({
                         "bot_id": b.get("name"),
                         "strategy_track": b.get("strategy_track"),
                         "entry_score": b.get("initial_score"),
                     })
+                    positions.append(entry)
         except Exception as e:
             logger.warning(f"[SENTINEL] Could not read bots config at {bots_config_path}: {e}")
 
-    # Priority 2: Augment from Firestore stock_picks/current already_accepted
+    # Priority 2: Augment from Firestore stock_picks/current already_accepted.
+    # Index all records first so a PROVISIONED record's client_id can be reused
+    # for a symbol whose first accepted record predates provisioning.
     if db:
         try:
             doc = db.collection("stock_picks").document("current").get()
             if doc.exists:
                 data = doc.to_dict() or {}
-                for acc in data.get("already_accepted", []):
-                    sym = (acc.get("symbol") or acc.get("ticker") or "").upper().strip()
-                    if sym and sym not in seen_symbols:
+                accepted = data.get("already_accepted", [])
+                if isinstance(accepted, list):
+                    best_by_symbol: Dict[str, Dict[str, Any]] = {}
+                    for acc in accepted:
+                        if not isinstance(acc, dict):
+                            continue
+                        sym = str(acc.get("symbol") or acc.get("ticker") or "").upper().strip()
+                        if not sym:
+                            continue
+                        current = best_by_symbol.get(sym)
+                        if current is None or (
+                            acc.get("client_id") is not None and current.get("client_id") is None
+                        ):
+                            best_by_symbol[sym] = acc
+                    for sym, acc in best_by_symbol.items():
+                        if sym in seen_symbols:
+                            continue
                         seen_symbols.add(sym)
-                        positions.append({
-                            "symbol": sym,
-                            "client_id": acc.get("client_id"),
+                        entry = _base_fields(sym, acc.get("client_id"))
+                        entry.update({
                             "bot_id": acc.get("bot_id"),
                             "strategy_track": acc.get("strategy_track") or acc.get("track"),
                             "entry_score": (acc.get("initial_score")
@@ -318,6 +490,7 @@ def _hydrate_active_positions(db) -> List[Dict[str, Any]]:
                                             or acc.get("fundamental_score")
                                             or acc.get("score")),
                         })
+                        positions.append(entry)
         except Exception as e:
             logger.warning(f"[SENTINEL] Could not read already_accepted from Firestore: {e}")
 
@@ -384,6 +557,8 @@ def _persist_current_telemetry(db, pos_results: List[Dict[str, Any]]):
                 "thesis_state": telemetry.get("thesis_state"),
                 "action_instruction": telemetry.get("action_instruction"),
                 "last_sentinel_audit": telemetry.get("last_evaluated"),
+                "has_open_position": telemetry.get("has_open_position"),
+                "suppressed_advisory": telemetry.get("suppressed_advisory"),
             }
 
         if not updates_by_symbol:
