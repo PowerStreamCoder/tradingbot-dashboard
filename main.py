@@ -3633,6 +3633,43 @@ async def proxy_fleet_status():
 #  Learning Candidates API Routes (Adaptive Learning System)
 # ============================================================================
 
+def _is_resolved_auditor_observation(finding: Dict[str, Any]) -> bool:
+    """True for auditor findings that are already closed in the ops queue.
+
+    The Trade Log Auditor keeps every finding — including resolved ones — in
+    ``audit_findings``, which is surfaced by ``/audit-review``. A resolved finding
+    has no strategy change left to approve, so it must not be re-reviewed as a
+    learning candidate. Earlier nightly runs folded some of them into
+    ``learning_candidates``; detect those legacy rows by the auditor evidence
+    status or the ``[RESOLVED]`` title prefix and hide them here rather than
+    deleting them, so the audit trail stays intact.
+    """
+    evidence = finding.get("evidence") or {}
+    if not isinstance(evidence, dict):
+        return False
+    from_auditor = (
+        str(evidence.get("source") or "").lower() == "trade_log_auditor"
+        or str(finding.get("source_agent") or "").lower() == "trade_log_auditor"
+        # Both auditor producers (learning_engine digest and classifier) prefix
+        # their finding IDs with `audit_`; legacy rows may lack source metadata.
+        or str(finding.get("finding_id") or "").startswith("audit_")
+    )
+    if not from_auditor:
+        return False
+    status = str(evidence.get("status") or "").lower()
+    title = str(finding.get("title") or "")
+    return status == "resolved" or title.startswith("[RESOLVED]")
+
+
+#: Terminal-but-retained states for learning candidates. Records are never deleted.
+LEARNING_ARCHIVED_STATUSES = {"archived", "expired"}
+# ``pending_review`` is accepted as a *restore* decision so retained records can be
+# returned to the active queue without deleting or recreating the document.
+LEARNING_DECISIONS = {
+    "approved", "modified", "rejected", "archived", "expired", "pending_review",
+}
+
+
 @app.get("/learning-review", response_class=HTMLResponse)
 async def learning_review_page():
     """Serve the learning review dashboard page."""
@@ -3644,9 +3681,15 @@ async def learning_review_page():
 
 
 @app.get("/api/learning-candidates")
-async def get_learning_candidates(response: Response = None):
+async def get_learning_candidates(status: Optional[str] = None,
+                                  response: Response = None):
     """
-    Get all learning candidates from Firestore.
+    Get learning candidates from Firestore, excluding auditor findings that are
+    already resolved in ``audit_findings`` (review them at ``/audit-review``).
+
+    By default `archived`/`expired` candidates are hidden. Pass ``status`` as
+    ``archived``, ``expired``, ``pending_review`` or ``all`` to inspect retained
+    history without deleting any records.
 
     Returns:
         {
@@ -3674,9 +3717,20 @@ async def get_learning_candidates(response: Response = None):
         # Get all documents
         docs = findings_ref.stream()
         findings = []
+        suppressed_resolved = 0
+        status_filter = (status or "").strip().lower()
 
         for doc in docs:
-            data = doc.to_dict()
+            data = doc.to_dict() or {}
+            if _is_resolved_auditor_observation(data):
+                suppressed_resolved += 1
+                continue
+            doc_status = str(data.get("status") or "pending_review")
+            if not status_filter:
+                if doc_status in LEARNING_ARCHIVED_STATUSES:
+                    continue
+            elif status_filter != "all" and doc_status != status_filter:
+                continue
             findings.append(data)
 
         # Sort by priority (high -> medium -> low) then by created date
@@ -3689,7 +3743,11 @@ async def get_learning_candidates(response: Response = None):
         if response:
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
 
-        return {"findings": findings}
+        return {
+            "findings": findings,
+            "status_filter": status_filter or "active",
+            "suppressed_resolved_auditor_observations": suppressed_resolved,
+        }
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch learning candidates: {str(e)}")
@@ -3698,7 +3756,9 @@ async def get_learning_candidates(response: Response = None):
 class LearningDecision(BaseModel):
     """Request model for learning candidate decision."""
     finding_id: str
-    decision: str  # "approved" | "modified" | "rejected"
+    # "approved" | "modified" | "rejected" | "archived" | "expired"
+    # | "pending_review" (restore a retained record to the active queue)
+    decision: str
     user_notes: Optional[str] = ""
 
 
@@ -3713,6 +3773,13 @@ async def handle_learning_decision(decision: LearningDecision):
     Returns:
         {"status": "success", "message": "Finding approved"}
     """
+    if decision.decision not in LEARNING_DECISIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported decision: {decision.decision}. "
+                   f"Expected one of {sorted(LEARNING_DECISIONS)}",
+        )
+
     try:
         db = firestore.Client()
         doc_ref = db.collection("learning_candidates").document(decision.finding_id)
@@ -3722,12 +3789,18 @@ async def handle_learning_decision(decision: LearningDecision):
         if not doc.exists:
             raise HTTPException(status_code=404, detail="Finding not found")
 
-        # Update status
+        # Retained states: archived/expired keep the record in Firestore but remove
+        # it from the active review queue (the list/stats endpoints filter it out).
+        now = datetime.now().isoformat()
         update_data = {
             "status": decision.decision,
             "user_notes": decision.user_notes,
-            f"{decision.decision}_at": datetime.now().isoformat()
+            f"{decision.decision}_at": now,
+            "decided_at": now,
         }
+        if decision.decision == "pending_review":
+            # Restore: the original decision timestamps are audit history, keep them.
+            update_data["restored_at"] = now
 
         doc_ref.update(update_data)
 
@@ -3760,6 +3833,8 @@ async def get_learning_stats(response: Response = None):
             "total_pending": 5,
             "total_approved": 10,
             "total_rejected": 3,
+            "total_archived": 1,
+            "total_expired": 2,
             "by_priority": {"high": 2, "medium": 3, "low": 0},
             "by_type": {"eliminate": 3, "amplify": 1, "new_rule": 1,
                         "config_change": 0, "observation": 0},
@@ -3775,6 +3850,8 @@ async def get_learning_stats(response: Response = None):
             "total_pending": 0,
             "total_approved": 0,
             "total_rejected": 0,
+            "total_archived": 0,
+            "total_expired": 0,
             "by_priority": {"high": 0, "medium": 0, "low": 0},
             "by_type": {"eliminate": 0, "amplify": 0, "new_rule": 0,
                         "config_change": 0, "observation": 0},
@@ -3782,8 +3859,17 @@ async def get_learning_stats(response: Response = None):
         }
 
         for doc in docs:
-            data = doc.to_dict()
-            status = data.get("status", "pending_review")
+            data = doc.to_dict() or {}
+            if _is_resolved_auditor_observation(data):
+                # Closed auditor findings belong to /audit-review, not to the
+                # learning queue (#269 stats must match the /learning-review list).
+                continue
+            status = str(data.get("status") or "pending_review")
+            if status in LEARNING_ARCHIVED_STATUSES:
+                # Retained history: counted separately, excluded from the active
+                # queue breakdown so stats agree with the default list view.
+                stats[f"total_{status}"] += 1
+                continue
 
             if status == "pending_review":
                 stats["total_pending"] += 1
