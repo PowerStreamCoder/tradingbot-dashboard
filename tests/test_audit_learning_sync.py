@@ -1,0 +1,157 @@
+"""Audit decisions must propagate to derived learning rows immediately."""
+
+import datetime
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+import main
+
+
+class _Doc:
+    def __init__(self, data, reference, exists=True):
+        self._data = data
+        self.reference = reference
+        self.exists = exists
+
+    def to_dict(self):
+        return dict(self._data)
+
+
+class _Ref:
+    def __init__(self, data, exists=True):
+        self._data = data
+        self._exists = exists
+
+    def get(self):
+        return _Doc(self._data, self, exists=self._exists)
+
+    def update(self, patch_data):
+        self._data.update(patch_data)
+        self._exists = True
+
+    def set(self, payload, **kwargs):
+        self._data.clear()
+        self._data.update(payload)
+        self._exists = True
+
+
+class _Collection:
+    def __init__(self, docs=None):
+        self._docs = {
+            key: value if isinstance(value, _Ref) else _Ref(dict(value or {}))
+            for key, value in (docs or {}).items()
+        }
+
+    def document(self, doc_id=None):
+        return self._docs.setdefault(doc_id, _Ref({}, exists=False))
+
+    def stream(self):
+        return [_Doc(ref._data, ref, exists=ref._exists) for ref in self._docs.values()]
+
+
+class _DB:
+    def __init__(self, findings=None, candidates=None):
+        self._collections = {
+            "audit_findings": _Collection(findings or {}),
+            "learning_candidates": _Collection(candidates or {}),
+        }
+
+    def collection(self, name):
+        return self._collections.setdefault(name, _Collection())
+
+    def candidates(self):
+        return {key: ref._data for key, ref in self._collections["learning_candidates"]._docs.items()}
+
+
+@pytest.fixture
+def auth_client():
+    session_id = "auditsync-session"
+    main.authenticated_sessions[session_id] = (
+        datetime.datetime.now() + datetime.timedelta(hours=2)
+    )
+    client = TestClient(main.app)
+    client.cookies.set("dashboard_session", session_id)
+    yield client
+    main.authenticated_sessions.pop(session_id, None)
+
+
+def _candidate():
+    return {
+        "finding_id": "audit_k1",
+        "status": "pending_review",
+        "title": "[RESOLVED] stale auditor observation",
+        "evidence": {"source": "trade_log_auditor", "dedup_key": "k1", "status": "resolved"},
+    }
+
+
+def test_resolve_then_reopen_syncs_learning_row_immediately():
+    db = _DB(candidates={"audit_k1": _candidate()})
+    now = "2026-11-28T18:00:00+00:00"
+
+    count = main._sync_learning_rows_for_audit_decision(
+        db, "k1", "resolve", "resolved", "verified", now
+    )
+    assert count == 1
+    row = db.candidates()["audit_k1"]
+    assert row["suppressed_by_audit"] is True
+    assert row["suppressed_reason"] == "verified"
+    assert row["evidence"]["status"] == "resolved"
+    assert row["title"] == "stale auditor observation"
+    assert main._is_resolved_auditor_observation(row) is True
+
+    reopened = "2026-11-28T19:00:00+00:00"
+    assert main._sync_learning_rows_for_audit_decision(
+        db, "k1", "reopen", "recurring", "recurred", reopened
+    ) == 1
+    assert row["suppressed_by_audit"] is False
+    assert row["restored_at"] == reopened
+    assert row["evidence"]["status"] == "recurring"
+    assert main._is_resolved_auditor_observation(row) is False
+
+
+def test_audit_decision_endpoint_reports_mirrored_rows(auth_client, monkeypatch):
+    db = _DB(
+        findings={"k1": {"key": "k1", "status": "open"}},
+        candidates={"audit_k1": _candidate()},
+    )
+    monkeypatch.setattr(main.dashboard_data, "db", db, raising=False)
+
+    res = auth_client.post(
+        "/api/audit/findings/k1/status",
+        json={"decision": "resolve", "reason": "verified fixed"},
+    )
+
+    assert res.status_code == 200, res.text
+    assert res.json()["learning_rows_synced"] == 1
+    assert db.candidates()["audit_k1"]["suppressed_by_audit"] is True
+
+
+def test_stats_counts_modified_and_all_writer_priorities(auth_client):
+    db = _DB(candidates={
+        "m1": {"status": "modified", "priority": "high"},
+        "c1": {"status": "pending_review", "priority": "critical"},
+        "o1": {"status": "pending_review", "priority": "opportunity"},
+    })
+    with patch("main.firestore.Client", return_value=db):
+        res = auth_client.get("/api/learning-candidates/stats")
+
+    assert res.status_code == 200, res.text
+    stats = res.json()
+    assert stats["total_modified"] == 1
+    assert stats["by_priority"]["critical"] == 1
+    assert stats["by_priority"]["opportunity"] == 1
+
+
+def test_learning_decision_timestamp_is_offset_aware_utc(auth_client):
+    db = _DB(candidates={"F1": {"status": "pending_review", "finding_id": "F1"}})
+    with patch("main.firestore.Client", return_value=db):
+        res = auth_client.post(
+            "/api/learning-candidates/decision",
+            json={"finding_id": "F1", "decision": "archived", "user_notes": "stale"},
+        )
+
+    assert res.status_code == 200, res.text
+    decided_at = db.candidates()["F1"]["decided_at"]
+    assert decided_at.endswith("+00:00")

@@ -837,8 +837,8 @@ async def check_access_code(request: Request, call_next):
         request.url.path.startswith("/api/bot-params") or  # Allow bot parameter inspection
         request.url.path.startswith("/api/historical-bars/") or  # Allow historical bars for charts
         request.url.path == "/api/logs" or  # Allow logs API for frontend
-        request.url.path == "/api/learning-candidates" or  # Allow learning candidate LISTING (GET); decisions are POST and require auth
-        request.url.path == "/api/learning-candidates/stats" or  # Allow learning stats (GET)
+        (request.method == "GET" and request.url.path == "/api/learning-candidates") or  # LISTING only; decisions POST require auth
+        (request.method == "GET" and request.url.path == "/api/learning-candidates/stats") or  # read-only stats
         request.url.path.startswith("/api/option-events/") or  # Allow option events API for modal
         request.url.path == "/api/bot-control/current-profile" or  # Allow read-only profile inspection
         request.url.path.startswith("/api/bot-control/verify-flatness/") or  # Allow read-only flatness inspection
@@ -3656,9 +3656,72 @@ def _is_resolved_auditor_observation(finding: Dict[str, Any]) -> bool:
     )
     if not from_auditor:
         return False
+    # /audit-review mirrors resolve/dismiss/reopen onto derived learning rows as
+    # explicit markers. A newer operator restore wins over an older suppression.
+    suppressed_at = str(finding.get("suppressed_at") or "")
+    restored_at = str(finding.get("restored_at") or "")
+    if finding.get("suppressed_by_audit") and restored_at <= suppressed_at:
+        return True
+
     status = str(evidence.get("status") or "").lower()
     title = str(finding.get("title") or "")
-    return status == "resolved" or title.startswith("[RESOLVED]")
+    return status in ("resolved", "dismissed") or title.startswith(
+        ("[RESOLVED]", "[DISMISSED]")
+    )
+
+
+def _sync_learning_rows_for_audit_decision(
+    db, key: str, decision_name: str, target: str, reason: str, now: str
+) -> int:
+    """Mirror an /audit-review decision onto every derived learning candidate.
+
+    Both auditor producers stamp ``evidence.dedup_key`` with the audit finding's
+    key, so one query catches the nightly digest rows and the classifier's
+    deterministically-id'd proposals. Without this, a find resolved in
+    ``/audit-review`` stays active in Learning & Analysis until a later digest
+    happens to republish it — and a reopen stays hidden until the same happens.
+    """
+    try:
+        query = db.collection("learning_candidates").where(
+            filter=firestore.FieldFilter("evidence.dedup_key", "==", key)
+        )
+        docs = query.stream()
+    except Exception:
+        # Restricted clients and test doubles may not support field queries;
+        # filtering a full stream is slower but still safe (never a wrong row).
+        docs = db.collection("learning_candidates").stream()
+    updated = 0
+    for doc in docs:
+        data = doc.to_dict() or {}
+        evidence_key = (data.get("evidence") or {}).get("dedup_key") if isinstance(
+            data.get("evidence"), dict
+        ) else None
+        if str(evidence_key or "") != key:
+            continue
+        patch: Dict[str, Any] = {"audit_status": target, "suppressed_at": now}
+        reopened = decision_name == "reopen"
+        patch["suppressed_by_audit"] = not reopened
+        patch["suppressed_reason"] = "" if reopened else reason
+        if reopened:
+            patch["restored_at"] = now
+        evidence = data.get("evidence")
+        if isinstance(evidence, dict):
+            evidence = dict(evidence)
+            evidence["status"] = target
+            patch["evidence"] = evidence
+        title = str(data.get("title") or "")
+        for prefix in ("[RESOLVED] ", "[DISMISSED] "):
+            if title.startswith(prefix):
+                patch["title"] = title[len(prefix):]
+                break
+        try:
+            doc.reference.update(patch)
+            updated += 1
+        except Exception:
+            # The audit decision itself is authoritative; a mirror failure must
+            # not roll it back or hide the response from the operator.
+            pass
+    return updated
 
 
 #: Terminal-but-retained states for learning candidates. Records are never deleted.
@@ -3733,8 +3796,10 @@ async def get_learning_candidates(status: Optional[str] = None,
                 continue
             findings.append(data)
 
-        # Sort by priority (high -> medium -> low) then by created date
-        priority_order = {"high": 0, "medium": 1, "low": 2}
+        # Sort by priority (critical -> high -> medium -> low -> opportunity),
+        # then by created date. All values emitted by the writers are ranked.
+        priority_order = {"critical": 0, "high": 1, "medium": 2, "low": 3,
+                          "opportunity": 4}
         findings.sort(key=lambda x: (
             priority_order.get(x.get("priority", "low"), 3),
             str(x.get("created_at") or "")
@@ -3791,7 +3856,9 @@ async def handle_learning_decision(decision: LearningDecision):
 
         # Retained states: archived/expired keep the record in Firestore but remove
         # it from the active review queue (the list/stats endpoints filter it out).
-        now = datetime.now().isoformat()
+        # INV_OFFSET_AWARE_UTC: audit decisions use UTC too; naive local stamps
+        # could sort after a newer UTC suppression and hide a restored row.
+        now = datetime.now(timezone.utc).isoformat()
         update_data = {
             "status": decision.decision,
             "user_notes": decision.user_notes,
@@ -3799,8 +3866,12 @@ async def handle_learning_decision(decision: LearningDecision):
             "decided_at": now,
         }
         if decision.decision == "pending_review":
-            # Restore: the original decision timestamps are audit history, keep them.
+            # Restore: keep the original decision timestamps as audit history, but
+            # clear an audit-side suppression so the row is actually visible again.
             update_data["restored_at"] = now
+            if doc.to_dict().get("suppressed_by_audit"):
+                update_data["suppressed_by_audit"] = False
+                update_data["suppressed_reason"] = ""
 
         doc_ref.update(update_data)
 
@@ -3849,10 +3920,14 @@ async def get_learning_stats(response: Response = None):
         stats = {
             "total_pending": 0,
             "total_approved": 0,
+            "total_modified": 0,
             "total_rejected": 0,
             "total_archived": 0,
             "total_expired": 0,
-            "by_priority": {"high": 0, "medium": 0, "low": 0},
+            # Writers emit critical/opportunity as well; buckets must exist or
+            # those candidates vanish from the tiles even though they are listed.
+            "by_priority": {"critical": 0, "high": 0, "medium": 0, "low": 0,
+                            "opportunity": 0},
             "by_type": {"eliminate": 0, "amplify": 0, "new_rule": 0,
                         "config_change": 0, "observation": 0},
             "potential_savings": 0.0
@@ -3875,6 +3950,8 @@ async def get_learning_stats(response: Response = None):
                 stats["total_pending"] += 1
             elif status == "approved":
                 stats["total_approved"] += 1
+            elif status == "modified":
+                stats["total_modified"] += 1
             elif status == "rejected":
                 stats["total_rejected"] += 1
 
@@ -4345,10 +4422,17 @@ async def update_audit_finding_status(key: str, decision: AuditFindingDecision,
         if not doc.exists:
             raise HTTPException(status_code=404, detail=f"Audit finding '{key}' not found")
         doc_ref.update(update)
+        mirrored = _sync_learning_rows_for_audit_decision(
+            db, key, decision_name, target, reason, now
+        )
         updated = doc_ref.get().to_dict() or {}
         updated.setdefault("key", key)
         updated.update(update)
-        return {"status": "success", "finding": updated}
+        return {
+            "status": "success",
+            "finding": updated,
+            "learning_rows_synced": mirrored,
+        }
     except HTTPException:
         raise
     except Exception as e:

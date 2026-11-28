@@ -206,9 +206,11 @@ async function loadFindings() {
 function updateStats(findings) {
     const pendingList = findings.filter(f => f.status === 'pending_review');
     const pending = pendingList.length;
+    const critical = pendingList.filter(f => f.priority === 'critical').length;
     const high = pendingList.filter(f => f.priority === 'high').length;
     const med = pendingList.filter(f => f.priority === 'medium').length;
     const low = pendingList.filter(f => f.priority === 'low').length;
+    const opportunity = pendingList.filter(f => f.priority === 'opportunity').length;
 
     let potentialSavings = 0;
     // Match the /stats endpoint: retained (archived/expired/decided) rows are
@@ -223,12 +225,16 @@ function updateStats(findings) {
 
     const bAll = document.getElementById('badge-learning-all');
     if (bAll) bAll.textContent = pending;
+    const bCritical = document.getElementById('badge-learning-critical');
+    if (bCritical) bCritical.textContent = critical;
     const bHigh = document.getElementById('badge-learning-high');
     if (bHigh) bHigh.textContent = high;
     const bMed = document.getElementById('badge-learning-medium');
     if (bMed) bMed.textContent = med;
     const bLow = document.getElementById('badge-learning-low');
     if (bLow) bLow.textContent = low;
+    const bOpportunity = document.getElementById('badge-learning-opportunity');
+    if (bOpportunity) bOpportunity.textContent = opportunity;
 
     // Find most recent finding safely handling null/missing timestamps
     const validDates = findings
@@ -369,7 +375,7 @@ function renderFindings(findings) {
 
             <div class="actions" style="display: flex; gap: 10px; margin-top: 15px; flex-wrap: wrap;">
                 <button class="dash-btn dash-btn-success" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'approved')">
-                    ✓ Approve & Apply
+                    ✓ Acknowledge (record decision)
                 </button>
                 <button class="dash-btn dash-btn-secondary" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'modified')">
                     ✎ Request Modification
