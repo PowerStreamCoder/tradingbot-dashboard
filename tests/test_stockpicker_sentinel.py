@@ -299,3 +299,57 @@ def test_sentinel_persists_to_firestore(mock_score, mock_hydrate):
     assert saved_bot_payload["client_id"] == 5
     assert saved_bot_payload["symbol"] == "KTOS"
     assert "thesis_telemetry" in saved_bot_payload
+
+
+@patch("stockpicker.sentinel._hydrate_active_positions")
+def test_sentinel_degrades_out_of_range_entry_score(mock_hydrate):
+    """Bug #8: thresholds are only meaningful on the baseline-50 0-100 scale."""
+    mock_hydrate.return_value = [{
+        "symbol": "BADENTRY",
+        "client_id": 9,
+        "strategy_track": "TOTAL_RETURN",
+        "entry_score": 175.0,
+    }]
+
+    summary = audit_in_flight_positions(db=None)
+
+    assert summary["positions_checked"] == 0
+    assert summary["degraded"][0]["symbol"] == "BADENTRY"
+    assert "0-100 invariant" in summary["degraded"][0]["reason"]
+    assert summary["results"] == []
+
+
+@patch("stockpicker.core.compute_fundamental_score")
+@patch("stockpicker.sentinel._hydrate_active_positions")
+def test_sentinel_degrades_out_of_range_fresh_score(mock_hydrate, mock_score):
+    """Bug #8: NaN/Inf/out-of-range scores must never reach the 50/60 tiers."""
+    mock_hydrate.return_value = [{
+        "symbol": "BADFRESH",
+        "client_id": 10,
+        "strategy_track": "TOTAL_RETURN",
+        "entry_score": 70.0,
+    }]
+    mock_score.return_value = {"score": float("nan")}
+
+    summary = audit_in_flight_positions(db=None)
+
+    assert summary["positions_checked"] == 0
+    assert summary["degraded"][0]["symbol"] == "BADFRESH"
+    assert "0-100 invariant" in summary["degraded"][0]["reason"]
+    assert summary["results"] == []
+
+
+@patch("stockpicker.core.compute_fundamental_score")
+@patch("stockpicker.sentinel._hydrate_active_positions")
+def test_sentinel_defaults_to_canonical_total_return_track(mock_hydrate, mock_score):
+    """GROWTH is not a canonical mode; an unstamped bot defaults to TOTAL_RETURN."""
+    mock_hydrate.return_value = [{
+        "symbol": "NOTRACK",
+        "client_id": 11,
+        "entry_score": 70.0,
+    }]
+    mock_score.return_value = {"score": 70.0}
+
+    summary = audit_in_flight_positions(db=None)
+
+    assert summary["results"][0]["strategy_track"] == "TOTAL_RETURN"

@@ -89,6 +89,11 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 BOT_CONTROL_API_URL = os.environ.get("BOT_CONTROL_API_URL", "http://34.46.214.78:8080")
 BOT_CONTROL_API_KEY = os.environ.get("BOT_CONTROL_API_KEY", "")
 
+# Shared secret for the VM systemd timer that triggers the pre-market sentinel
+# audit (bots#214). Deliberately separate from BOT_CONTROL_API_KEY so the timer
+# cannot drive the general bot-control surface. Fail closed when unset.
+SENTINEL_AUDIT_TOKEN = os.environ.get("SENTINEL_AUDIT_TOKEN", "")
+
 
 def _bot_control_headers() -> Dict[str, str]:
     """Return headers for Bot Control API requests including API key if configured."""
@@ -154,6 +159,12 @@ def _as_naive_local(value) -> Optional[datetime]:
 # that an automated client with no session calls it.
 MACHINE_WRITE_PATHS = frozenset({
     "/api/logs/update",
+})
+
+# The VM timer has no browser session; it authenticates with X-Sentinel-Token,
+# validated inside the handler itself (see trigger_internal_sentinel_audit).
+SENTINEL_INTERNAL_PATHS = frozenset({
+    "/api/stock-picks/sentinel/audit/internal",
 })
 
 
@@ -371,7 +382,7 @@ def load_bot_configs():
                                         "script": "bots/UniversalSMABot.py",
                                         "strategy": p.get("strategy") or "sma_crossover",
                                         "enabled": True,
-                                        "strategy_track": p.get("strategy_track") or "GROWTH",
+                                        "strategy_track": p.get("strategy_track") or "TOTAL_RETURN",
                                         "initial_score": p.get("initial_score") or p.get("composite_score") or p.get("score"),
                                         "description": f"{sym} SMA 5/20 trader (provisioned via Stock Picker)"
                                     }
@@ -833,6 +844,7 @@ async def check_access_code(request: Request, call_next):
         request.url.path.startswith("/api/bot-control/verify-flatness/") or  # Allow read-only flatness inspection
         request.url.path.startswith("/api/verify-flatness/") or  # Allow read-only flatness inspection
         request.url.path in MACHINE_WRITE_PATHS or  # Allow bot-internal writes (see MACHINE_WRITE_PATHS)
+        request.url.path in SENTINEL_INTERNAL_PATHS or  # Token-checked in the handler (bots#214)
         (request.method in ("OPTIONS",))):  # Allow CORS preflight
         # Allow bot POST requests, health checks, logs, learning endpoints, option events, and bot control without authentication
         return await call_next(request)
@@ -4702,12 +4714,12 @@ async def accept_stock_pick(request: Request):
             # Stamp the fields the In-Flight Sentinel needs as its ΔS baseline
             # and Track-2 switch. UI-accepted leads store `composite_score`, not
             # `score`, so without this the sentinel saw no score and defaulted to
-            # a fabricated 75.0 baseline + always-GROWTH track.
+            # a fabricated 75.0 baseline + a non-canonical track vocabulary.
             if not target_candidate.get("strategy_track"):
                 target_candidate["strategy_track"] = (
                     target_candidate.get("track")
                     or (body.get("strategy_track") or "").upper()
-                    or "GROWTH"
+                    or "TOTAL_RETURN"
                 )
             if target_candidate.get("initial_score") is None:
                 target_candidate["initial_score"] = (
@@ -4828,7 +4840,7 @@ async def reject_stock_pick(request: Request):
 async def get_parameter_advice(
     request: Request,
     symbol: str,
-    strategy_track: str = "GROWTH",
+    strategy_track: str = "TOTAL_RETURN",
     capital_allocation: float = 10000.0,
     cc_mode: Optional[str] = None
 ):
@@ -4919,7 +4931,7 @@ async def provision_bot_from_pick(request: Request):
     if not symbol or not re.match(r"^[A-Z0-9.\-]{1,10}$", symbol):
         raise HTTPException(status_code=400, detail="Invalid ticker symbol")
 
-    strategy_track = (body.get("strategy_track") or "GROWTH").upper()
+    strategy_track = (body.get("strategy_track") or "TOTAL_RETURN").upper()
     capital_allocation = float(body.get("capital_allocation") or 10000.0)
     strategy = body.get("strategy", "sma_crossover")
     custom_params = body.get("custom_params") or {}
@@ -5454,6 +5466,33 @@ async def trigger_sentinel_audit(request: Request):
     except Exception as e:
         logger.exception("Error running sentinel audit")
         raise HTTPException(status_code=500, detail=f"Failed to run sentinel audit: {e}")
+
+
+@app.post("/api/stock-picks/sentinel/audit/internal")
+async def trigger_internal_sentinel_audit(request: Request):
+    """
+    Token-guarded trigger for the VM systemd timer (bots#214).
+
+    This route is exempt from the browser-session middleware because automated
+    clients have no session cookie; authentication is performed here with a
+    constant-time comparison against SENTINEL_AUDIT_TOKEN. 503 (not 401) when
+    the server has no token configured makes a misconfigured deployment visible
+    instead of indistinguishable from a bad credential.
+    """
+    supplied = request.headers.get("X-Sentinel-Token", "")
+    if not SENTINEL_AUDIT_TOKEN:
+        raise HTTPException(status_code=503, detail="Sentinel audit token not configured")
+    if not supplied or not hmac.compare_digest(supplied.strip(), SENTINEL_AUDIT_TOKEN.strip()):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    try:
+        from stockpicker.sentinel import audit_in_flight_positions
+        db = dashboard_data.db
+        summary = audit_in_flight_positions(db)
+        return {"status": "success", "sentinel_audit": summary}
+    except Exception as e:
+        logger.exception("Error running scheduled sentinel audit")
+        raise HTTPException(status_code=500, detail=f"Failed to run scheduled sentinel audit: {e}")
 
 
 @app.post("/api/stock-picks/sentinel/toggle")

@@ -409,7 +409,7 @@ def test_load_bot_configs_merges_provisioned_bots_from_firestore(tmp_path):
                 "symbol": "AFRM",
                 "client_id": 8,
                 "status": "PROVISIONED",
-                "strategy_track": "GROWTH",
+                "strategy_track": "TOTAL_RETURN",
                 "composite_score": 80.74,
                 "strategy": "sma_crossover"
             }
@@ -435,7 +435,7 @@ def test_load_bot_configs_merges_provisioned_bots_from_firestore(tmp_path):
         assert "AFRM" in bot_symbols
         afrm = next(b for b in cfg["bots"] if b["symbol"] == "AFRM")
         assert afrm["client_id"] == 8
-        assert afrm["strategy_track"] == "GROWTH"
+        assert afrm["strategy_track"] == "TOTAL_RETURN"
 
 
 def test_load_bot_parameters_falls_back_to_firestore(tmp_path):

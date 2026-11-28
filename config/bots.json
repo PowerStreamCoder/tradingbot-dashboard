@@ -8,6 +8,7 @@
       "strategy": "sma_crossover",
       "enabled": true,
       "profile": "paper",
+      "strategy_track": "INCOME",
       "description": "IWM SMA 5/20 crossover trader with tick execution"
     },
     {
@@ -18,6 +19,7 @@
       "strategy": "sma_crossover",
       "enabled": true,
       "profile": "paper",
+      "strategy_track": "TOTAL_RETURN",
       "description": "NVDA SMA 5/20 crossover trader with covered calls"
     },
     {
@@ -28,6 +30,7 @@
       "strategy": "sma_crossover",
       "enabled": true,
       "profile": "paper",
+      "strategy_track": "TOTAL_RETURN",
       "description": "MSFT total-return: SMA 5/20 long + covered-call overlay; tuned ATR-20 + min-edge entry gate (2y 1h eval, Sharpe 1.4, DD 8.6% vs B&H 35.5%)"
     },
     {
@@ -38,6 +41,7 @@
       "strategy": "sma_crossover",
       "enabled": true,
       "profile": "paper",
+      "strategy_track": "TOTAL_RETURN",
       "description": "CAT growth: SMA 5/20 directional long AND short (short path bug fixed), no covered calls"
     },
     {
@@ -48,6 +52,7 @@
       "strategy": "sma_crossover",
       "enabled": true,
       "profile": "paper",
+      "strategy_track": "INCOME",
       "description": "QQQ income: SMA 5/20 long base + covered-call premium harvest (INCOME mode, no rolls); .5k clears the 100-share contract floor"
     },
     {
@@ -58,9 +63,9 @@
       "strategy": "sma_crossover",
       "enabled": true,
       "profile": "paper",
-      "strategy_track": "GROWTH",
+      "strategy_track": "TOTAL_RETURN",
       "initial_score": 80.74,
-      "description": "AFRM growth: SMA 5/20 directional trader with covered calls disabled (GROWTH strategy, moderate risk)"
+      "description": "AFRM growth: SMA 5/20 directional trader with covered calls disabled (TOTAL_RETURN strategy, moderate risk)"
     }
   ],
   "defaults": {
