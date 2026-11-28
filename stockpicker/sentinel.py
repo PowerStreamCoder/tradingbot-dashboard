@@ -17,6 +17,7 @@ Implements Section 8 of the QUIVERQUANT_STOCKPICKER_ENHANCEMENT_DESIGN.md:
 
 import json
 import logging
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -38,6 +39,19 @@ SENTINEL_INVALIDATION_DELTA = -30.0   # ΔS <= -30      -> THESIS_INVALIDATION_E
 SENTINEL_MILD_DECAY_DELTA_LOW = -25.0  # ΔS within [-25, -10] -> TIGHTEN_STOPS
 SENTINEL_MILD_DECAY_DELTA_HIGH = -10.0
 SENTINEL_STOP_TIGHTENING_FACTOR = 0.5  # 50% tighter ATR floor on mild decay
+
+
+def _is_valid_sentinel_score(value: Any) -> bool:
+    """Guard the baseline-50 / 0–100 invariant from core.compute_fundamental_score.
+
+    The tier thresholds (50/60) are only meaningful on that scale. A malformed,
+    NaN/Inf, or out-of-range score must never produce an action instruction.
+    """
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(score) and 0.0 <= score <= 100.0
 
 
 def is_sentinel_enabled() -> bool:
@@ -119,7 +133,10 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
         symbol = pos.get("symbol", "").upper().strip()
         client_id = pos.get("client_id")
         bot_id = pos.get("bot_id") or f"{symbol.lower()}_sma"
-        strategy_track = (pos.get("strategy_track") or "GROWTH").upper()
+        # Canonical mode vocabulary is INCOME / TOTAL_RETURN (agent_orchestration_spec
+        # §1). "GROWTH" was a third, non-authoritative term and made Track-2
+        # protections unreachable for config bots; it must never be reintroduced.
+        strategy_track = (pos.get("strategy_track") or "TOTAL_RETURN").upper()
         entry_score = pos.get("entry_score")
         if entry_score is None:
             entry_score = pos.get("initial_score")
@@ -137,22 +154,46 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
             })
             logger.warning(f"[SENTINEL] Skipping {symbol}: entry score unknown; cannot compute ΔS")
             continue
-        entry_score = float(entry_score)
+        try:
+            entry_score = float(entry_score)
+        except (TypeError, ValueError):
+            summary["degraded"].append({
+                "symbol": symbol,
+                "reason": f"entry_score {entry_score!r} is not numeric - ΔS baseline unknown",
+            })
+            logger.warning(f"[SENTINEL] Skipping {symbol}: unparseable entry score")
+            continue
+        if not _is_valid_sentinel_score(entry_score):
+            summary["degraded"].append({
+                "symbol": symbol,
+                "reason": f"entry_score {entry_score!r} outside baseline-50 0-100 invariant",
+            })
+            logger.warning(f"[SENTINEL] Skipping {symbol}: entry score violates score invariant")
+            continue
 
-        summary["positions_checked"] += 1
         flags: List[str] = []
         action = "HOLD"
         thesis_state = "HEALTHY"
         recommended_stop_tightening = 1.0
 
-        # 2. Score symbol today (S_today)
+        # 2. Score symbol today (S_today). A scorer outage keeps the documented
+        # HOLD fallback; an *out-of-spec* score is never allowed to reach the
+        # 50/60 thresholds, so it degrades the audit instead.
         try:
             fund_data = compute_fundamental_score(symbol)
-            today_score = float(fund_data.get("score", entry_score))
+            today_score = float(fund_data.get("score"))
         except Exception as e:
-            logger.warning(f"[SENTINEL] Could not compute fresh score for {symbol}: {e}")
+            logger.warning(f"[SENTINEL] Fresh score unavailable for {symbol}: {e}; holding at entry score")
             today_score = entry_score
+        if not _is_valid_sentinel_score(today_score):
+            summary["degraded"].append({
+                "symbol": symbol,
+                "reason": f"fresh score {today_score!r} outside baseline-50 0-100 invariant",
+            })
+            logger.warning(f"[SENTINEL] Skipping {symbol}: fresh score violates score invariant")
+            continue
 
+        summary["positions_checked"] += 1
         delta_s = round(today_score - entry_score, 2)
 
         # 3. Track 1 & General Equity Evaluation: Thesis Decay Tiers
