@@ -1384,6 +1384,119 @@ class TestLearningAndGovernanceEndpoints:
             assert client.post("/api/learning-candidates/decision", json=decision_payload).status_code == 500
             assert client.get("/api/learning-candidates/stats").status_code == 500
 
+    def test_resolved_auditor_observations_routed_to_audit_review(self, auth_client):
+        client, _ = auth_client
+
+        with patch("google.cloud.firestore.Client") as mock_fs:
+            mock_db = MagicMock()
+            mock_fs.return_value = mock_db
+
+            resolved = MagicMock()
+            resolved.to_dict.return_value = {
+                "finding_id": "audit_broker_missing_fill_aaa",
+                "status": "pending_review",
+                "priority": "high",
+                "title": "[RESOLVED] Firestore trade has no broker execution: CAT/AAA",
+                "evidence": {"source": "trade_log_auditor", "status": "resolved"},
+                "backtest_results": {"potential_savings": 100.0},
+            }
+            open_obs = MagicMock()
+            open_obs.to_dict.return_value = {
+                "finding_id": "audit_winner_pattern_bbb",
+                "status": "pending_review",
+                "priority": "opportunity",
+                "title": "Winning cell: NEUTRAL / Upward on AFRM",
+                "evidence": {"source": "trade_log_auditor", "status": "open"},
+            }
+            auditor_proposal = MagicMock()
+            auditor_proposal.to_dict.return_value = {
+                "finding_id": "audit_config_ccc",
+                "status": "pending_review",
+                "priority": "high",
+                "title": "[auditor] Tighten entry filter",
+                "source_agent": "trade_log_auditor",
+                "config_changes": {"entry_filters.min_score": 0.6},
+                "evidence": {"dedup_key": "entry_filter:ccc"},
+            }
+            mock_db.collection("learning_candidates").stream.return_value = [
+                resolved, open_obs, auditor_proposal,
+            ]
+
+            res = client.get("/api/learning-candidates")
+            assert res.status_code == 200
+            body = res.json()
+            assert [f["finding_id"] for f in body["findings"]] == [
+                "audit_config_ccc", "audit_winner_pattern_bbb",
+            ]
+            assert body["suppressed_resolved_auditor_observations"] == 1
+
+            stats = client.get("/api/learning-candidates/stats").json()
+            assert stats["total_pending"] == 2
+            assert stats["potential_savings"] == 0.0
+
+    def test_archived_and_expired_candidates_are_retained_not_deleted(self, auth_client):
+        client, _ = auth_client
+
+        with patch("google.cloud.firestore.Client") as mock_fs:
+            mock_db = MagicMock()
+            mock_fs.return_value = mock_db
+
+            def _doc(finding_id, status):
+                doc = MagicMock()
+                doc.to_dict.return_value = {
+                    "finding_id": finding_id,
+                    "status": status,
+                    "priority": "high",
+                    "backtest_results": {"potential_savings": 10.0},
+                }
+                return doc
+
+            mock_db.collection("learning_candidates").stream.return_value = [
+                _doc("active-1", "pending_review"),
+                _doc("arch-1", "archived"),
+                _doc("exp-1", "expired"),
+                _doc("done-1", "approved"),
+            ]
+
+            default = client.get("/api/learning-candidates").json()
+            assert default["status_filter"] == "active"
+            # Approved/rejected stay in the default list as before; only the two
+            # retained states are hidden.
+            assert [f["finding_id"] for f in default["findings"]] == ["active-1", "done-1"]
+            assert [f["finding_id"] for f in client.get(
+                "/api/learning-candidates?status=archived").json()["findings"]] == ["arch-1"]
+            assert [f["finding_id"] for f in client.get(
+                "/api/learning-candidates?status=expired").json()["findings"]] == ["exp-1"]
+            assert len(client.get("/api/learning-candidates?status=all").json()["findings"]) == 4
+
+            stats = client.get("/api/learning-candidates/stats").json()
+            assert stats["total_pending"] == 1
+            assert stats["total_archived"] == 1
+            assert stats["total_expired"] == 1
+            assert stats["potential_savings"] == 10.0
+
+            mock_ref = MagicMock()
+            mock_ref.get.return_value.exists = True
+            mock_db.collection("learning_candidates").document.return_value = mock_ref
+
+            for decision in ("archived", "expired", "pending_review"):
+                res = client.post("/api/learning-candidates/decision", json={
+                    "finding_id": "active-1", "decision": decision,
+                    "user_notes": "retained",
+                })
+                assert res.status_code == 200, res.text
+
+            payload = mock_ref.update.call_args.args[0]
+            assert payload["status"] == "pending_review"
+            assert payload["restored_at"]
+            assert payload["decided_at"]
+
+            # No destructive decision is accepted: records stay in Firestore.
+            res = client.post("/api/learning-candidates/decision", json={
+                "finding_id": "active-1", "decision": "deleted",
+            })
+            assert res.status_code == 400
+
     def test_governance_and_telemetry_endpoints(self, auth_client):
         client, _ = auth_client
 

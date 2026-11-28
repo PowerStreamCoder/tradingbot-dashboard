@@ -154,7 +154,8 @@ async function loadFindings() {
     }
 
     try {
-        const response = await fetch(`/api/learning-candidates?_t=${Date.now()}`, {
+        const statusFilter = document.getElementById('filter-status')?.value || 'pending_review';
+        const response = await fetch(`/api/learning-candidates?status=${encodeURIComponent(statusFilter)}&_t=${Date.now()}`, {
             credentials: 'include',
             cache: 'no-store'
         });
@@ -210,7 +211,9 @@ function updateStats(findings) {
     const low = pendingList.filter(f => f.priority === 'low').length;
 
     let potentialSavings = 0;
-    findings.forEach(f => {
+    // Match the /stats endpoint: retained (archived/expired/decided) rows are
+    // excluded from potential savings so browsing history cannot inflate it.
+    pendingList.forEach(f => {
         potentialSavings += extractPotentialSavings(f);
     });
 
@@ -283,7 +286,9 @@ function renderFindings(findings) {
     const typeFilter = document.getElementById('filter-type').value;
     const searchQuery = (document.getElementById('learning-search')?.value || '').toLowerCase().trim();
 
-    let filtered = findings.filter(f => f.status === 'pending_review');
+    // The API applies the status filter; archived/expired records are retained in
+    // Firestore and only shown when explicitly requested from the status dropdown.
+    let filtered = findings.slice();
 
     if (priorityFilter !== 'all') {
         filtered = filtered.filter(f => f.priority === priorityFilter);
@@ -334,6 +339,7 @@ function renderFindings(findings) {
                         ${escapeHtml(finding.priority.toUpperCase())}
                     </span>
                     <span class="dash-status-pill neutral">${escapeHtml(String(finding.type || '').replace(/_/g, ' ').toUpperCase())}</span>
+                    ${finding.status && finding.status !== 'pending_review' ? `<span class="dash-status-pill neutral">${escapeHtml(String(finding.status).toUpperCase())}</span>` : ''}
                     ${tierBt.badges}
                 </div>
             </div>
@@ -371,6 +377,16 @@ function renderFindings(findings) {
                 <button class="dash-btn dash-btn-danger" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'rejected')">
                     ✕ Reject
                 </button>
+                ${finding.status && finding.status !== 'pending_review' ? `
+                <button class="dash-btn dash-btn-secondary" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'pending_review')">
+                    ↩ Restore to Queue
+                </button>` : `
+                <button class="dash-btn dash-btn-secondary" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'archived')" title="Retain the record but remove it from the active queue">
+                    🗄 Archive
+                </button>
+                <button class="dash-btn dash-btn-secondary" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'expired')" title="Retain the record and mark it no longer actionable">
+                    ⏳ Expire
+                </button>`}
             </div>
         </div>
     `;
@@ -751,7 +767,8 @@ function renderEvidenceItems(evidence) {
 /**
  * Handle user decision on a finding
  * @param {string} findingId - ID of the finding
- * @param {string} decision - Decision made ('approved', 'modified', or 'rejected')
+ * @param {string} decision - 'approved' | 'modified' | 'rejected' | 'archived'
+ *                             | 'expired' | 'pending_review' (restore)
  */
 async function handleDecision(findingId, decision) {
     const notes = document.getElementById(`notes-${findingId}`).value;
