@@ -180,6 +180,21 @@ class AgentEfficiencyService:
     # Data Fetching Helpers
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _is_suppressed_learning_candidate(candidate: Dict[str, Any]) -> bool:
+        """Mirror the review queue's auditor suppression without importing main."""
+        if candidate.get("suppressed_by_audit"):
+            suppressed_at = str(candidate.get("suppressed_at") or "")
+            restored_at = str(candidate.get("restored_at") or "")
+            if restored_at <= suppressed_at:
+                return True
+        evidence = candidate.get("evidence") or {}
+        if isinstance(evidence, dict) and str(evidence.get("status") or "").lower() in (
+            "resolved", "dismissed"
+        ):
+            return True
+        return str(candidate.get("title") or "").startswith(("[RESOLVED]", "[DISMISSED]"))
+
     def _fetch_collection_docs(
         self,
         collection_name: str,
@@ -306,6 +321,13 @@ class AgentEfficiencyService:
         applied_changes = self._fetch_collection_docs("applied_changes", limit=200, order_by_field="timestamp")
         exec_metrics = self._fetch_collection_docs("execution_metrics", limit=500, order_by_field="timestamp")
         learning_cands = self._fetch_collection_docs("learning_candidates", limit=100, order_by_field="created_at")
+        # Use the same population as /api/learning-candidates: suppressed auditor
+        # rows and retained archived/expired history are not pending proposals.
+        learning_cands = [
+            c for c in learning_cands
+            if str(c.get("status") or "pending_review") not in ("archived", "expired")
+            and not self._is_suppressed_learning_candidate(c)
+        ]
         audit_findings = self._fetch_collection_docs("audit_findings", limit=100, order_by_field="created_at")
         overview_docs = self._fetch_collection_docs("bot_overview", limit=50)
 
@@ -537,7 +559,12 @@ class AgentEfficiencyService:
         # 7. Agent 6: LearningEngine
         # Proposal acceptance rate, predicted vs realized Sharpe
         total_candidates = len(learning_cands)
-        accepted_candidates = sum(1 for c in learning_cands if c.get("status") in ("approved", "accepted", "applied"))
+        # `modified` is an accepted-with-edits outcome offered by the review UI;
+        # excluding it understated adoption while still counting it as a proposal.
+        accepted_candidates = sum(
+            1 for c in learning_cands
+            if c.get("status") in ("approved", "accepted", "applied", "modified")
+        )
         adoption_rate = round(accepted_candidates / total_candidates, 3) if total_candidates else None
 
         learning_score = AgentScoreCard(

@@ -106,7 +106,7 @@
                 Nightly batch learning scans 30-day trade patterns, slippage, and macro regime disconnects. Unlike <strong>Tier 1 &amp; Tier 2</strong> (which adjust sizing &amp; thresholds autonomously), <strong>Tier 3 structural changes require your explicit decision</strong>:
             </div>
             <ul style="margin: 6px 0 0 0; padding-left: 20px;">
-                <li>Click <strong>✓ Approve &amp; Apply</strong> to adopt high-conviction candidate rules and modify strategy logic.</li>
+                <li>Click <strong>✓ Acknowledge (record decision)</strong> to accept a candidate. The dashboard records the decision only — no strategy config is applied automatically; apply-eligible changes are routed to their owning authority.</li>
                 <li>Click <strong>✗ Reject</strong> to discard candidates that conflict with your broader macro thesis.</li>
             </ul>
         </div>
@@ -118,6 +118,11 @@
                     <span class="dash-tab-icon">🌐</span>
                     <span>All Priorities</span>
                     <span class="dash-tab-badge" id="badge-learning-all">0</span>
+                </button>
+                <button class="dash-tab-btn" data-priority="critical" onclick="selectLearningPriorityTab(this, 'critical')">
+                    <span class="dash-tab-icon">🚨</span>
+                    <span>Critical</span>
+                    <span class="dash-tab-badge red" id="badge-learning-critical">0</span>
                 </button>
                 <button class="dash-tab-btn" data-priority="high" onclick="selectLearningPriorityTab(this, 'high')">
                     <span class="dash-tab-icon">🔥</span>
@@ -133,6 +138,11 @@
                     <span class="dash-tab-icon">ℹ️</span>
                     <span>Low</span>
                     <span class="dash-tab-badge green" id="badge-learning-low">0</span>
+                </button>
+                <button class="dash-tab-btn" data-priority="opportunity" onclick="selectLearningPriorityTab(this, 'opportunity')">
+                    <span class="dash-tab-icon">💡</span>
+                    <span>Opportunity</span>
+                    <span class="dash-tab-badge" id="badge-learning-opportunity">0</span>
                 </button>
             </div>
 
@@ -159,9 +169,11 @@
                 <!-- Native hidden select for programmatic backwards compatibility -->
                 <select id="filter-priority" style="display: none;" onchange="filterFindings()">
                     <option value="all">All Priorities</option>
+                    <option value="critical">Critical Priority</option>
                     <option value="high">High Priority</option>
                     <option value="medium">Medium Priority</option>
                     <option value="low">Low Priority</option>
+                    <option value="opportunity">Opportunity</option>
                 </select>
                 <button class="dash-btn dash-btn-primary" onclick="loadFindings()">
                     <span>🔄</span> Refresh
