@@ -4298,6 +4298,37 @@ async function updateBotStatus() {
 /**
  * Update position data
  */
+/**
+ * #194/#195: mark provenance determines how much confidence a displayed
+ * option P&L deserves. Prefer the label published by the bots; fall back to
+ * the raw basis for older Firestore documents that predate the new field.
+ */
+function getOptionMarkConfidence(bucket) {
+    if (!bucket) return 'UNMARKED';
+    const published = String(bucket.optionPnlConfidence || '').toUpperCase();
+    if (['LIVE', 'STALE', 'MODEL', 'UNMARKED'].includes(published)) return published;
+
+    const basis = String(bucket.optionMtmBasis || '').toUpperCase();
+    if (basis === 'BROKER_MID') return bucket.optionMtmStale === true ? 'STALE' : 'LIVE';
+    if (basis === 'STALE_BROKER_MID') return 'STALE';
+    if (basis === 'BLACK_SCHOLES' || basis === 'INTRINSIC_FALLBACK') return 'MODEL';
+    return 'UNMARKED';
+}
+
+/** A short, colour-coded tag so a stale/model mark is never read as a quote. */
+function optionConfidenceTag(confidence) {
+    if (confidence === 'LIVE') {
+        return '<span style="font-size:0.75em; color:#48bb78; font-weight:600;" title="Fresh broker mid mark">[Broker]</span>';
+    }
+    if (confidence === 'STALE') {
+        return '<span style="font-size:0.75em; color:#dd6b20; font-weight:700;" title="Cached broker mid — not a fresh quote; confirm before trading on this number">[Stale]</span>';
+    }
+    if (confidence === 'MODEL') {
+        return '<span style="font-size:0.75em; color:#9f7aea; font-weight:700;" title="Model estimate, not a market quote — do not treat as realised P&L">[Estimate]</span>';
+    }
+    return '';
+}
+
 function updatePositionData(botData) {
     const activeBuckets = typeof getActiveBuckets === 'function' ? getActiveBuckets(botData) : [];
     let activeBucket = activeBuckets.length > 0 ? activeBuckets[0] : null;
@@ -4359,13 +4390,20 @@ function updatePositionData(botData) {
             ? activeBucket.unrealizedPnLPct * 100  // Convert 0.0014 to 0.14%
             : (totalUnrealizedPnl / totalInvestment) * 100;
 
-        // Format with explicit sign and indicator arrow
+        // Format with explicit sign and indicator arrow. #194/#195: if the
+        // option leg is contributing a stale or modelled mark, say so on the
+        // headline number instead of presenting it with broker-like certainty.
         const pnlSign = totalUnrealizedPnl >= 0 ? '+' : '-';
         const pnlIndicator = totalUnrealizedPnl >= 0 ? '↑' : '↓';
         const pnlLabel = totalUnrealizedPnl >= 0 ? 'GAIN' : 'LOSS';
+        const optionConfidence = getOptionMarkConfidence(activeBucket);
+        const confidenceSuffix = (activeBucket.optionSold && coveredCallGain !== 0 &&
+                (optionConfidence === 'STALE' || optionConfidence === 'MODEL'))
+            ? ` (${optionConfidence === 'MODEL' ? 'estimate' : 'stale mark'})`
+            : '';
 
         updateElement('posUnrealizedPnl',
-            `${pnlIndicator} ${pnlSign}$${Math.abs(totalUnrealizedPnl).toFixed(2)} ${pnlLabel}`,
+            `${pnlIndicator} ${pnlSign}$${Math.abs(totalUnrealizedPnl).toFixed(2)} ${pnlLabel}${confidenceSuffix}`,
             totalUnrealizedPnl >= 0 ? 'positive' : 'negative');
         updateElement('posPnlPercent', formatPercent(pnlPercent), pnlPercent >= 0 ? 'positive' : 'negative');
 
@@ -5437,7 +5475,9 @@ function updatePositionOrdersTable(botData) {
             optionPremium: roundPrice(b.optionPremium),
             optionCurrentValue: roundPrice(b.optionCurrentValue),
             optionState: b.optionState,
-            optionMtmBasis: b.optionMtmBasis
+            optionMtmBasis: b.optionMtmBasis,
+            optionMtmStale: b.optionMtmStale === true,
+            optionPnlConfidence: b.optionPnlConfidence
         })),
         warning: unrecoverableWarning
     });
@@ -5515,17 +5555,13 @@ function updatePositionOrdersTable(botData) {
                 parts.push(`<small style="color: #48bb78;">+$${premium.toFixed(2)}</small>`);
             }
 
-            // MTM valuation and basis (#194/#195)
+            // MTM valuation and basis (#194/#195). The published confidence
+            // label wins; STALE_BROKER_MID and BLACK_SCHOLES are deliberately
+            // louder than a fresh broker quote so an estimate is not mistaken
+            // for a realisable mark.
             if (activeBucket.optionCurrentValue !== undefined) {
-                const mtmBasis = activeBucket.optionMtmBasis;
-                let basisTag = '';
-                if (mtmBasis === 'BROKER_MID') {
-                    basisTag = '<span style="font-size:0.75em; color:#48bb78; font-weight:600;" title="Live Broker Mid Mark">[Broker]</span>';
-                } else if (mtmBasis === 'STALE_BROKER_MID') {
-                    basisTag = '<span style="font-size:0.75em; color:#ecc94b; font-weight:600;" title="Cached Broker Mid (<5m old)">[Stale]</span>';
-                } else if (mtmBasis === 'BLACK_SCHOLES') {
-                    basisTag = '<span style="font-size:0.75em; color:#9f7aea; font-weight:600;" title="Black-Scholes Synthetic Fallback Mark">[BS Est]</span>';
-                }
+                const confidence = getOptionMarkConfidence(activeBucket);
+                const basisTag = optionConfidenceTag(confidence);
                 parts.push(`<small style="color: #a0aec0;">MTM: $${activeBucket.optionCurrentValue.toFixed(2)} ${basisTag}</small>`);
             }
 
@@ -5547,6 +5583,13 @@ function updatePositionOrdersTable(botData) {
         const pnlClass = unrealizedPnL >= 0 ? 'positive' : 'negative';
         const pnlSign = unrealizedPnL >= 0 ? '+' : '';
         const pnlIndicator = unrealizedPnL >= 0 ? '↑' : '↓';
+        // #194/#195: a stale/model option mark is not a market quote. Surface
+        // that on the P&L cell too, not only in the covered-call column.
+        const tableOptionConfidence = getOptionMarkConfidence(activeBucket);
+        const pnlConfidenceTag = (activeBucket.optionSold && coveredCallGain !== 0 &&
+                (tableOptionConfidence === 'STALE' || tableOptionConfidence === 'MODEL'))
+            ? `<div style="font-size:0.75em;">${optionConfidenceTag(tableOptionConfidence)} <span style="color:#a0aec0;">option mark</span></div>`
+            : '';
 
         // Generate unique position ID
         const currentBotId = CONFIG?.botId || botData?.botId || 1;
@@ -5594,6 +5637,7 @@ function updatePositionOrdersTable(botData) {
                     <div class="${pnlClass}" style="font-size: 0.85em;">
                         ${pnlSign}${pnlPercent.toFixed(2)}%
                     </div>
+                    ${pnlConfidenceTag}
                 </td>
                 <td>${stopLossBadge}</td>
                 <td>
