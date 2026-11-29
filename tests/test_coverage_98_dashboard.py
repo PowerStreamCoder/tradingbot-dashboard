@@ -2029,17 +2029,22 @@ class TestStockpickerSentinelCoverage:
         with patch("stockpicker.sentinel._hydrate_active_positions", return_value=mock_positions), \
              patch("stockpicker.core.compute_fundamental_score", side_effect=Exception("score fail")):
             res = audit_in_flight_positions(db=None, force=True)
-            assert res["positions_checked"] == 1
+            assert res["positions_checked"] == 0
+            assert any("unavailable" in d["reason"] for d in res["degraded"])
 
-        # Income candidate with exception in options check
+        # Income candidate with exception in options check. A FULL-quality
+        # fundamental score is required to reach the Track-2 evaluation.
         mock_income_pos = [
             {"symbol": "INC_SYM", "entry_score": 75.0, "strategy_track": "INCOME"}
         ]
+        full_score = {"score": 75.0, "data_quality": "FULL", "is_degraded": False,
+                      "missing_sources": []}
         with patch("stockpicker.sentinel._hydrate_active_positions", return_value=mock_income_pos), \
-             patch("stockpicker.core.compute_fundamental_score", return_value={"score": 75.0}), \
+             patch("stockpicker.core.compute_fundamental_score", return_value=full_score), \
              patch("stockpicker.income_screener.evaluate_covered_call_candidate", side_effect=Exception("opt fail")):
             res = audit_in_flight_positions(db=None, force=True)
-            assert res["positions_checked"] == 1
+            assert res["positions_checked"] == 0
+            assert res["results"] == []
 
         path = _find_bots_config()
         assert path is not None or path is None

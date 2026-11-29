@@ -54,6 +54,38 @@ def _is_valid_sentinel_score(value: Any) -> bool:
     return math.isfinite(score) and 0.0 <= score <= 100.0
 
 
+def _expected_source_gate(symbol: str, score_data: Any, label: str) -> Tuple[bool, str, List[str], List[str]]:
+    """Fail closed unless every *expected* source contributed real data.
+
+    Returns ``(full, data_quality, missing_sources, structural_exclusions)``.
+
+    A numeric score alone is not evidence of thesis decay: both scorers return
+    a valid-looking baseline when feeds are down. ETFs are the one structural
+    exception — they file no quarterly reports, so `SEC EDGAR` is inapplicable
+    rather than missing. It is excluded for those symbols only; any other
+    absent source, a synthetic-options fallback, or an explicit DEGRADED label
+    fails the gate and produces no action instruction.
+    """
+    from stockpicker.income_screener import KNOWN_ETFS
+
+    if not isinstance(score_data, dict):
+        return False, "UNAVAILABLE", [f"{label} payload missing"], []
+
+    missing = [str(m) for m in (score_data.get("missing_sources") or [])]
+    quality = str(score_data.get("data_quality") or "").upper()
+    excluded: List[str] = []
+    if str(symbol).upper() in KNOWN_ETFS:
+        excluded = [m for m in missing if "SEC EDGAR" in m]
+        missing = [m for m in missing if "SEC EDGAR" not in m]
+
+    full = (
+        (quality == "FULL" or (quality == "PARTIAL" and bool(excluded)))
+        and not missing
+        and not bool(score_data.get("used_synthetic_options", False))
+    )
+    return full, quality or "UNKNOWN", missing, excluded
+
+
 def is_sentinel_enabled() -> bool:
     """Check if the In-Flight Thesis Sentinel feature is currently enabled."""
     return _SENTINEL_ENABLED
@@ -168,9 +200,12 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
         # skip the position and surface it for the operator.
         if entry_score is None:
             _publish_fresh_score_snapshot(db, client_id, symbol, now_iso)
+            reason = "no initial_score on record - ΔS baseline unknown"
+            if pos.get("entry_score_quality_rejected"):
+                reason = "captured initial_score has no FULL-quality proof - ΔS baseline rejected"
             summary["degraded"].append({
                 "symbol": symbol,
-                "reason": "no initial_score on record - ΔS baseline unknown",
+                "reason": reason,
             })
             logger.warning(f"[SENTINEL] Skipping {symbol}: entry score unknown; cannot compute ΔS")
             continue
@@ -198,15 +233,23 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
         thesis_state = "HEALTHY"
         recommended_stop_tightening = 1.0
 
-        # 2. Score symbol today (S_today). A scorer outage keeps the documented
-        # HOLD fallback; an *out-of-spec* score is never allowed to reach the
-        # 50/60 thresholds, so it degrades the audit instead.
+        # 2. Score symbol today (S_today). An outage is an outage, not a HOLD
+        # signal: fabricating "no change" would hide a scorer failure behind a
+        # plausible posture instruction. Degrade the audit instead.
         try:
             fund_data = compute_fundamental_score(symbol)
             today_score = float(fund_data.get("score"))
         except Exception as e:
-            logger.warning(f"[SENTINEL] Fresh score unavailable for {symbol}: {e}; holding at entry score")
-            today_score = entry_score
+            logger.warning(f"[SENTINEL] Fresh score unavailable for {symbol}: {e}")
+            summary["degraded"].append({
+                "symbol": symbol,
+                "reason": "fresh score unavailable from dashboard scorer",
+                "track": "fundamental",
+                "data_quality": "UNAVAILABLE",
+                "missing_sources": ["dashboard scorer call failed"],
+                "excluded_structural_sources": [],
+            })
+            continue
         if not _is_valid_sentinel_score(today_score):
             summary["degraded"].append({
                 "symbol": symbol,
@@ -215,11 +258,36 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
             logger.warning(f"[SENTINEL] Skipping {symbol}: fresh score violates score invariant")
             continue
 
+        # A baseline-looking number produced by missing feeds is not a thesis
+        # signal. Require every expected source before scoring ΔS or publishing
+        # a snapshot the bot could freeze as an entry baseline.
+        fund_full, fund_quality, fund_missing, fund_excluded = _expected_source_gate(
+            symbol, fund_data, "fundamental score")
+        if not fund_full:
+            summary["degraded"].append({
+                "symbol": symbol,
+                "reason": (
+                    "fundamental score is not FULL quality for the expected "
+                    "sources - no sentinel action"
+                ),
+                "track": "fundamental",
+                "data_quality": fund_quality,
+                "missing_sources": fund_missing,
+                "excluded_structural_sources": fund_excluded,
+                "score": today_score,
+            })
+            logger.warning(
+                f"[SENTINEL] Skipping {symbol}: fundamental quality {fund_quality}, "
+                f"missing {fund_missing}; no action taken"
+            )
+            continue
+
         # Refresh the entry-baseline source on every audit. The bot only freezes
         # it at the moment a new position opens.
-        _persist_score_snapshot(db, client_id, symbol, today_score, now_iso)
+        _persist_score_snapshot(
+            db, client_id, symbol, today_score, now_iso,
+            fund_quality, fund_missing, fund_excluded)
 
-        summary["positions_checked"] += 1
         delta_s = round(today_score - entry_score, 2)
 
         # 3. Track 1 & General Equity Evaluation: Thesis Decay Tiers
@@ -239,29 +307,61 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
             thesis_state = "HEALTHY"
             action = "HOLD"
 
-        # 4. Track 2: Covered Call Volatility & Earnings Collisions
+        # 4. Track 2: Covered Call Volatility & Earnings Collisions. The same
+        # quality rule applies here: synthetic option chains, missing earnings
+        # sources or a stale/past earnings date must not create an advisory.
         if strategy_track == "INCOME":
             try:
                 inc_data = evaluate_covered_call_candidate(symbol)
-                if inc_data:
-                    days_to_earnings = inc_data.get("days_to_earnings")
-                    if days_to_earnings is not None and days_to_earnings <= 10:
-                        thesis_state = "EARNINGS_HAZARD"
-                        action = "EARLY_CALL_HARVEST"
-                        flags.append(f"Impending earnings release in {days_to_earnings} days (<=10d collision window)")
+                inc_full, inc_quality, inc_missing, inc_excluded = _expected_source_gate(
+                    symbol, inc_data, "income screener")
+                if not inc_full:
+                    summary["degraded"].append({
+                        "symbol": symbol,
+                        "reason": (
+                            "income screener is not FULL quality for the "
+                            "expected sources - no sentinel action"
+                        ),
+                        "track": "income",
+                        "data_quality": inc_quality,
+                        "missing_sources": inc_missing,
+                        "excluded_structural_sources": inc_excluded,
+                    })
+                    logger.warning(
+                        f"[SENTINEL] Skipping {symbol}: income quality {inc_quality}, "
+                        f"missing {inc_missing}; no action taken"
+                    )
+                    continue
 
-                    # The income screener reports ATR under "est_atr_pct" in
-                    # percent units (e.g. 4.2 == 4.2%). The previous read of
-                    # "atr_pct" (a key that is never populated) always yielded
-                    # 0.0, silently disabling the volatility lockout.
-                    atr_pct = inc_data.get("est_atr_pct", 0.0)
-                    if atr_pct > 3.5:
+                days_to_earnings = inc_data.get("days_to_earnings")
+                # A cached date that has already passed is not an impending
+                # collision. Only a future date inside the 10-day window counts.
+                if (isinstance(days_to_earnings, (int, float))
+                        and not isinstance(days_to_earnings, bool)
+                        and 0 <= days_to_earnings <= 10):
+                    thesis_state = "EARNINGS_HAZARD"
+                    action = "EARLY_CALL_HARVEST"
+                    flags.append(f"Impending earnings release in {days_to_earnings} days (<=10d collision window)")
+
+                # The income screener reports ATR under "est_atr_pct" in
+                # percent units (e.g. 4.2 == 4.2%). Do not default a missing
+                # field to 0.0: under a FULL-quality gate it must be present.
+                atr_pct = inc_data.get("est_atr_pct")
+                if atr_pct is not None:
+                    try:
+                        atr_pct = float(atr_pct)
+                    except (TypeError, ValueError):
+                        atr_pct = None
+                    if atr_pct is not None and atr_pct > 3.5:
                         thesis_state = "VOLATILITY_EXPANSION"
                         if action == "HOLD":
                             action = "VOLATILITY_LOCKOUT"
                         flags.append(f"Daily ATR expanded to {atr_pct:.1f}% (exceeds 3.5% income ceiling)")
             except Exception as e:
                 logger.warning(f"[SENTINEL] Options suitability check failed for {symbol}: {e}")
+                continue
+
+        summary["positions_checked"] += 1
 
         # Tier-2 actions tell the operator to exit/harvest an existing holding.
         # With no open position (the normal 08:30 ET pre-market state) there is
@@ -297,6 +397,9 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
             "recommended_stop_tightening": recommended_stop_tightening,
             "has_open_position": has_open_position,
             "suppressed_advisory": suppressed_advisory,
+            "score_data_quality": fund_quality,
+            "score_quality_full": True,
+            "score_missing_sources": list(fund_missing),
         }
 
         pos_result = {
@@ -324,13 +427,19 @@ def audit_in_flight_positions(db=None, force: bool = False) -> Dict[str, Any]:
 
 
 def _persist_score_snapshot(db, client_id: Any, symbol: str, score: Any,
-                            now_iso: str) -> None:
+                            now_iso: str, data_quality: str = "UNKNOWN",
+                            missing_sources: Optional[List[str]] = None,
+                            structural_exclusions: Optional[List[str]] = None) -> None:
     """Publish today's dashboard score to the bot document for entry-time capture.
 
     The bot freezes this value as `initial_score` when it opens a position, so
     S_entry and S_today always come from the same scoring formula. A bot-local
     CFS score is deliberately NOT used: it is a different 0–100 model and would
     create a spurious ΔS even when the thesis has not moved.
+
+    Only FULL-quality scores (after instrument-specific exclusions) are
+    published, and the quality proof travels with the snapshot so the consumer
+    can reject tampered or stale payloads without reimplementing the ETF rules.
     """
     if db is None or client_id is None or not symbol or not _is_valid_sentinel_score(score):
         return
@@ -341,6 +450,10 @@ def _persist_score_snapshot(db, client_id: Any, symbol: str, score: Any,
                 "score": float(score),
                 "evaluated_at": now_iso,
                 "source": "dashboard_stockpicker",
+                "quality_full": True,
+                "data_quality": data_quality,
+                "missing_sources": list(missing_sources or []),
+                "excluded_structural_sources": list(structural_exclusions or []),
             }
         }, merge=True)
     except Exception as e:
@@ -349,16 +462,25 @@ def _persist_score_snapshot(db, client_id: Any, symbol: str, score: Any,
 
 def _publish_fresh_score_snapshot(db, client_id: Any, symbol: str,
                                   now_iso: str) -> None:
-    """Best-effort snapshot for a candidate that has no verified entry baseline."""
+    """Best-effort FULL-quality snapshot for an unbaselined candidate."""
     if db is None or client_id is None or not symbol:
         return
     try:
         from stockpicker.core import compute_fundamental_score
-        score = float(compute_fundamental_score(symbol).get("score"))
+        fund_data = compute_fundamental_score(symbol)
+        score = float(fund_data.get("score"))
     except Exception as e:
         logger.debug(f"[SENTINEL] No score snapshot available for {symbol}: {e}")
         return
-    _persist_score_snapshot(db, client_id, symbol, score, now_iso)
+    full, quality, missing, excluded = _expected_source_gate(
+        symbol, fund_data, "fundamental score")
+    if not full:
+        logger.debug(
+            f"[SENTINEL] No FULL-quality snapshot for {symbol} ({quality}, missing {missing})"
+        )
+        return
+    _persist_score_snapshot(db, client_id, symbol, score, now_iso,
+                            quality, missing, excluded)
 
 
 def _bot_key_client_id(bot_key: Any) -> Optional[int]:
@@ -550,8 +672,15 @@ def _hydrate_active_positions(db) -> List[Dict[str, Any]]:
                 doc = db.collection("bots").document(f"bot_{pos['client_id']}").get()
                 data = doc.to_dict() or {}
                 score = data.get("initial_score")
-                if (data.get("initial_score_source") == "dashboard_stockpicker"
-                        and _is_valid_sentinel_score(score)):
+                if data.get("initial_score_source") != "dashboard_stockpicker":
+                    continue
+                if data.get("initial_score_quality_full") is not True:
+                    # A legacy or manually written baseline has no proof that
+                    # its feeds were healthy. Reject it rather than let a
+                    # fabricated baseline drive ΔS.
+                    pos["entry_score_quality_rejected"] = True
+                    continue
+                if _is_valid_sentinel_score(score):
                     pos["entry_score"] = float(score)
             except Exception as e:
                 logger.warning(

@@ -19,6 +19,30 @@ from unittest.mock import MagicMock, patch, mock_open
 from stockpicker.sentinel import audit_in_flight_positions, is_sentinel_enabled, set_sentinel_enabled
 
 
+def _full(score, **extra):
+    """A scorer payload with every expected source available."""
+    payload = {
+        "score": score,
+        "data_quality": "FULL",
+        "is_degraded": False,
+        "missing_sources": [],
+    }
+    payload.update(extra)
+    return payload
+
+
+def _full_cc(**extra):
+    """An income-screener payload with real options/earnings data."""
+    payload = {
+        "data_quality": "FULL",
+        "is_degraded": False,
+        "missing_sources": [],
+        "used_synthetic_options": False,
+    }
+    payload.update(extra)
+    return payload
+
+
 def test_sentinel_disabled_by_default():
     """Verify that Sentinel is switched off by default and returns disabled status without work."""
     set_sentinel_enabled(False)
@@ -63,7 +87,7 @@ def test_sentinel_score_50_threshold_invalidates(mock_score, mock_hydrate):
         "entry_score": 55.0
     }]
     # Only -6 ΔS, but 49 is below the 50 invalidation line.
-    mock_score.return_value = {"score": 49.0}
+    mock_score.return_value = _full(49.0)
 
     summary = audit_in_flight_positions(db=None)
 
@@ -109,9 +133,9 @@ def test_sentinel_hydrate_uses_real_track_and_score(tmp_path):
     with patch("stockpicker.sentinel._find_bots_config", return_value=str(tmp_path / "bots.json")), \
          patch("os.path.exists", return_value=True), \
          patch("builtins.open", mock_open(read_data=json.dumps(cfg))), \
-         patch("stockpicker.core.compute_fundamental_score", return_value={"score": 78.0}), \
+         patch("stockpicker.core.compute_fundamental_score", return_value=_full(78.0)), \
          patch("stockpicker.income_screener.evaluate_covered_call_candidate",
-               return_value={"days_to_earnings": 45, "est_atr_pct": 4.2}):
+               return_value=_full_cc(days_to_earnings=45, est_atr_pct=4.2)):
         summary = audit_in_flight_positions(db=None)
 
     assert summary["positions_checked"] == 1
@@ -134,7 +158,7 @@ def test_sentinel_healthy_position(mock_score, mock_hydrate):
         "entry_score": 80.0
     }]
     # Score improved slightly to 82.0
-    mock_score.return_value = {"score": 82.0}
+    mock_score.return_value = _full(82.0)
 
     summary = audit_in_flight_positions(db=None)
 
@@ -161,7 +185,7 @@ def test_sentinel_mild_decay_tighten_stops(mock_score, mock_hydrate):
         "entry_score": 85.0
     }]
     # Score dropped by 18 points (85 -> 67)
-    mock_score.return_value = {"score": 67.0}
+    mock_score.return_value = _full(67.0)
 
     summary = audit_in_flight_positions(db=None)
 
@@ -187,7 +211,7 @@ def test_sentinel_severe_drop_thesis_invalidation(mock_score, mock_hydrate):
         "entry_score": 90.0
     }]
     # Score dropped by 36 points (90 -> 54)
-    mock_score.return_value = {"score": 54.0}
+    mock_score.return_value = _full(54.0)
 
     summary = audit_in_flight_positions(db=None)
 
@@ -212,12 +236,9 @@ def test_sentinel_track2_earnings_collision(mock_score, mock_cc, mock_hydrate):
         "strategy_track": "INCOME",
         "entry_score": 78.0
     }]
-    mock_score.return_value = {"score": 77.0}
+    mock_score.return_value = _full(77.0)
     # Earnings report in 5 days!
-    mock_cc.return_value = {
-        "days_to_earnings": 5,
-        "est_atr_pct": 1.2
-    }
+    mock_cc.return_value = _full_cc(days_to_earnings=5, est_atr_pct=1.2)
 
     summary = audit_in_flight_positions(db=None)
 
@@ -242,12 +263,9 @@ def test_sentinel_track2_volatility_lockout(mock_score, mock_cc, mock_hydrate):
         "strategy_track": "INCOME",
         "entry_score": 75.0
     }]
-    mock_score.return_value = {"score": 75.0}
+    mock_score.return_value = _full(75.0)
     # ATR spiked to 4.2% (> 3.5% ceiling)
-    mock_cc.return_value = {
-        "days_to_earnings": 45,
-        "est_atr_pct": 4.2
-    }
+    mock_cc.return_value = _full_cc(days_to_earnings=45, est_atr_pct=4.2)
 
     summary = audit_in_flight_positions(db=None)
 
@@ -270,7 +288,7 @@ def test_sentinel_persists_to_firestore(mock_score, mock_hydrate):
         "strategy_track": "GROWTH",
         "entry_score": 85.0
     }]
-    mock_score.return_value = {"score": 85.0}
+    mock_score.return_value = _full(85.0)
 
     mock_db = MagicMock()
     mock_bot_doc = MagicMock()
@@ -337,7 +355,7 @@ def test_sentinel_degrades_out_of_range_fresh_score(mock_hydrate, mock_score):
         "strategy_track": "TOTAL_RETURN",
         "entry_score": 70.0,
     }]
-    mock_score.return_value = {"score": float("nan")}
+    mock_score.return_value = _full(float("nan"))
 
     summary = audit_in_flight_positions(db=None)
 
@@ -356,8 +374,73 @@ def test_sentinel_defaults_to_canonical_total_return_track(mock_hydrate, mock_sc
         "client_id": 11,
         "entry_score": 70.0,
     }]
-    mock_score.return_value = {"score": 70.0}
+    mock_score.return_value = _full(70.0)
 
     summary = audit_in_flight_positions(db=None)
 
     assert summary["results"][0]["strategy_track"] == "TOTAL_RETURN"
+
+
+@patch("stockpicker.sentinel._hydrate_active_positions")
+@patch("stockpicker.income_screener.evaluate_covered_call_candidate")
+@patch("stockpicker.core.compute_fundamental_score")
+def test_track2_degrades_synthetic_options(mock_score, mock_cc, mock_hydrate):
+    """A synthetic option chain must not drive a lockout or harvest advisory."""
+    mock_hydrate.return_value = [{
+        "symbol": "JNJ", "client_id": 8, "strategy_track": "INCOME",
+        "entry_score": 78.0, "has_open_position": True,
+    }]
+    mock_score.return_value = _full(78.0)
+    mock_cc.return_value = {
+        "days_to_earnings": 5,
+        "est_atr_pct": 4.2,
+        "data_quality": "DEGRADED",
+        "is_degraded": True,
+        "missing_sources": ["Options chain"],
+        "used_synthetic_options": True,
+    }
+
+    summary = audit_in_flight_positions(db=None)
+
+    assert summary["positions_checked"] == 0
+    assert summary["results"] == []
+    assert summary["actions_summary"]["VOLATILITY_LOCKOUT"] == 0
+    assert summary["actions_summary"]["EARLY_CALL_HARVEST"] == 0
+    assert summary["degraded"][0]["track"] == "income"
+    assert summary["degraded"][0]["missing_sources"] == ["Options chain"]
+
+
+@patch("stockpicker.sentinel._hydrate_active_positions")
+@patch("stockpicker.income_screener.evaluate_covered_call_candidate")
+@patch("stockpicker.core.compute_fundamental_score")
+def test_track2_ignores_past_earnings_date(mock_score, mock_cc, mock_hydrate):
+    """A cached earnings date that has already passed is not a collision."""
+    mock_hydrate.return_value = [{
+        "symbol": "JNJ", "client_id": 8, "strategy_track": "INCOME",
+        "entry_score": 78.0, "has_open_position": True,
+    }]
+    mock_score.return_value = _full(78.0)
+    mock_cc.return_value = _full_cc(days_to_earnings=-3, est_atr_pct=1.2)
+
+    summary = audit_in_flight_positions(db=None)
+
+    assert summary["positions_checked"] == 1
+    assert summary["actions_summary"]["EARLY_CALL_HARVEST"] == 0
+    assert summary["results"][0]["thesis_telemetry"]["action_instruction"] == "HOLD"
+
+
+@patch("stockpicker.sentinel._hydrate_active_positions")
+@patch("stockpicker.income_screener.evaluate_covered_call_candidate")
+@patch("stockpicker.core.compute_fundamental_score")
+def test_track2_non_numeric_atr_does_not_lockout(mock_score, mock_cc, mock_hydrate):
+    mock_hydrate.return_value = [{
+        "symbol": "JNJ", "client_id": 8, "strategy_track": "INCOME",
+        "entry_score": 78.0, "has_open_position": True,
+    }]
+    mock_score.return_value = _full(78.0)
+    mock_cc.return_value = _full_cc(days_to_earnings=45, est_atr_pct="bad")
+
+    summary = audit_in_flight_positions(db=None)
+
+    assert summary["positions_checked"] == 1
+    assert summary["actions_summary"]["VOLATILITY_LOCKOUT"] == 0
