@@ -41,6 +41,14 @@ import xlsxwriter
 import secrets
 from access_code import access_code as derive_access_code
 from access_code import code_matches, secret_from_env
+from security_hardening import (
+    api_docs_settings,
+    clean_text,
+    configured_origins,
+    validate_document_id,
+    validate_month,
+    validate_ticker,
+)
 # #98: vendored copy of tradingbot-bots/trading/market_hours.py — the same
 # session rules the bots' command handlers use, so the dashboard's refusal
 # can never disagree with the bot's.
@@ -78,7 +86,9 @@ limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(
     title="Trading Bot Dashboard API",
     description="API for trading bot monitoring dashboard",
-    version="2.0.0"
+    version="2.0.0",
+    # Interactive docs are a development convenience, not a production surface.
+    **api_docs_settings(),
 )
 
 # Add rate limiter to app state
@@ -912,12 +922,13 @@ async def check_access_code(request: Request, call_next):
 
     return await call_next(request)
 
-# Enable CORS
+# Enable CORS for explicit first-party origins only. A credentialed wildcard
+# would let any site that can reach the dashboard make cookie-bearing calls.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=configured_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -1245,57 +1256,64 @@ load_sessions_from_firestore()
 # API Endpoints
 
 @app.post("/authenticate")
+@limiter.limit("10/minute")
 async def authenticate(request: Request):
-    """Authenticate user with access code"""
+    """Authenticate with a TOTP access code (dev-only date fallback).
+
+    Rate-limited to blunt brute-force attempts. Verify failures are always a
+    generic 401: leaking exception text here used to turn a bad code into a
+    400 that disclosed server internals.
+    """
     try:
         body = await request.json()
-        access_code = body.get("access_code", "")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
 
-        # Validate the access code. The comparison is constant-time, and the
-        # expected code is derived from the configured secret - a date-only
-        # code is a shared convention, not a credential (see access_code.py).
-        if code_matches(access_code, secret_from_env()):
-            # Generate session ID
-            session_id = secrets.token_urlsafe(32)
-            # Kept on the same naive-time basis as every other session datetime
-            # so comparisons via _as_naive_local() stay consistent.
-            expiry_time = _now_naive() + timedelta(hours=24)
+    access_code = body.get("access_code", "")
+    if not isinstance(access_code, str) or not access_code.strip():
+        raise HTTPException(status_code=401, detail="Invalid access code")
 
-            # Store session in memory (expires in 24 hours)
-            authenticated_sessions[session_id] = expiry_time
+    # Constant-time comparison; the expected code comes from the configured
+    # secret, not from a shared date convention (see access_code.py).
+    if not code_matches(access_code, secret_from_env()):
+        raise HTTPException(status_code=401, detail="Invalid access code")
 
-            # Also persist to Firestore so it survives container restarts
-            try:
-                sessions_ref.document(session_id).set({
-                    'expiry': expiry_time,
-                    'created_at': firestore.SERVER_TIMESTAMP
-                })
-            except Exception as e:
-                print(f"Error saving session to Firestore: {e}")
+    # Generate session ID
+    session_id = secrets.token_urlsafe(32)
+    # Kept on the same naive-time basis as every other session datetime
+    # so comparisons via _as_naive_local() stay consistent.
+    expiry_time = _now_naive() + timedelta(hours=24)
 
-            print(f"User authenticated with session: {session_id[:10]}...")
+    # Store session in memory (expires in 24 hours)
+    authenticated_sessions[session_id] = expiry_time
 
-            # Create response with session cookie
-            response = Response(content=json.dumps({"status": "success"}), media_type="application/json")
-            is_secure = (
-                request.url.scheme == "https"
-                or request.headers.get("x-forwarded-proto") == "https"
-                or bool(os.environ.get("K_SERVICE"))
-            )
-            response.set_cookie(
-                key="dashboard_session",
-                value=session_id,
-                max_age=86400,  # 24 hours
-                httponly=True,
-                secure=is_secure,
-                samesite="lax"  # Allow cookie to be sent with same-site requests
-            )
-            return response
-        else:
-            raise HTTPException(status_code=401, detail="Invalid access code")
+    # Also persist to Firestore so it survives container restarts
+    try:
+        sessions_ref.document(session_id).set({
+            'expiry': expiry_time,
+            'created_at': firestore.SERVER_TIMESTAMP
+        })
     except Exception as e:
-        print(f"Authentication error: {e}")
-        raise HTTPException(status_code=400, detail=str(e))
+        print(f"Error saving session to Firestore: {e}")
+
+    print(f"User authenticated with session: {session_id[:10]}...")
+
+    # Create response with session cookie
+    response = Response(content=json.dumps({"status": "success"}), media_type="application/json")
+    is_secure = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto") == "https"
+        or bool(os.environ.get("K_SERVICE"))
+    )
+    response.set_cookie(
+        key="dashboard_session",
+        value=session_id,
+        max_age=86400,  # 24 hours
+        httponly=True,
+        secure=is_secure,
+        samesite="lax"  # Allow cookie to be sent with same-site requests
+    )
+    return response
 
 @app.get("/", response_class=HTMLResponse)
 async def root():
@@ -2347,6 +2365,12 @@ async def export_trade_history(start_month: str, end_month: str):
         end_month: YYYY-MM format (e.g., "2026-05")
     Returns Excel file download
     """
+    # Validate before the try block so a malformed month is a 400, not a 500
+    # that leaks the parser error to the caller.
+    start_month = validate_month(start_month, field="start_month")
+    if end_month:
+        end_month = validate_month(end_month, field="end_month")
+
     try:
         from fastapi.responses import StreamingResponse
 
@@ -2465,17 +2489,6 @@ async def get_pnl_statement():
     date selector updates without server round-trips.
     """
     return dashboard_data.calculate_pnl()
-
-@app.get("/api/health")
-async def health_check():
-    """Health check endpoint"""
-    return {
-        "status": "healthy",
-        "timestamp": datetime.now().isoformat(),
-        "version": "1.3.1",
-        "trades_count": len(dashboard_data.trades),
-        "bot_data_keys": list(dashboard_data.bot_data.keys())
-    }
 
 # Update endpoints (for future integration with real trading bots)
 
@@ -3845,9 +3858,14 @@ async def handle_learning_decision(decision: LearningDecision):
                    f"Expected one of {sorted(LEARNING_DECISIONS)}",
         )
 
+    # finding_id becomes a Firestore document id; free text is bounded and
+    # stripped of control characters before it is stored or rendered.
+    finding_id = validate_document_id(decision.finding_id, field="finding_id")
+    notes = clean_text(decision.user_notes, field="user_notes")
+
     try:
         db = firestore.Client()
-        doc_ref = db.collection("learning_candidates").document(decision.finding_id)
+        doc_ref = db.collection("learning_candidates").document(finding_id)
 
         # Verify document exists
         doc = doc_ref.get()
@@ -3861,7 +3879,7 @@ async def handle_learning_decision(decision: LearningDecision):
         now = datetime.now(timezone.utc).isoformat()
         update_data = {
             "status": decision.decision,
-            "user_notes": decision.user_notes,
+            "user_notes": notes,
             f"{decision.decision}_at": now,
             "decided_at": now,
         }
@@ -4382,6 +4400,7 @@ async def update_audit_finding_status(key: str, decision: AuditFindingDecision,
     if not is_valid_session(session_id):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
+    finding_key = validate_document_id(key, field="finding_key")
     decision_name = (decision.decision or "").strip().lower()
     target = {
         "resolve": "resolved",
@@ -4394,14 +4413,14 @@ async def update_audit_finding_status(key: str, decision: AuditFindingDecision,
             detail="decision must be one of: resolve, dismiss, reopen",
         )
 
-    reason = (decision.reason or "").strip()
+    reason = clean_text(decision.reason, field="reason")
     if not reason:
         reason = f"{decision_name}d by operator"
-    if decision_name in ("dismiss", "reopen") and not (decision.reason or "").strip():
+    if decision_name in ("dismiss", "reopen") and not clean_text(decision.reason, field="reason"):
         # A terminal decision without a stated reason is not auditable.
         raise HTTPException(status_code=400, detail="reason is required to dismiss or reopen")
 
-    actor = (decision.actor or "").strip() or "operator"
+    actor = clean_text(decision.actor, field="actor", max_length=100) or "operator"
     now = datetime.now(timezone.utc).isoformat()
     update = {
         "status": target,
@@ -4417,7 +4436,7 @@ async def update_audit_finding_status(key: str, decision: AuditFindingDecision,
 
     try:
         db = getattr(dashboard_data, "db", None) or firestore.Client()
-        doc_ref = db.collection("audit_findings").document(key)
+        doc_ref = db.collection("audit_findings").document(finding_key)
         doc = doc_ref.get()
         if not doc.exists:
             raise HTTPException(status_code=404, detail=f"Audit finding '{key}' not found")
@@ -4472,8 +4491,8 @@ async def get_historical_bars(symbol: str, bars: int = 50):
         ]
     """
     try:
-        # Get bot_id from symbol (nvda, msft, etc.)
-        bot_id = symbol.lower()
+        # Validate before using the symbol as a Firestore document id.
+        bot_id = validate_ticker(symbol).lower()
 
         # Read historical bars from Firestore (stored by bot)
         doc = dashboard_data.db.collection('historical_bars').document(bot_id).get()
@@ -4495,6 +4514,8 @@ async def get_historical_bars(symbol: str, bars: int = 50):
         print(f"Returning {len(result)} historical bars for {symbol} (from IBKR via Firestore)")
         return result
 
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"Error fetching historical bars from Firestore: {e}")
         return []
@@ -4846,11 +4867,9 @@ async def accept_stock_pick(request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON body")
 
-    symbol = (body.get("symbol") or "").upper().strip()
-    if not symbol or not re.match(r"^[A-Z0-9.\-]{1,10}$", symbol):
-        raise HTTPException(status_code=400, detail="Invalid ticker symbol")
+    symbol = validate_ticker(body.get("symbol"))
 
-    notes = body.get("notes", "")
+    notes = clean_text(body.get("notes", ""), field="notes")
 
     try:
         from stockpicker.firestore_utils import run_stock_pick_rmw
@@ -4951,12 +4970,10 @@ async def reject_stock_pick(request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON body")
 
-    symbol = (body.get("symbol") or "").upper().strip()
-    if not symbol or not re.match(r"^[A-Z0-9.\-]{1,10}$", symbol):
-        raise HTTPException(status_code=400, detail="Invalid ticker symbol")
+    symbol = validate_ticker(body.get("symbol"))
 
-    reason = body.get("reason", "OPERATOR_DISCRETION")
-    notes = body.get("notes", "")
+    reason = clean_text(body.get("reason", "OPERATOR_DISCRETION"), field="reason", max_length=200)
+    notes = clean_text(body.get("notes", ""), field="notes")
 
     try:
         from stockpicker.firestore_utils import run_stock_pick_rmw
@@ -5021,9 +5038,7 @@ async def get_parameter_advice(
     if not is_valid_session(session_id):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    sym = symbol.upper().strip()
-    if not sym or not re.match(r"^[A-Z0-9.\-]{1,10}$", sym):
-        raise HTTPException(status_code=400, detail="Invalid ticker symbol")
+    sym = validate_ticker(symbol)
 
     from stockpicker.parameter_advisor import generate_expert_parameter_advice
 
@@ -5097,9 +5112,7 @@ async def provision_bot_from_pick(request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON body")
 
-    symbol = (body.get("symbol") or "").upper().strip()
-    if not symbol or not re.match(r"^[A-Z0-9.\-]{1,10}$", symbol):
-        raise HTTPException(status_code=400, detail="Invalid ticker symbol")
+    symbol = validate_ticker(body.get("symbol"))
 
     strategy_track = (body.get("strategy_track") or "TOTAL_RETURN").upper()
     capital_allocation = float(body.get("capital_allocation") or 10000.0)

@@ -190,7 +190,7 @@ class TestServer:
         monkeypatch.setenv("DASHBOARD_ACCESS_SECRET", TEST_SECRET)
         client = TestClient(main.app)
         res = client.post("/authenticate", json={"access_code": ac.today_code()})
-        assert res.status_code == 400
+        assert res.status_code == 401
 
     def test_authenticate_still_accepts_the_date_code_without_a_secret(
         self, monkeypatch

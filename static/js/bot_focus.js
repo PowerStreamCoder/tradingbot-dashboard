@@ -5228,13 +5228,25 @@ async function updateLogsData() {
                 logEntry.style.display = 'none';
             }
 
+            // Log text is operator/bot supplied: insert it as text, never as
+            // markup. A payload in `log.message` used to execute via innerHTML.
             logEntry.innerHTML = `
-                <span class="log-time">${log.timestamp || '--:--:--'}</span>
-                <span class="log-severity ${log.severity?.toLowerCase() || 'info'}">${log.severity || 'Info'}</span>
-                <span class="log-component">${log.component || 'System'}</span>
-                <span class="log-event">${log.event || 'Event'}</span>
-                <span class="log-message">${log.message || ''}</span>
+                <span class="log-time"></span>
+                <span class="log-severity"></span>
+                <span class="log-component"></span>
+                <span class="log-event"></span>
+                <span class="log-message"></span>
             `;
+            const severityEl = logEntry.querySelector('.log-severity');
+            const severityClass = (log.severity || 'info').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+            if (severityClass) {
+                severityEl.classList.add(severityClass);
+            }
+            logEntry.querySelector('.log-time').textContent = log.timestamp || '--:--:--';
+            severityEl.textContent = log.severity || 'Info';
+            logEntry.querySelector('.log-component').textContent = log.component || 'System';
+            logEntry.querySelector('.log-event').textContent = log.event || 'Event';
+            logEntry.querySelector('.log-message').textContent = log.message || '';
             logsContainer.appendChild(logEntry);
         });
 

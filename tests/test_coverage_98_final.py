@@ -697,9 +697,17 @@ def test_main_remaining_branches(auth_client):
         res_dep = asyncio.run(get_pnl_statement())
         assert res_dep == {"pnl": 0.0}
 
-    # Line 1739: Direct call to health_check()
-    hc = asyncio.run(health_check())
-    assert hc["status"] == "healthy"
+    # Direct call to the surviving (rate-limited) health_check(). The old
+    # duplicate route exposed an argument-free function; the limiter needs a
+    # Request, so supply a minimal one.
+    from starlette.requests import Request
+    health_request = Request({
+        "type": "http", "method": "GET", "path": "/api/health",
+        "headers": [], "query_string": b"", "root_path": "",
+        "scheme": "http", "client": ("127.0.0.1", 12345),
+    })
+    hc = asyncio.run(health_check(health_request))
+    assert json.loads(hc.body)["status"] == "healthy"
 
     # Line 1809: Logs update missing botId
     res_bad_log = client.post("/api/logs/update", json={"logs": ["line1"]})

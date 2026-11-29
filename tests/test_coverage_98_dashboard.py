@@ -329,9 +329,10 @@ class TestAuthMiddlewareAndPages:
             assert "dashboard_session" in res.cookies
             mock_doc.set.assert_called()
 
-        # Invalid access code
+        # Invalid access code: a verify failure is a clean 401, not a 400 that
+        # leaked the underlying exception text.
         res = client.post("/authenticate", json={"access_code": "000000"})
-        assert res.status_code == 400
+        assert res.status_code == 401
 
         # Bad json body
         res = client.post("/authenticate", content="not json")

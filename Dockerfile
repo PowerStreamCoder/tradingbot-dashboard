@@ -18,6 +18,8 @@ COPY access_code.py .
 # Vendored session calendar (tradingbot-bots/trading/market_hours.py) used by
 # the order-endpoint market-hours gate (#98). Keep in sync with that repo.
 COPY market_hours.py .
+# Input/CORS/OpenAPI hardening helpers imported by main.py at startup.
+COPY security_hardening.py .
 COPY config ./config
 COPY static ./static
 COPY templates ./templates
