@@ -111,11 +111,22 @@ def test_agent_efficiency_api_unauthenticated(client):
 # ---------------------------------------------------------------------------
 
 def test_agent_efficiency_page_authenticated(client):
-    """Authenticated request should serve agent_efficiency.html."""
+    """Authenticated request should serve agent_efficiency.html with UX layout controls."""
     response = client.get("/agent-efficiency", cookies={"dashboard_session": SESSION_ID})
     assert response.status_code == 200
     assert "text/html" in response.headers.get("content-type", "")
     assert "Agent Efficiency" in response.text
+    for expected_id in (
+        "agentFleetGrid",
+        "clearAgentFocusBtn",
+        "effectivenessScopePill",
+        "driftScopePill",
+        "auditScopePill",
+        "effectivenessEmptyState",
+        "driftEmptyState",
+        "latencyEmptyState",
+    ):
+        assert expected_id in response.text
 
 
 def test_agent_efficiency_page_not_found(client):

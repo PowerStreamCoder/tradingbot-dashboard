@@ -11,7 +11,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
     <!-- Stylesheets -->
     <link rel="stylesheet" href="/static/css/bot_focus.css?v=2.9.1">
-    <link rel="stylesheet" href="/static/css/agent_efficiency.css?v=1.0.0">
+    <link rel="stylesheet" href="/static/css/agent_efficiency.css?v=1.1.0">
     <!-- Chart.js -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 </head>
@@ -121,9 +121,21 @@
         </div>
 
         <!-- 7-Agent Fleet Overview Grid -->
-        <div class="agent-fleet-grid" id="agentFleetGrid">
-            <!-- Dynamically populated by agent_efficiency.js -->
-        </div>
+        <section class="fleet-section" aria-label="Autonomous Agent Fleet Scorecard">
+            <div class="section-header-bar">
+                <div class="section-title-group">
+                    <h2 class="section-title">Autonomous Agent Fleet</h2>
+                    <span class="section-subtitle">Click any card to focus the effectiveness trend below</span>
+                </div>
+                <button type="button" class="clear-focus-pill" id="clearAgentFocusBtn" onclick="selectAgentFocus('all')" style="display: none;">
+                    <span>Clear Focus: <strong id="focusedAgentName"></strong></span>
+                    <span aria-hidden="true">✕</span>
+                </button>
+            </div>
+            <div class="agent-fleet-grid" id="agentFleetGrid">
+                <!-- Dynamically populated by agent_efficiency.js -->
+            </div>
+        </section>
 
         <!-- Filter Toolbar -->
         <div class="filter-toolbar">
@@ -143,11 +155,11 @@
                 <label class="filter-label" for="agentFilter">Agent Focus:</label>
                 <select id="agentFilter" class="filter-select" onchange="onAgentFilterChange()">
                     <option value="all">All Agents</option>
-                    <option value="AdaptivePnLAgent">AdaptivePnLAgent</option>
+                    <option value="AgentOrchestrator">AgentOrchestrator</option>
                     <option value="AdaptiveEntryAgent">AdaptiveEntryAgent</option>
+                    <option value="AdaptivePnLAgent">AdaptivePnLAgent</option>
                     <option value="AdaptiveCoveredCallAgent">AdaptiveCoveredCallAgent</option>
                     <option value="AdaptiveFeedbackEngine">AdaptiveFeedbackEngine</option>
-                    <option value="AgentOrchestrator">AgentOrchestrator</option>
                     <option value="LearningEngine">LearningEngine</option>
                     <option value="TradeLogAuditor">TradeLogAuditor</option>
                 </select>
@@ -165,30 +177,49 @@
         <!-- Interactive Charts Grid -->
         <div class="charts-grid">
             <div class="chart-card">
-                <h3>📈 Rolling Effectiveness Score (S<sub>t</sub>)</h3>
+                <div class="chart-card-header">
+                    <h3>📈 Rolling Effectiveness Score (S<sub>t</sub>)</h3>
+                    <span class="scope-pill" id="effectivenessScopePill">All Agents · 7d</span>
+                </div>
                 <div class="chart-container">
                     <canvas id="effectivenessChart"></canvas>
+                    <div class="chart-empty-state" id="effectivenessEmptyState" style="display: none;">
+                        No effectiveness history recorded for this selection.
+                    </div>
                 </div>
             </div>
             <div class="chart-card">
-                <h3>⚖️ Parameter Drift vs ±35% Safety Clamps</h3>
+                <div class="chart-card-header">
+                    <h3>⚖️ Parameter Drift vs ±35% Safety Clamps</h3>
+                    <span class="scope-pill" id="driftScopePill">NVDA (Default)</span>
+                </div>
                 <div class="chart-container">
                     <canvas id="parameterDriftChart"></canvas>
+                    <div class="chart-empty-state" id="driftEmptyState" style="display: none;">
+                        No parameter drift telemetry available for this bot.
+                    </div>
                 </div>
             </div>
-            <div class="chart-card" style="grid-column: 1 / -1;">
-                <h3>⚡ Cascade Execution Phase Latency Distribution (SLA ≤ 500ms)</h3>
+            <div class="chart-card chart-card-wide">
+                <div class="chart-card-header">
+                    <h3>⚡ Cascade Execution Phase Latency Distribution (SLA ≤ 500ms)</h3>
+                    <span class="scope-pill">Fleet SLA</span>
+                </div>
                 <div class="chart-container">
                     <canvas id="latencyChart"></canvas>
+                    <div class="chart-empty-state" id="latencyEmptyState" style="display: none;">
+                        No cascade latency samples recorded yet.
+                    </div>
                 </div>
             </div>
         </div>
 
         <!-- Action Audit Drill-Down Table -->
         <div class="efficiency-card">
-            <h3 style="margin-top:0; font-size:1.1rem; color:#f8fafc; display:flex; align-items:center; gap:8px;">
-                <span>📋</span> Action Audit &amp; Resolution Ledger
-            </h3>
+            <div class="chart-card-header audit-header">
+                <h3><span>📋</span> Action Audit &amp; Resolution Ledger</h3>
+                <span class="scope-pill" id="auditScopePill">NVDA (Default)</span>
+            </div>
             <div class="audit-table-wrapper">
                 <table class="audit-table" id="auditTable">
                     <thead>
@@ -213,6 +244,6 @@
     </div>
 
     <!-- Script -->
-    <script src="/static/js/agent_efficiency.js?v=1.0.0"></script>
+    <script src="/static/js/agent_efficiency.js?v=1.1.0"></script>
 </body>
 </html>
