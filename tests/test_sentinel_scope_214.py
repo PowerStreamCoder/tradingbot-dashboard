@@ -19,6 +19,30 @@ from stockpicker.sentinel import (
 )
 
 
+def _full(score, **extra):
+    """A scorer payload with every expected source available."""
+    payload = {
+        "score": score,
+        "data_quality": "FULL",
+        "is_degraded": False,
+        "missing_sources": [],
+    }
+    payload.update(extra)
+    return payload
+
+
+def _full_cc(**extra):
+    """An income-screener payload with real options/earnings data."""
+    payload = {
+        "data_quality": "FULL",
+        "is_degraded": False,
+        "missing_sources": [],
+        "used_synthetic_options": False,
+    }
+    payload.update(extra)
+    return payload
+
+
 def _config_bots(tmp_path, bots):
     path = tmp_path / "bots.json"
     path.write_text(json.dumps({"bots": bots}))
@@ -109,7 +133,7 @@ def _flat_or_open_position(has_open):
 @patch("stockpicker.core.compute_fundamental_score")
 def test_tier2_suppressed_for_flat_but_mirrored(mock_score, mock_hydrate):
     mock_hydrate.return_value = _flat_or_open_position(False)
-    mock_score.return_value = {"score": 40.0}
+    mock_score.return_value = _full(40.0)
     db = MagicMock()
 
     with patch("stockpicker.firestore_utils.run_stock_pick_rmw") as mock_rmw, \
@@ -134,7 +158,7 @@ def test_tier2_suppressed_for_flat_but_mirrored(mock_score, mock_hydrate):
 @patch("stockpicker.core.compute_fundamental_score")
 def test_tier2_delivered_for_open_position(mock_score, mock_hydrate):
     mock_hydrate.return_value = _flat_or_open_position(True)
-    mock_score.return_value = {"score": 40.0}
+    mock_score.return_value = _full(40.0)
     db = MagicMock()
 
     with patch("stockpicker.sentinel._persist_bot_telemetry") as mock_bot_write:
@@ -150,7 +174,7 @@ def test_tier2_delivered_for_open_position(mock_score, mock_hydrate):
 @patch("stockpicker.core.compute_fundamental_score")
 def test_tier1_posture_still_delivered_while_flat(mock_score, mock_hydrate):
     mock_hydrate.return_value = _flat_or_open_position(False)
-    mock_score.return_value = {"score": 70.0}
+    mock_score.return_value = _full(70.0)
     db = MagicMock()
 
     with patch("stockpicker.sentinel._persist_bot_telemetry") as mock_bot_write:
@@ -169,7 +193,7 @@ def test_unmapped_symbol_is_reported_and_not_written_to_bot(mock_score, mock_hyd
         "symbol": "UNMAPPED", "client_id": None, "entry_score": 80.0,
         "strategy_track": "TOTAL_RETURN", "has_open_position": True,
     }]
-    mock_score.return_value = {"score": 82.0}
+    mock_score.return_value = _full(82.0)
     bots_collection = MagicMock()
     db = MagicMock()
     db.collection.side_effect = lambda name: bots_collection if name == "bots" else MagicMock()
@@ -238,7 +262,7 @@ def test_non_numeric_entry_score_degrades(mock_score, mock_hydrate):
 @patch("stockpicker.core.compute_fundamental_score")
 def test_mirror_ignores_non_dict_accepted_items(mock_score, mock_hydrate):
     mock_hydrate.return_value = _flat_or_open_position(True)
-    mock_score.return_value = {"score": 82.0}
+    mock_score.return_value = _full(82.0)
     db = MagicMock()
 
     def _fake_rmw(doc_ref, mutate_fn, db):
