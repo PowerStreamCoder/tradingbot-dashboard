@@ -3738,11 +3738,18 @@ def _sync_learning_rows_for_audit_decision(
 
 
 #: Terminal-but-retained states for learning candidates. Records are never deleted.
-LEARNING_ARCHIVED_STATUSES = {"archived", "expired"}
+#: Structured exit-surface decisions are also terminal: they record why a card
+#: was accepted/deferred/routed, so the active queue must not keep showing it.
+LEARNING_ARCHIVED_STATUSES = {
+    "archived", "expired", "keep_as_is", "backtest_buffer", "fix_telemetry",
+}
 # ``pending_review`` is accepted as a *restore* decision so retained records can be
 # returned to the active queue without deleting or recreating the document.
 LEARNING_DECISIONS = {
     "approved", "modified", "rejected", "archived", "expired", "pending_review",
+    # Structured exit-surface review outcomes. These are decision-only states:
+    # no config is applied and no telemetry is rewritten on the server.
+    "keep_as_is", "backtest_buffer", "fix_telemetry",
 }
 
 
@@ -3836,6 +3843,7 @@ class LearningDecision(BaseModel):
     finding_id: str
     # "approved" | "modified" | "rejected" | "archived" | "expired"
     # | "pending_review" (restore a retained record to the active queue)
+    # | "keep_as_is" | "backtest_buffer" | "fix_telemetry" (structured review)
     decision: str
     user_notes: Optional[str] = ""
 
@@ -3942,6 +3950,9 @@ async def get_learning_stats(response: Response = None):
             "total_rejected": 0,
             "total_archived": 0,
             "total_expired": 0,
+            "total_keep_as_is": 0,
+            "total_backtest_buffer": 0,
+            "total_fix_telemetry": 0,
             # Writers emit critical/opportunity as well; buckets must exist or
             # those candidates vanish from the tiles even though they are listed.
             "by_priority": {"critical": 0, "high": 0, "medium": 0, "low": 0,
