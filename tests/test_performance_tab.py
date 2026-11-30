@@ -1022,6 +1022,25 @@ def test_unrealized_pnl_marks_final_session():
     assert bot.rating_grade == "N/A"
 
 
+def test_bucketed_firestore_overview_populates_unrealized_pnl():
+    """Performance engine must read unrealizedPnL from production botN -> bucketM overview."""
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "client_id": 4, "allocated_capital": 50000.0}]
+    bot_overview = {
+        "bot4": {
+            "symbol": "NVDA",
+            "bucket1": {"entryPrice": 120.0, "quantity": 100, "unrealizedPnL": 650.0},
+            "bucket2": {"entryPrice": None, "unrealizedPnL": 5000.0},
+        }
+    }
+    res = calculate_engine_performance(
+        trades=[], bot_overview_data=bot_overview,
+        bot_configs=cfg, period="1W", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    bot = next(b for b in res.bots if b.symbol == "NVDA")
+    assert bot.unrealized_pnl == 650.0
+    assert bot.net_pnl == 650.0
+
+
 def test_bot_calmar_guard_with_sparse_trades():
     """Issue #146 F3: 5 trades over 2 days must not produce a bot Calmar."""
     trades = [

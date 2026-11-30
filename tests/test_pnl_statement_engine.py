@@ -312,6 +312,120 @@ class TestPnLStatementEngine(unittest.TestCase):
         self.assertTrue(all(pt == 0.0 for pt in st_live.equity_curve.benchmark_returns_pct))
         self.assertEqual(st_live.risk_insights[0].title, "No Live Trading Bots Active")
 
+    def test_bucketed_firestore_bot_overview_unrealized_pnl(self):
+        """Production bot_overview/current stores botN -> bucketM -> unrealizedPnL (camelCase)."""
+        firestore_overview = {
+            # bot4 has explicit symbol and two active buckets + one cleared bucket with stale unrealizedPnL
+            "bot4": {
+                "symbol": "NVDA",
+                "currentPrice": 135.0,
+                "bucket1": {
+                    "entryPrice": 130.0,
+                    "quantity": 100,
+                    "side": "long",
+                    "currentPrice": 135.0,
+                    "unrealizedPnL": 495.50,
+                },
+                "bucket2": {
+                    "entryPrice": 132.0,
+                    "quantity": 50,
+                    "side": "long",
+                    # Omit unrealizedPnL to verify mark-to-market fallback using parent currentPrice
+                },
+                "bucket3": {
+                    "entryPrice": None,
+                    # Stale field left behind by Firestore merge=True on bucket clear must be ignored
+                    "unrealizedPnL": 9999.0,
+                },
+            },
+            # bot3 omits top-level 'symbol' (resolved via client_id=3 -> IWM) and has a short downward bucket
+            "bot3": {
+                "bucket1001": {
+                    "entryPrice": 215.0,
+                    "quantity": 40,
+                    "side": "short",
+                    "currentPrice": 212.0,
+                    "unrealizedPnL": 118.25,
+                }
+            },
+        }
+
+        statement = aggregate_portfolio_pnl(
+            trades=self.mock_trades,
+            bot_overview_data=firestore_overview,
+            bot_configs=self.mock_configs,
+            period="YTD",
+            bot_scope="ALL",
+            now=self.now,
+        )
+
+        # NVDA: 495.50 + (135.0 - 132.0) * 50 = 645.50
+        # IWM:  118.25
+        # Total unrealized = 763.75; realized = 1070.0; total_net = 1833.75
+        self.assertEqual(statement.executive_kpis.unrealized_pnl, 763.75)
+        self.assertEqual(statement.executive_kpis.total_net_pnl, 1833.75)
+
+        nvda_bot = next(b for b in statement.bot_attribution if b.symbol == "NVDA")
+        iwm_bot = next(b for b in statement.bot_attribution if b.symbol == "IWM")
+        self.assertEqual(nvda_bot.unrealized_pnl, 645.50)
+        self.assertEqual(nvda_bot.deployed_capital, 19600.0)  # 100*130 + 50*132
+        self.assertEqual(iwm_bot.unrealized_pnl, 118.25)
+        self.assertEqual(iwm_bot.deployed_capital, 8600.0)   # 40*215
+
+    def test_bucketed_overview_extract_edge_cases(self):
+        """extract_bot_overview_metrics handles raw Firestore envelope, lists, and bad numbers."""
+        from services.pnl_statement_engine import extract_bot_overview_metrics
+
+        envelope = {
+            "data": {
+                "bot4": {
+                    "symbol": "NVDA",
+                    "trading_mode": "paper",
+                    "bucket1": {
+                        "entryPrice": 120.0,
+                        "quantity": 10,
+                        "unrealizedPnL": "not-a-number",
+                        "currentPrice": 125.0,
+                    },
+                    "bucket2": {
+                        "entryPrice": 120.0,
+                        "quantity": 10,
+                        "unrealizedPnL": 50.0,
+                        "trading_mode": "live",
+                    },
+                },
+                "bot99": {"bucket1": {"entryPrice": 10.0, "unrealizedPnL": 25.0}},  # unknown bot99
+                "bad_entry": "not-a-dict",
+            },
+            "updated_at": "2026-10-05T12:00:00Z",
+        }
+        unr_paper, dep_paper = extract_bot_overview_metrics(envelope, self.mock_configs, mode="paper")
+        # bucket1 falls back to (125-120)*10=50; bucket2 is filtered out in paper mode
+        self.assertEqual(unr_paper["NVDA"], 50.0)
+        self.assertEqual(dep_paper["NVDA"], 1200.0)
+
+        unr_live, _ = extract_bot_overview_metrics(envelope, self.mock_configs, mode="live")
+        self.assertNotIn("NVDA", unr_live)
+
+        # Top-level live bot filtered in paper mode, and paper bucket filtered in live mode
+        mixed_modes = {
+            "bot4": {"symbol": "NVDA", "trading_mode": "live", "bucket1": {"entryPrice": 100.0, "quantity": 1, "unrealizedPnL": 10.0}},
+            "bot3": {"symbol": "IWM", "bucket1": {"entryPrice": 100.0, "quantity": 1, "unrealizedPnL": 20.0, "trading_mode": "paper"}},
+        }
+        unr_p, _ = extract_bot_overview_metrics(mixed_modes, self.mock_configs, mode="paper")
+        self.assertNotIn("NVDA", unr_p)
+        self.assertEqual(unr_p["IWM"], 20.0)
+        unr_l, _ = extract_bot_overview_metrics(mixed_modes, self.mock_configs, mode="live")
+        self.assertEqual(unr_l["NVDA"], 10.0)
+        self.assertEqual(unr_l["IWM"], 0.0)
+
+        list_overview = [{"client_id": 3, "bucket1": {"entryPrice": 200.0, "quantity": 5, "unrealizedPnL": -30.0}}]
+        unr_list, dep_list = extract_bot_overview_metrics(list_overview, self.mock_configs, mode="both")
+        self.assertEqual(unr_list["IWM"], -30.0)
+        self.assertEqual(dep_list["IWM"], 1000.0)
+
+        self.assertEqual(extract_bot_overview_metrics("invalid", self.mock_configs), ({}, {}))
+
 
 if __name__ == '__main__':
     unittest.main()

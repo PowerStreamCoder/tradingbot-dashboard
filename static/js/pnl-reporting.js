@@ -137,6 +137,7 @@ function renderExecutiveKPIs(kpis) {
     const kpiUnrealizedSplit = document.getElementById('kpiUnrealizedSplit');
     if (kpiUnrealizedSplit) {
         kpiUnrealizedSplit.textContent = formatCurrency(kpis.unrealized_pnl, true);
+        kpiUnrealizedSplit.className = `font-mono ${kpis.unrealized_pnl > 0 ? 'val-pos' : (kpis.unrealized_pnl < 0 ? 'val-neg' : '')}`.trim();
     }
 
     // Profit Factor & Win Rate

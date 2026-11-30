@@ -293,6 +293,170 @@ def calculate_max_drawdown(nav_series: List[float]) -> float:
     return round(max_dd * 100.0, 2)
 
 
+def _first_finite_float(mapping: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[float]:
+    """Return the first finite float for any key in ``keys``, or None."""
+    for key in keys:
+        val = mapping.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num):
+            return num
+    return None
+
+
+def _resolve_overview_symbol(
+    key: Any,
+    val: Dict[str, Any],
+    config_by_client_id: Dict[Any, Dict[str, Any]],
+) -> str:
+    """Resolve a bot_overview entry's ticker symbol from payload or client_id."""
+    sym = str(val.get("symbol") or "").upper().strip()
+    if sym:
+        return sym
+
+    cid = val.get("client_id") if val.get("client_id") is not None else val.get("botId")
+    if cid is not None:
+        cfg = config_by_client_id.get(cid) or config_by_client_id.get(str(cid))
+        if cfg and cfg.get("symbol"):
+            return str(cfg["symbol"]).upper().strip()
+
+    key_str = str(key or "").strip()
+    if key_str.lower().startswith("bot"):
+        suffix = key_str[3:]
+        if suffix.isdigit():
+            cfg = config_by_client_id.get(int(suffix)) or config_by_client_id.get(suffix)
+            if cfg and cfg.get("symbol"):
+                return str(cfg["symbol"]).upper().strip()
+        return ""
+
+    return key_str.upper()
+
+
+def _extract_bucket_metrics(
+    bucket: Dict[str, Any],
+    parent_bot: Dict[str, Any],
+    norm_mode: str,
+) -> Optional[Tuple[float, float]]:
+    """Extract (unrealized_pnl, deployed_capital) for one active bucket, or None if inactive/filtered."""
+    b_mode = (bucket.get("trading_mode") or bucket.get("mode") or "").lower().strip()
+    if norm_mode == "paper" and b_mode == "live":
+        return None
+    if norm_mode == "live" and b_mode == "paper":
+        return None
+
+    # Cleared buckets in Firestore carry entryPrice=None while merge=True may leave
+    # stale fields behind; skip any bucket without an active entry price.
+    entry_price = _first_finite_float(bucket, ("entryPrice", "entry_price"))
+    if entry_price is None:
+        return None
+
+    qty = abs(_first_finite_float(bucket, ("quantity", "shares")) or 0.0)
+    deployed = qty * entry_price
+
+    unrealized = _first_finite_float(bucket, ("unrealizedPnL", "unrealized_pnl", "unrealizedPnl"))
+    if unrealized is None and qty > 0:
+        curr_price = _first_finite_float(bucket, ("currentPrice", "current_price"))
+        if curr_price is None:
+            curr_price = _first_finite_float(parent_bot, ("currentPrice", "current_price"))
+        if curr_price is not None:
+            side = str(bucket.get("side") or "long").lower().strip()
+            unrealized = (entry_price - curr_price) * qty if side == "short" else (curr_price - entry_price) * qty
+
+    return (unrealized or 0.0, deployed)
+
+
+def extract_bot_overview_metrics(
+    bot_overview_data: Any,
+    bot_configs: Any = None,
+    mode: str = "all",
+) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """
+    Extract per-symbol ``(unrealized_by_symbol, deployed_by_symbol)`` from ``bot_overview``.
+
+    Supports both the production Firestore bucketed schema written by
+    ``tradingbot-bots/trading/dashboard.py`` (``{"bot3": {"symbol": "IWM",
+    "bucket1": {"entryPrice": ..., "quantity": ..., "unrealizedPnL": ...}}}``)
+    and flat legacy/test payloads (``{"nvda": {"symbol": "NVDA",
+    "unrealized_pnl": ...}}`` or ``{"NVDA": {"unrealizedPnl": ...}}``).
+    """
+    unrealized_by_symbol: Dict[str, float] = {}
+    deployed_by_symbol: Dict[str, float] = {}
+
+    if not bot_overview_data:
+        return unrealized_by_symbol, deployed_by_symbol
+
+    norm_mode = (mode or "all").lower().strip()
+    if norm_mode == "both":
+        norm_mode = "all"
+
+    configs_list = list(bot_configs.values()) if isinstance(bot_configs, dict) else (bot_configs or [])
+    config_by_client_id: Dict[Any, Dict[str, Any]] = {}
+    for cfg in configs_list:
+        if isinstance(cfg, dict) and cfg.get("client_id") is not None:
+            cid = cfg["client_id"]
+            config_by_client_id[cid] = cfg
+            config_by_client_id[str(cid)] = cfg
+
+    # Unwrap raw Firestore document envelope if caller passed {"data": {...}}
+    source = bot_overview_data
+    if (
+        isinstance(source, dict)
+        and isinstance(source.get("data"), dict)
+        and all(k in ("data", "updated_at") for k in source.keys())
+    ):
+        source = source["data"]
+
+    if isinstance(source, dict):
+        items = list(source.items())
+    elif isinstance(source, list):
+        items = [(idx, entry) for idx, entry in enumerate(source)]
+    else:
+        return unrealized_by_symbol, deployed_by_symbol
+
+    for key, val in items:
+        if not isinstance(val, dict):
+            continue
+
+        sym = _resolve_overview_symbol(key, val, config_by_client_id)
+        if not sym:
+            continue
+
+        pos_mode = (val.get("trading_mode") or val.get("mode") or "").lower().strip()
+        if norm_mode == "paper" and pos_mode == "live":
+            continue
+        if norm_mode == "live" and pos_mode == "paper":
+            continue
+
+        bucket_dicts = [
+            bv for bk, bv in val.items()
+            if str(bk).startswith("bucket") and isinstance(bv, dict)
+        ]
+
+        if bucket_dicts:
+            bot_unrealized = 0.0
+            bot_deployed = 0.0
+            for b_val in bucket_dicts:
+                extracted = _extract_bucket_metrics(b_val, val, norm_mode)
+                if extracted is not None:
+                    b_unr, b_dep = extracted
+                    bot_unrealized += b_unr
+                    bot_deployed += b_dep
+        else:
+            bot_unrealized = _first_finite_float(val, ("unrealized_pnl", "unrealizedPnL", "unrealizedPnl")) or 0.0
+            pos_size = abs(_first_finite_float(val, ("position_size", "quantity", "shares")) or 0.0)
+            avg_cost = _first_finite_float(val, ("avg_cost", "entryPrice", "entry_price", "current_price", "currentPrice")) or 0.0
+            bot_deployed = pos_size * avg_cost
+
+        unrealized_by_symbol[sym] = unrealized_by_symbol.get(sym, 0.0) + bot_unrealized
+        deployed_by_symbol[sym] = round(deployed_by_symbol.get(sym, 0.0) + bot_deployed, 2)
+
+    return unrealized_by_symbol, deployed_by_symbol
+
+
 # ---------------------------------------------------------------------------
 # Core Aggregator Engine
 # ---------------------------------------------------------------------------
@@ -436,28 +600,13 @@ def aggregate_portfolio_pnl(
         else:
             active_symbols = []
 
-    # Extract unrealized P&L from bot_overview
-    unrealized_by_symbol: Dict[str, float] = {}
-    deployed_by_symbol: Dict[str, float] = {}
-
-    if isinstance(bot_overview_data, dict):
-        for key, val in bot_overview_data.items():
-            if isinstance(val, dict):
-                sym = (val.get("symbol") or "").upper()
-                if not sym and key.startswith("bot"):
-                    continue
-                if sym:
-                    pos_mode = (val.get("trading_mode") or val.get("mode") or "").lower().strip()
-                    # Filter position if explicitly tagged with another mode
-                    if norm_mode == "paper" and pos_mode == "live":
-                        continue
-                    if norm_mode == "live" and pos_mode == "paper":
-                        continue
-
-                    unrealized_by_symbol[sym] = float(val.get("unrealized_pnl") or 0.0)
-                    pos_size = abs(float(val.get("position_size") or 0.0))
-                    avg_cost = float(val.get("avg_cost") or val.get("current_price") or 0.0)
-                    deployed_by_symbol[sym] = round(pos_size * avg_cost, 2)
+    # Extract unrealized P&L and deployed capital from bot_overview
+    # (handles both bucketed Firestore bot_overview/current and flat legacy shapes)
+    unrealized_by_symbol, deployed_by_symbol = extract_bot_overview_metrics(
+        bot_overview_data=bot_overview_data,
+        bot_configs=configs_list,
+        mode=norm_mode,
+    )
 
 
     # Build per-bot attribution records
