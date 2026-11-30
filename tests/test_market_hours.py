@@ -12,10 +12,17 @@ Dates below are chosen from the 2026 calendar: 2026-11-10 is a Tuesday,
 2026-11-14 a Saturday, Thanksgiving 2026 falls on Nov 26.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from market_hours import is_market_hours, is_rth, is_us_holiday, is_eu_holiday
+from market_hours import (
+    US_EARLY_CLOSE_SESSIONS_ET,
+    is_market_hours,
+    is_rth,
+    is_us_early_close,
+    is_us_holiday,
+    is_eu_holiday,
+)
 
 ET = ZoneInfo("America/New_York")
 CET = ZoneInfo("Europe/Paris")
@@ -49,6 +56,20 @@ def test_us_pre_open_is_closed():
 
 def test_us_post_close_is_closed():
     assert is_market_hours(et(2026, 11, 10, 16, 1)) is False
+
+
+def test_vendored_early_close_table_matches_the_bots_source():
+    """Re-vendored 2026-11-30: the dashboard gate must share 13:00 ET closes.
+
+    The old copy hard-coded 16:00 ET, so an accepted advisory could be queued
+    by the dashboard and then refused by the bot. This pin catches a reversion.
+    """
+    assert date(2026, 11, 27) in US_EARLY_CLOSE_SESSIONS_ET
+    assert date(2027, 12, 24) in US_EARLY_CLOSE_SESSIONS_ET
+    assert is_us_early_close(et(2026, 11, 27, 10, 0)) is True
+    assert is_market_hours(et(2026, 11, 27, 13, 0)) is True
+    assert is_market_hours(et(2026, 11, 27, 13, 1)) is False
+    assert is_rth(et(2026, 11, 27, 13, 1)) is False
 
 
 def test_us_boundaries_are_inclusive():

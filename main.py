@@ -30,6 +30,7 @@ import re
 import json
 import time
 import hmac
+import hashlib
 
 try:
     from dotenv import load_dotenv
@@ -4467,6 +4468,206 @@ async def update_audit_finding_status(key: str, decision: AuditFindingDecision,
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to update audit finding: {str(e)}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Tier-2 sentinel advisory decisions (sentinel review item 1)
+#
+# Caller decision: an authenticated *human operator* with a valid browser
+# session. The X-API-Key machine credential is deliberately not enough — a
+# verdict is an operator judgement, not a bot-to-bot action.
+#
+# Execution decision: this endpoint only records the verdict. For accept_exit /
+# harvest_now it returns a follow_up pointing at the existing
+# POST /api/close-position route, which the operator (or UI) issues separately.
+# It never queues a command itself and never touches the fleet/flatten paths.
+# ─────────────────────────────────────────────────────────────────────────────
+
+SENTINEL_ADVISORY_DECISIONS = frozenset({"accept_exit", "harvest_now", "dismiss"})
+SENTINEL_ACTIONABLE_DECISIONS = frozenset({"accept_exit", "harvest_now"})
+SENTINEL_DECIDED_STATUS = "OPERATOR_DECIDED"
+
+
+class SentinelAdvisoryDecision(BaseModel):
+    decision: str  # accept_exit | harvest_now | dismiss
+    decided_by: str = "operator"
+    reason: str = ""
+    expected_last_evaluated: str = ""
+
+
+def _decided_session_fingerprint(session_id: Optional[str]) -> str:
+    """Attribute a verdict without persisting a live session credential."""
+    if not session_id:
+        return ""
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
+
+
+def _advisory_follow_up(symbol: str, advisory: dict, decision: str) -> dict:
+    """Describe the normal dashboard command; never queue it here."""
+    positions = advisory.get("positions")
+    if not isinstance(positions, list):
+        positions = []
+    close_covered_calls = (
+        decision == "harvest_now" or advisory.get("action") == "EARLY_CALL_HARVEST"
+    )
+    commands = []
+    for position in positions:
+        if not isinstance(position, dict):
+            continue
+        bucket_group = position.get("bucket_group")
+        bucket_id = position.get("bucket_id")
+        if bucket_group is None or bucket_id is None:
+            continue
+        body = {
+            "symbol": symbol,
+            "bucket_group": bucket_group,
+            "bucket_id": bucket_id,
+            "close_covered_calls": close_covered_calls,
+        }
+        client_id = advisory.get("client_id")
+        if client_id:
+            body["client_id"] = client_id
+        commands.append(body)
+
+    return {
+        "endpoint": "/api/close-position",
+        "method": "POST",
+        "commands": commands,
+        "close_covered_calls": close_covered_calls,
+        "note": (
+            "Decision recorded only. No order was queued by this endpoint. "
+            "Issue the normal close-position command above from the operator "
+            "session (market-hours rules still apply); if no target was "
+            "published with the advisory, select the bucket in the bot view."
+        ),
+    }
+
+
+@app.post("/api/bot-status/{symbol}/thesis-advisory/decision")
+async def decide_thesis_advisory(symbol: str, decision: SentinelAdvisoryDecision,
+                                 request: Request):
+    """Record the operator verdict on a pending Tier-2 sentinel advisory.
+
+    Only a valid dashboard browser session may call this. The verdict is
+    written both to ``bot_status/{symbol}.thesis_advisory`` and to an immutable
+    ``sentinel_advisory_decisions`` record so reporting can count actioned
+    advisories. An accepted exit/harvest is *not* executed here: the response
+    carries the ordinary ``/api/close-position`` request to issue separately.
+    """
+    session_id = request.cookies.get("dashboard_session")
+    if not is_valid_session(session_id):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    ticker = validate_ticker(symbol)
+    decision_name = (decision.decision or "").strip().lower()
+    if decision_name not in SENTINEL_ADVISORY_DECISIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="decision must be one of: accept_exit, harvest_now, dismiss",
+        )
+
+    reason = clean_text(decision.reason, field="reason")
+    if decision_name == "dismiss" and not reason:
+        raise HTTPException(status_code=400, detail="reason is required to dismiss")
+    decided_by = clean_text(decision.decided_by, field="decided_by", max_length=100) or "operator"
+    expected_eval = clean_text(decision.expected_last_evaluated, field="expected_last_evaluated",
+                               max_length=128)
+
+    try:
+        db = getattr(dashboard_data, "db", None) or firestore.Client()
+        doc_ref = db.collection("bot_status").document(ticker.lower())
+        doc = doc_ref.get()
+        if not doc.exists:
+            raise HTTPException(status_code=404, detail=f"bot_status for {ticker} not found")
+        advisory = (doc.to_dict() or {}).get("thesis_advisory")
+        if not isinstance(advisory, dict):
+            raise HTTPException(status_code=404, detail=f"No thesis advisory for {ticker}")
+        if advisory.get("status") != "PENDING_OPERATOR_REVIEW":
+            raise HTTPException(status_code=409, detail="Advisory is no longer pending review")
+        if expected_eval and expected_eval != str(advisory.get("last_evaluated") or ""):
+            raise HTTPException(
+                status_code=409,
+                detail="Advisory changed since it was shown; re-open it and decide again",
+            )
+
+        now = datetime.now(timezone.utc).isoformat()
+        fingerprint = _decided_session_fingerprint(session_id)
+        eval_id = str(advisory.get("last_evaluated") or "unknown")
+        action = str(advisory.get("action") or "unknown")
+        record_id = re.sub(r"[^A-Za-z0-9_.:-]", "_", f"{ticker.lower()}:{eval_id}:{action}")[:150]
+        record = {
+            "symbol": ticker,
+            "action": action,
+            "advisory_last_evaluated": eval_id,
+            "published_at": advisory.get("published_at"),
+            "status": SENTINEL_DECIDED_STATUS,
+            "decision": decision_name,
+            "decided_by": decided_by,
+            "decided_at": now,
+            "reason": reason,
+            "decided_session": fingerprint,
+            "auto_executed": False,
+        }
+        update = {
+            "thesis_advisory.status": SENTINEL_DECIDED_STATUS,
+            "thesis_advisory.decision": decision_name,
+            "thesis_advisory.decided_by": decided_by,
+            "thesis_advisory.decided_at": now,
+            "thesis_advisory.decision_reason": reason,
+            "thesis_advisory.decided_session": fingerprint,
+            "thesis_advisory.decision_record": f"sentinel_advisory_decisions/{record_id}",
+            "thesis_advisory.auto_executed": False,
+        }
+
+        # Write the status transition first, then the append-only record. The
+        # transition is the idempotency guard: a replayed verdict gets a 409
+        # and cannot double-count in reporting.
+        doc_ref.update(update)
+        db.collection("sentinel_advisory_decisions").document(record_id).set(record, merge=True)
+
+        result = {
+            "status": "success",
+            "symbol": ticker,
+            "action": action,
+            "decision": decision_name,
+            "decided_by": decided_by,
+            "decided_at": now,
+            "decision_record": f"sentinel_advisory_decisions/{record_id}",
+        }
+        if decision_name in SENTINEL_ACTIONABLE_DECISIONS:
+            result["follow_up"] = _advisory_follow_up(ticker, advisory, decision_name)
+        else:
+            result["follow_up"] = None
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to record advisory decision: {str(e)}")
+
+
+@app.get("/api/sentinel-advisory-decisions")
+async def get_sentinel_advisory_decisions(limit: int = 50, decision: Optional[str] = None):
+    """Reporting feed: how many advisories were actioned, and by whom."""
+    capped = max(1, min(limit, 200))
+    wanted = (decision or "").strip().lower() or None
+    try:
+        db = getattr(dashboard_data, "db", None) or firestore.Client()
+        docs = db.collection("sentinel_advisory_decisions").get()
+        records = [doc.to_dict() or {} for doc in docs if getattr(doc, "exists", True)]
+        if wanted:
+            records = [r for r in records if str(r.get("decision") or "").lower() == wanted]
+        records.sort(key=lambda r: str(r.get("decided_at") or ""), reverse=True)
+        counts: Dict[str, int] = {}
+        for record in records:
+            key = str(record.get("decision") or "unknown")
+            counts[key] = counts.get(key, 0) + 1
+        return {
+            "total": len(records),
+            "counts": counts,
+            "decisions": records[:capped],
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch advisory decisions: {str(e)}")
 
 
 @app.get("/api/historical-bars/{symbol}")
