@@ -741,6 +741,16 @@ function renderFreshness(data) {
     const lastUp = document.getElementById('lastUpdate');
     if (!lastUp) return;
 
+    // Operator verification/trial trades are excluded from all statistics.
+    // Show the count so the exclusion is auditable rather than silent.
+    const excludedBadge = document.getElementById('manualExcludedBadge');
+    if (excludedBadge) {
+        const n = Number(data && data.manual_trades_excluded) || 0;
+        excludedBadge.style.display = n > 0 ? '' : 'none';
+        const excludedCount = document.getElementById('manualExcludedCount');
+        if (excludedCount) excludedCount.innerText = `${n}`;
+    }
+
     const fmt = (iso) => {
         if (!iso) return null;
         const d = new Date(iso);

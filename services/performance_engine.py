@@ -23,6 +23,11 @@ Data integrity principles (v2.0.0):
   than substituted with a hard-coded "typical" constant.
 - Grades are suppressed (``N/A``) until a minimum sample size is reached, and
   risk ratios are only annualized once enough daily observations exist.
+- Operator actions are not strategy evidence. Trades entered manually from the
+  dashboard and positions closed manually (dashboard/CLI/console/kill-switch)
+  are excluded from every statistic here; the exclusion is reported in
+  ``manual_trades_excluded`` so it stays auditable. Financial/audit views are
+  unaffected. Pass ``include_manual=True`` to opt back in.
 """
 
 from typing import List, Dict, Any, Optional, Tuple
@@ -46,6 +51,84 @@ from services.pnl_statement_engine import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Manual-trigger provenance (entries AND closures)
+# ---------------------------------------------------------------------------
+# Mirrors ``tradingbot-bots/trading/entry_provenance.py`` and extends it to
+# exits. Manual dashboard entries are operator verification/trial actions that
+# bypass the strategy thesis; manual closures are operator-driven as well.
+# Neither is valid evidence for an engine performance scorecard.
+MANUAL_ENTRY_SOURCE = "manual_dashboard"
+_MANUAL_ENTRY_REASON_TOKENS = frozenset({"manual_dashboard", "MANUAL_DASHBOARD"})
+# Operator-driven closures: dashboard "Close Position", CLI, interactive
+# console prompts and the fleet kill-switch. Automated risk exits
+# ("daily_loss_limit", "portfolio_liquidation") are deliberately NOT manual.
+_MANUAL_EXIT_REASON_TOKENS = frozenset({
+    "manual_dashboard",
+    "MANUAL_DASHBOARD",
+    "manual",
+    "manual_close",
+    "exit_close_all",
+    "exit_close_profitable",
+    "cli_close_all",
+    "fleet_kill_flatten_all",
+})
+
+
+def entry_source_of(record: Any) -> str:
+    """Normalized entry source of a trade record; explicit source wins."""
+    if not isinstance(record, dict):
+        return "unknown"
+    for key in ("entrySource", "entry_source"):
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    meta = record.get("entry_metadata")
+    if isinstance(meta, dict):
+        value = meta.get("entry_source")
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    return "unknown"
+
+
+def _exit_reasons_of(record: Any) -> List[str]:
+    """Every exit-reason string carried by a trade record (legacy shapes too)."""
+    if not isinstance(record, dict):
+        return []
+    reasons: List[str] = []
+    for key in ("reason", "exitReason", "exit_reason"):
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            reasons.append(value.strip())
+    for key in ("analysis_metadata", "exit_metadata", "exit_info"):
+        meta = record.get(key)
+        if isinstance(meta, dict):
+            for meta_key in ("exit_reason", "reason"):
+                value = meta.get(meta_key)
+                if isinstance(value, str) and value.strip():
+                    reasons.append(value.strip())
+    return reasons
+
+
+def is_manual_trade(record: Any) -> bool:
+    """Whether a trade was entered or closed by an operator, not the engine.
+
+    Entry provenance is authoritative when present. A strategy-entered position
+    closed by hand is still a manual closure, so exit reasons are checked
+    independently. Legacy rows without provenance fall back to reason tokens.
+    """
+    if not isinstance(record, dict):
+        return False
+    source = entry_source_of(record)
+    reasons = _exit_reasons_of(record)
+    if source == MANUAL_ENTRY_SOURCE:
+        return True
+    if source == "unknown" and any(r in _MANUAL_ENTRY_REASON_TOKENS for r in reasons):
+        return True
+    return any(r in _MANUAL_EXIT_REASON_TOKENS for r in reasons)
+
 
 CACHE_TTL_SECONDS = 60.0
 # Bound the cache: the full-payload fingerprint (Issue #146 F12) changes on
@@ -257,6 +340,11 @@ class EnginePerformanceResponse(BaseModel):
     # True when the supplied history hit the backend row cap, meaning older
     # trades may exist but were not evaluated (relevant to long windows).
     history_truncated: bool = False
+    # Operator verification/trial trades (manual entries and manual closures)
+    # are excluded from all statistics above. Reported for auditability so the
+    # exclusion is never silent; Trade History / P&L views remain complete.
+    manual_trades_excluded: int = 0
+    manual_trades_excluded_pnl: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -1135,6 +1223,7 @@ def calculate_engine_performance(
     history_limit: Optional[int] = None,
     now: Optional[datetime] = None,
     execution_metrics_data: Optional[Any] = None,
+    include_manual: bool = False,
 ) -> EnginePerformanceResponse:
     """
     Evaluates engine performance per bot and across the overall portfolio.
@@ -1146,6 +1235,11 @@ def calculate_engine_performance(
 
     Produces the scorecard, public benchmark comparisons, and actionable
     diagnostics. Metrics that cannot be measured are returned as ``None``.
+
+    Trades entered manually from the dashboard and positions closed manually
+    are operator verification/trial actions, not strategy evidence. They are
+    dropped by default (see ``is_manual_trade``) and counted in the response;
+    ``include_manual=True`` restores the legacy all-trades behaviour.
     """
     if now is None:
         now = datetime.now(timezone.utc)
@@ -1165,7 +1259,7 @@ def calculate_engine_performance(
         benchmark_price_series, history_limit, execution_metrics_data,
     )
     cache_key = (
-        f"perf_{period}_{bot_scope}_{benchmark_symbol}_{norm_mode}_{payload_key}"
+        f"perf_{period}_{bot_scope}_{benchmark_symbol}_{norm_mode}_{include_manual}_{payload_key}"
     )
     with _perf_cache_lock:
         if cache_key in _perf_cache:
@@ -1181,8 +1275,12 @@ def calculate_engine_performance(
 
     period_start = get_period_start_date(period, now)
 
-    # Filter trades
+    # Filter trades. Operator verification/trial trades are excluded from every
+    # statistic: both manual dashboard entries and manual closures (dashboard,
+    # CLI, console, kill-switch). They still appear in Trade History / P&L.
     filtered_trades: List[Dict[str, Any]] = []
+    manual_trades_excluded = 0
+    manual_trades_excluded_pnl = 0.0
     for t in trades:
         ts = parse_iso_datetime(t.get("timestamp"))
         if not ts or ts < period_start:
@@ -1192,6 +1290,14 @@ def calculate_engine_performance(
         if norm_mode == "paper" and trade_mode != "paper":
             continue
         if norm_mode == "live" and trade_mode != "live":
+            continue
+
+        if not include_manual and is_manual_trade(t):
+            manual_trades_excluded += 1
+            try:
+                manual_trades_excluded_pnl += float(t.get("profitLoss") or 0.0)
+            except (TypeError, ValueError):
+                pass
             continue
 
         filtered_trades.append(t)
@@ -2138,6 +2244,8 @@ def calculate_engine_performance(
         data_as_of=data_as_of,
         data_oldest=data_oldest,
         history_truncated=history_truncated,
+        manual_trades_excluded=manual_trades_excluded,
+        manual_trades_excluded_pnl=round(manual_trades_excluded_pnl, 2),
     )
 
     with _perf_cache_lock:

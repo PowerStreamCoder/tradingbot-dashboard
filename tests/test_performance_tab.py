@@ -1873,3 +1873,91 @@ def test_cascade_phase_budget_is_microseconds_not_milliseconds():
                 if m.name.startswith("Cascade Phase")]
 
 
+
+# ---------------------------------------------------------------------------
+# Manual-trigger exclusion (manual entries AND manual closures)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("record,expected", [
+    # Explicit entry provenance wins over an unrelated strategy exit reason.
+    ({"entrySource": "manual_dashboard", "reason": "profit_target_atr"}, True),
+    ({"entry_metadata": {"entry_source": "manual_dashboard"}}, True),
+    # Legacy rows have no provenance: reason token is the fallback.
+    ({"reason": "MANUAL_DASHBOARD"}, True),
+    ({"analysis_metadata": {"exit_reason": "MANUAL_DASHBOARD"}}, True),
+    # An engine-entered position closed by hand is still a manual closure.
+    ({"entrySource": "engine", "reason": "MANUAL_DASHBOARD"}, True),
+    ({"entrySource": "engine", "reason": "manual_close"}, True),
+    ({"entrySource": "engine", "reason": "fleet_kill_flatten_all"}, True),
+    ({"entrySource": "engine", "reason": "cli_close_all"}, True),
+    ({"entrySource": "engine", "reason": "exit_close_profitable"}, True),
+    # Automated risk exits are engine decisions, not operator triggers.
+    ({"entrySource": "engine", "reason": "daily_loss_limit"}, False),
+    ({"entrySource": "engine", "reason": "portfolio_liquidation"}, False),
+    ({"entrySource": "engine", "reason": "profit_target_atr"}, False),
+])
+def test_is_manual_trade_entries_and_closures(record, expected):
+    assert pe.is_manual_trade(record) is expected
+
+
+def _manual_scope_trades():
+    """Four in-period trades: 2 operator actions, 1 engine exit, 1 risk exit."""
+    base = _make_adequate_trades(n=4, days=4, include_slippage=False)
+    base[0].update(entrySource="manual_dashboard", reason="profit_target_atr", profitLoss=900.0)
+    base[1].update(entrySource="engine", reason="MANUAL_DASHBOARD", profitLoss=800.0)
+    base[2].update(entrySource="engine", reason="daily_loss_limit", profitLoss=-100.0)
+    base[3].update(entrySource="engine", reason="profit_target_atr", profitLoss=150.0)
+    return base
+
+
+def test_manual_entries_and_closures_excluded_from_statistics(sample_bot_configs):
+    res = calculate_engine_performance(
+        trades=_manual_scope_trades(), bot_overview_data={},
+        bot_configs=sample_bot_configs, period="YTD", bot_scope="ALL",
+        mode="all", now=FIXED_NOW,
+    )
+    # Only the engine exit and the automated risk exit remain as evidence.
+    assert res.executive_kpis.total_trades == 2
+    assert res.manual_trades_excluded == 2
+    assert res.manual_trades_excluded_pnl == 1700.0
+
+
+def test_include_manual_opt_in_restores_all_trades(sample_bot_configs):
+    trades = _manual_scope_trades()
+    default = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=sample_bot_configs,
+        period="YTD", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    pe.clear_performance_cache()
+    opted_in = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=sample_bot_configs,
+        period="YTD", bot_scope="ALL", mode="all", now=FIXED_NOW,
+        include_manual=True,
+    )
+    assert default.manual_trades_excluded == 2
+    assert opted_in.manual_trades_excluded == 0
+    assert opted_in.executive_kpis.total_trades == 4
+    assert opted_in.executive_kpis.total_net_pnl != default.executive_kpis.total_net_pnl
+
+
+def test_manual_exclusion_respected_by_api(test_client, sample_bot_configs):
+    async def fake_history(days=60, response=None):
+        return {"trades": _manual_scope_trades()}
+
+    mock_db = MagicMock()
+    acct_doc = mock_db.collection.return_value.document.return_value.get.return_value
+    acct_doc.exists = False
+
+    with patch("main.get_all_trade_history", new=fake_history), \
+         patch("main.load_bot_configs", return_value={"bots": sample_bot_configs}), \
+         patch("main._fetch_benchmark_price_series", return_value=None), \
+         patch.object(main.dashboard_data, "db", mock_db), \
+         patch.object(main.dashboard_data, "_load_bot_data", return_value={}):
+        excluded = test_client.get("/api/engine-performance").json()
+        pe.clear_performance_cache()
+        included = test_client.get("/api/engine-performance?include_manual=true").json()
+
+    assert excluded["manual_trades_excluded"] == 2
+    assert excluded["executive_kpis"]["total_trades"] == 2
+    assert included["manual_trades_excluded"] == 0
+    assert included["executive_kpis"]["total_trades"] == 4

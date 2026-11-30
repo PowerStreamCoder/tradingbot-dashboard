@@ -1494,11 +1494,16 @@ async def get_engine_performance_endpoint(
     mode: str = "all",
     benchmark: str = "SPY",
     force: bool = False,
+    include_manual: bool = False,
     response: Response = None
 ):
     """
     Get comprehensive Trading Engine Performance, Scorecard, and Public Benchmarks.
     Evaluates execution quality, risk-adjusted returns, per-bot attribution, and diagnostic levers.
+
+    Trades entered or closed manually from the dashboard are operator verification
+    actions and are excluded by default; pass ``include_manual=true`` to include
+    them (audit/operator oracle use only).
 
     Pass ``force=true`` to bypass the analysis/trade/benchmark caches and recompute
     from the latest Firestore data (used by the dashboard's manual Refresh).
@@ -1555,6 +1560,7 @@ async def get_engine_performance_endpoint(
             benchmark_price_series=benchmark_series,
             history_limit=TRADE_HISTORY_ROW_CAP,
             execution_metrics_data=exec_metrics_list,
+            include_manual=include_manual,
         )
 
         if response:
