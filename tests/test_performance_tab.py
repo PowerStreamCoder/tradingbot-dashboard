@@ -1961,3 +1961,134 @@ def test_manual_exclusion_respected_by_api(test_client, sample_bot_configs):
     assert excluded["executive_kpis"]["total_trades"] == 2
     assert included["manual_trades_excluded"] == 0
     assert included["executive_kpis"]["total_trades"] == 4
+
+# ---------------------------------------------------------------------------
+# Allocated-capital resolution (unlocks risk + capital pillars)
+# ---------------------------------------------------------------------------
+
+def test_resolve_allocated_capital_explicit_override_wins():
+    cfg = {"symbol": "NVDA", "allocated_capital": 12345.0}
+    overview = {"bot4": {"symbol": "NVDA", "capital_per_bucket_long": 25000.0}}
+    assert pe.resolve_allocated_capital("NVDA", cfg, overview) == 12345.0
+
+
+def test_resolve_allocated_capital_merges_overview_long_and_config_short():
+    # bot_overview publishes only the long bucket; short comes from bot params.
+    cfg = {"symbol": "NVDA", "capital": {"capital_per_bucket_short": 2000.0}}
+    overview = {"bot4": {"symbol": "NVDA", "capital_per_bucket_long": 25000.0}}
+    assert pe.resolve_allocated_capital("NVDA", cfg, overview) == 27000.0
+
+
+def test_resolve_allocated_capital_from_nested_config_only():
+    cfg = {"symbol": "NVDA", "capital": {
+        "capital_per_bucket_long": 25000.0,
+        "capital_per_bucket_short": 2000.0,
+    }}
+    assert pe.resolve_allocated_capital("NVDA", cfg, {}) == 27000.0
+
+
+@pytest.mark.parametrize("overview", [
+    {"NVDA": {"capital_per_bucket_long": 25000.0, "capital_per_bucket_short": 2000.0}},
+    [{"symbol": "nvda", "capital_per_bucket_long": 25000.0, "capital_per_bucket_short": 2000.0}],
+])
+def test_resolve_allocated_capital_accepts_symbol_keys_and_lists(overview):
+    assert pe.resolve_allocated_capital("NVDA", {"symbol": "NVDA"}, overview) == 27000.0
+
+
+def test_resolve_allocated_capital_is_zero_when_unavailable():
+    assert pe.resolve_allocated_capital("NVDA", {"symbol": "NVDA"}, {}) == 0.0
+    bad = {"symbol": "NVDA", "capital": {
+        "capital_per_bucket_long": "n/a", "capital_per_bucket_short": -5,
+    }}
+    assert pe.resolve_allocated_capital("NVDA", bad, {"NVDA": {"capital_per_bucket_long": None}}) == 0.0
+
+
+def test_risk_and_capital_pillars_populate_from_overview_capital():
+    pe.clear_performance_cache()
+    trades = _make_adequate_trades(n=30, days=30)
+    cfgs = [{"name": "nvda_sma", "symbol": "NVDA", "enabled": True}]
+    overview = {"bot4": {"symbol": "NVDA", "capital_per_bucket_long": 100000.0}}
+
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data=overview, bot_configs=cfgs,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+
+    assert res.executive_kpis.annualized_sharpe is not None
+    assert res.executive_kpis.max_drawdown_pct is not None
+    assert res.scorecard.risk_adjusted_score is not None
+    assert res.scorecard.capital_preservation_score is not None
+    assert res.bots[0].allocated_capital == 100000.0
+
+
+def test_risk_and_capital_pillars_stay_unavailable_without_capital():
+    pe.clear_performance_cache()
+    trades = _make_adequate_trades(n=30, days=30)
+    cfgs = [{"name": "nvda_sma", "symbol": "NVDA", "enabled": True}]
+
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfgs,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+
+    assert res.executive_kpis.annualized_sharpe is None
+    assert res.executive_kpis.max_drawdown_pct is None
+    assert res.scorecard.risk_adjusted_score is None
+    assert res.scorecard.capital_preservation_score is None
+
+
+def test_engine_performance_enriches_configs_with_bot_params(test_client):
+    pe.clear_performance_cache()
+    configs = [{"name": "nvda_sma", "symbol": "NVDA", "client_id": 4,
+                "strategy": "sma_crossover", "enabled": True}]
+    overview = {"bot4": {"symbol": "NVDA", "capital_per_bucket_long": 25000.0}}
+
+    async def fake_history(days=60, response=None):
+        return {"trades": _make_adequate_trades(n=30, days=30)}
+
+    mock_db = MagicMock()
+    acct_doc = mock_db.collection.return_value.document.return_value.get.return_value
+    acct_doc.exists = False
+
+    with patch("main.get_all_trade_history", new=fake_history), \
+         patch("main.load_bot_configs", return_value={"bots": configs}), \
+         patch("main.load_bot_parameters", return_value={"capital": {
+             "capital_per_bucket_long": 25000.0, "capital_per_bucket_short": 2000.0,
+         }}), \
+         patch("main._fetch_benchmark_price_series", return_value=None), \
+         patch.object(main.dashboard_data, "db", mock_db), \
+         patch.object(main.dashboard_data, "_load_bot_data", return_value=overview):
+        data = test_client.get("/api/engine-performance?period=ALL").json()
+
+    assert data["bots"][0]["allocated_capital"] == 27000.0
+    assert data["scorecard"]["risk_adjusted_score"] is not None
+    assert data["scorecard"]["capital_preservation_score"] is not None
+
+def test_resolve_allocated_capital_ignores_non_dict_config():
+    assert pe.resolve_allocated_capital("NVDA", None, {}) == 0.0
+
+
+def test_bot_configs_with_capital_skips_missing_symbol_and_loader_error():
+    with patch("main.load_bot_parameters", side_effect=RuntimeError("boom")):
+        result = main._bot_configs_with_capital([
+            {"name": "no_symbol_bot"},
+            {"name": "nvda_sma", "symbol": "NVDA"},
+        ])
+    assert result == [{"name": "no_symbol_bot"}, {"name": "nvda_sma", "symbol": "NVDA"}]
+
+
+def test_manual_exclusion_tolerates_unparseable_pnl(sample_bot_configs):
+    pe.clear_performance_cache()
+    trades = _make_adequate_trades(n=30, days=30)
+    bad_manual = dict(trades[0])
+    bad_manual.update(entrySource="manual_dashboard", reason="profit_target_atr",
+                      profitLoss="not-a-number")
+    trades.append(bad_manual)
+
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=sample_bot_configs,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+
+    assert res.manual_trades_excluded == 1
+    assert res.manual_trades_excluded_pnl == 0.0

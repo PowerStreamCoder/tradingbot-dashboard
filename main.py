@@ -518,6 +518,36 @@ def load_bot_parameters(symbol: str) -> Optional[dict]:
             logger.error(f"Error loading bot parameters from {file_path}: {e}")
             return None
 
+
+def _bot_configs_with_capital(configs: list) -> list:
+    """Attach per-symbol capital buckets to registry entries that lack them.
+
+    ``bots.json`` is a process registry and carries no capital field. The
+    performance engine resolves capital from ``bot_overview`` first, then from
+    the nested ``capital`` block supplied here, so removed/idle bots that are
+    absent from bot_overview still get a real denominator instead of N/A.
+    Explicit values already present on a registry entry are never overwritten.
+    """
+    enriched = []
+    for cfg in configs or []:
+        entry = dict(cfg)
+        if entry.get("allocated_capital") or entry.get("capital"):
+            enriched.append(entry)
+            continue
+        symbol = entry.get("symbol")
+        if not symbol:
+            enriched.append(entry)
+            continue
+        try:
+            params = load_bot_parameters(str(symbol))
+        except Exception:
+            params = None
+        if isinstance(params, dict) and isinstance(params.get("capital"), dict):
+            entry["capital"] = params["capital"]
+        enriched.append(entry)
+    return enriched
+
+
 def get_client_id_for_bot(bot_id: int) -> int:
     """
     Map dashboard bot_id to trading bot client_id using bots.json.
@@ -1525,7 +1555,7 @@ async def get_engine_performance_endpoint(
         trade_res = await get_all_trade_history(days=PERFORMANCE_HISTORY_LOOKBACK_DAYS, response=None)
         trades_list = trade_res.get("trades", []) if isinstance(trade_res, dict) else []
 
-        configs = load_bot_configs().get("bots", [])
+        configs = _bot_configs_with_capital(load_bot_configs().get("bots", []))
         bot_overview_raw = dashboard_data._load_bot_data() or {}
 
         account_overview = None
