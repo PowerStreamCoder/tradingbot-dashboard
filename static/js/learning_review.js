@@ -383,6 +383,7 @@ function renderFindings(findings) {
                 <button class="dash-btn dash-btn-danger" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'rejected')">
                     ✕ Reject
                 </button>
+                ${renderDecisionOptions(finding)}
                 ${finding.status && finding.status !== 'pending_review' ? `
                 <button class="dash-btn dash-btn-secondary" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'pending_review')">
                     ↩ Restore to Queue
@@ -749,6 +750,61 @@ function renderEvidenceItems(evidence) {
         `);
     }
 
+    // Exit-surface advisory: fill-level outcomes are the only figures that may
+    // be called realized exits. Keep the per-tick counts in a separate item.
+    const realized = evidence.realized_exits;
+    if (realized && typeof realized === 'object') {
+        if (realized.realized_exits !== undefined) {
+            items.push(`
+                <div class="evidence-item">
+                    <div class="label">Realized Exits (per position)</div>
+                    <div class="value">${realized.realized_exits}</div>
+                </div>
+            `);
+        }
+        if (realized.win_rate !== undefined && realized.win_rate !== null) {
+            items.push(`
+                <div class="evidence-item">
+                    <div class="label">Realized Win Rate</div>
+                    <div class="value">${(Number(realized.win_rate) * 100).toFixed(0)}%</div>
+                </div>
+            `);
+        }
+        if (realized.net_pnl !== undefined) {
+            const net = Number(realized.net_pnl) || 0;
+            const netText = `${net < 0 ? '-' : '+'}$${Math.abs(net).toFixed(2)}`;
+            items.push(`
+                <div class="evidence-item ${net < 0 ? 'item-alert' : 'item-success'}">
+                    <div class="label">Realized Net P&L</div>
+                    <div class="value">${netText}</div>
+                </div>
+            `);
+        }
+        if (Array.isArray(realized.by_reason)) {
+            for (const [reason, stats] of realized.by_reason.slice(0, 5)) {
+                const rate = stats && stats.win_rate !== undefined && stats.win_rate !== null
+                    ? `${(Number(stats.win_rate) * 100).toFixed(0)}%` : 'n/a';
+                const reasonNet = Number((stats && stats.net_pnl) || 0) || 0;
+                const reasonNetText = `${reasonNet < 0 ? '-' : '+'}$${Math.abs(reasonNet).toFixed(2)}`;
+                items.push(`
+                    <div class="evidence-item">
+                        <div class="label">${escapeHtml(String(reason))}</div>
+                        <div class="value">${Number((stats && stats.realized_exits) || 0)} exits · ${rate} · ${reasonNetText}</div>
+                    </div>
+                `);
+            }
+        }
+    }
+
+    if (evidence.cascade_tick_fires !== undefined || evidence.adaptive_tick_fires !== undefined) {
+        items.push(`
+            <div class="evidence-item">
+                <div class="label">Per-Tick Fires (not exits)</div>
+                <div class="value">cascade ${Number(evidence.cascade_tick_fires) || 0} · adaptive ${Number(evidence.adaptive_tick_fires) || 0}</div>
+            </div>
+        `);
+    }
+
     if (evidence.lookback_days) {
         items.push(`
             <div class="evidence-item">
@@ -771,10 +827,34 @@ function renderEvidenceItems(evidence) {
 }
 
 /**
- * Handle user decision on a finding
+ * Structured review choices emitted by the learning engine. These are decision
+ * outcomes only: the dashboard records the status and notes with a UTC stamp;
+ * it never applies config or rewrites telemetry on the server.
+ */
+function renderDecisionOptions(finding) {
+    const options = finding?.proposed_rule?.decision_options;
+    if (!Array.isArray(options) || options.length === 0) {
+        return '';
+    }
+    return options.map(option => {
+        const id = escapeHtml(option.id || '');
+        const label = escapeHtml(option.label || option.id || 'Review');
+        const title = escapeHtml(option.description || 'Record this review decision');
+        return `
+                <button class="dash-btn dash-btn-secondary"
+                        onclick="handleDecision('${escapeHtml(finding.finding_id)}', '${id}')"
+                        title="${title}">
+                    ${label}
+                </button>`;
+    }).join('');
+}
+
+/**
+ * Handle user decision on a finding.
  * @param {string} findingId - ID of the finding
  * @param {string} decision - 'approved' | 'modified' | 'rejected' | 'archived'
  *                             | 'expired' | 'pending_review' (restore)
+ *                             | 'keep_as_is' | 'backtest_buffer' | 'fix_telemetry'
  */
 async function handleDecision(findingId, decision) {
     const notes = document.getElementById(`notes-${findingId}`).value;
