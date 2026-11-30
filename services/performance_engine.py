@@ -46,6 +46,7 @@ from services.pnl_statement_engine import (
     calculate_profit_factor,
     calculate_sharpe_and_sortino,
     calculate_max_drawdown,
+    extract_bot_overview_metrics,
     DEFAULT_RISK_FREE_RATE,
     TRADING_DAYS_PER_YEAR,
 )
@@ -1438,6 +1439,11 @@ def calculate_engine_performance(
     bot_records: List[BotPerformanceRecord] = []
     sym_daily_pnl: Dict[str, Dict[str, float]] = {}
     sym_aggregates: Dict[str, Dict[str, Any]] = {}
+    unrealized_by_symbol, _ = extract_bot_overview_metrics(
+        bot_overview_data=bot_overview_data,
+        bot_configs=configs_list,
+        mode=norm_mode,
+    )
 
     for sym, sym_trades in trades_by_sym.items():
         cfg = config_by_sym.get(sym, {})
@@ -1514,8 +1520,8 @@ def calculate_engine_performance(
                 daily_sym_pnl[day_key] = daily_sym_pnl.get(day_key, 0.0) + (pnl - comm)
 
         # Overview data if present
-        overview_info = bot_overview_data.get(sym, {}) if isinstance(bot_overview_data, dict) else {}
-        unrealized_pnl = float(overview_info.get("unrealizedPnl") or 0.0)
+        overview_info = _overview_for_symbol(bot_overview_data, sym) or {}
+        unrealized_pnl = float(unrealized_by_symbol.get(sym, 0.0))
         realized_pnl = float(overview_info.get("realizedPnl") or (gross_wins + gross_losses))
         net_pnl = realized_pnl + unrealized_pnl - sym_commissions
 
