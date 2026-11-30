@@ -130,6 +130,90 @@ def is_manual_trade(record: Any) -> bool:
     return any(r in _MANUAL_EXIT_REASON_TOKENS for r in reasons)
 
 
+# ---------------------------------------------------------------------------
+# Allocated-capital resolution
+# ---------------------------------------------------------------------------
+# The bot registry (bots.json) carries no capital field, but the dashboard
+# already receives per-bucket capital in two other places: the bot_overview
+# documents passed in as ``bot_overview_data``, and the per-symbol bot params
+# (``capital.capital_per_bucket_long/short``) loaded by ``load_bot_parameters``.
+# Without this resolution ``alloc_cap`` is 0, every daily return is undefined,
+# and the risk/capital pillars are silently dropped from the scorecard.
+def _positive_number(value: Any) -> float:
+    """Coerce a numeric config/overview field to a positive float (0 if not)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number > 0 and number == number else 0.0  # NaN guard
+
+
+def _bucket_capital(source: Any, key: str) -> float:
+    """One capital bucket component (``capital_per_bucket_long``/``_short``)."""
+    if not isinstance(source, dict):
+        return 0.0
+    return _positive_number(source.get(key))
+
+
+def _explicit_capital(cfg: Any) -> Optional[float]:
+    """Flat, explicit capital override on a bot registry entry, if any."""
+    if not isinstance(cfg, dict):
+        return None
+    for key in ("allocated_capital", "capital"):
+        value = cfg.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            amount = _positive_number(value)
+            if amount > 0:
+                return amount
+    return None
+
+
+def _overview_for_symbol(bot_overview_data: Any, symbol: str) -> Optional[Dict[str, Any]]:
+    """Find a bot_overview record by its ``symbol`` field (or dict key)."""
+    target = str(symbol or "").upper()
+    if isinstance(bot_overview_data, dict):
+        for key, value in bot_overview_data.items():
+            if isinstance(value, dict):
+                candidate = value.get("symbol") or key
+                if str(candidate).upper() == target:
+                    return value
+    elif isinstance(bot_overview_data, list):
+        for value in bot_overview_data:
+            if isinstance(value, dict) and str(value.get("symbol") or "").upper() == target:
+                return value
+    return None
+
+
+def resolve_allocated_capital(
+    symbol: str,
+    cfg: Any,
+    bot_overview_data: Any = None,
+) -> float:
+    """Resolve a bot's allocated capital for return/drawdown normalization.
+
+    Priority: explicit flat config override, then ``capital_per_bucket_long``
+    + ``capital_per_bucket_short``. Each component preferring the fresher
+    bot_overview value and falling back to the nested bot-params block (the
+    overview currently publishes only the long component). Returns ``0.0``
+    when genuinely unavailable so callers keep reporting unavailable metrics
+    rather than fabricating a denominator.
+    """
+    explicit = _explicit_capital(cfg)
+    if explicit is not None:
+        return explicit
+
+    overview = _overview_for_symbol(bot_overview_data, symbol)
+    nested = cfg.get("capital") if isinstance(cfg, dict) else None
+    long_cap = _bucket_capital(overview, "capital_per_bucket_long") or _bucket_capital(
+        nested, "capital_per_bucket_long"
+    )
+    short_cap = _bucket_capital(overview, "capital_per_bucket_short") or _bucket_capital(
+        nested, "capital_per_bucket_short"
+    )
+    total = long_cap + short_cap
+    return total if total > 0 else 0.0
+
+
 CACHE_TTL_SECONDS = 60.0
 # Bound the cache: the full-payload fingerprint (Issue #146 F12) changes on
 # every data update, so without pruning one response would be retained forever.
@@ -1359,10 +1443,9 @@ def calculate_engine_performance(
         cfg = config_by_sym.get(sym, {})
         bot_id = cfg.get("name", f"{sym.lower()}_sma")
         strategy = cfg.get("strategy", "sma_crossover")
-        try:
-            alloc_cap = float(cfg.get("allocated_capital") or cfg.get("capital") or 0.0)
-        except (ValueError, TypeError):
-            alloc_cap = 0.0
+        # bots.json has no capital field; resolve from bot_overview per-bucket
+        # capital (long + short) or the nested capital block on bot params.
+        alloc_cap = resolve_allocated_capital(sym, cfg, bot_overview_data)
 
         if sym not in config_by_sym:
             # Traded historically but no longer present in the bot config. The
