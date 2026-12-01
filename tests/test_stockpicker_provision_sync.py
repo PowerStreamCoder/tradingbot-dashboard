@@ -370,7 +370,132 @@ def test_frontend_modal_ux_and_custom_dropdown_contract():
     assert "applyModeUiState" in js
     assert "window.toggleCcModeDropdown = toggleCcModeDropdown" in js
     assert "window.selectCcMode = selectCcMode" in js
-    assert "disabled-field" in js
+    assert "expInput" not in js
+    assert "elExp" not in js
+
+
+def test_stockpicker_accept_modal_runtime_execution():
+    """
+    Regression test: execute stock_picker.js modal functions in Node to verify
+    openAcceptModal, selectCcMode, refreshParameterAdvice, and confirmProvisionBot
+    do not throw ReferenceError (e.g. from removed DOM field variables).
+    """
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+
+    js_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "static", "js", "stock_picker.js")
+    )
+    test_script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const code = fs.readFileSync({json.dumps(js_path)}, 'utf8');
+const elements = {{}};
+const makeEl = (id) => ({{
+    id,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    style: {{ display: '' }},
+    disabled: false,
+    className: '',
+    classList: {{ add() {{}}, remove() {{}}, contains() {{ return false; }}, toggle() {{}} }},
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    remove() {{}},
+}});
+
+const fetchCalls = [];
+const consoleErrors = [];
+const ctx = {{
+    console: {{
+        log: console.log,
+        warn: console.warn,
+        error: (...args) => {{ consoleErrors.push(args.join(' ')); }},
+    }}, Math, Date, Number, String, Array, Object, JSON, URL,
+    encodeURIComponent, parseInt, parseFloat, isNaN,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    addEventListener() {{}},
+    location: {{ href: '' }},
+    fetch: async (url, opts) => {{
+        fetchCalls.push({{ url, opts }});
+        if (url.startsWith('/api/stock-picks/parameter-advice')) {{
+            return {{
+                ok: true,
+                json: async () => ({{
+                    risk_tier: 'Moderate',
+                    advisory_summary: 'Tailored params',
+                    expert_rationale: ['Test rationale'],
+                    recommended_params: {{
+                        atr_parameters: {{ trailing_stop_atr_multiplier: 2.5, position_min_shares: 20 }},
+                        covered_calls: {{ use_covered_calls: true, cc_mode: 'TOTAL_RETURN' }},
+                    }},
+                }}),
+            }};
+        }}
+        if (url === '/api/stock-picks/provision-bot') {{
+            return {{ ok: true, json: async () => ({{ bot_id: 'bot_insw', client_id: 9 }}) }};
+        }}
+        return {{ ok: true, json: async () => ({{ actionable_leads: [], growth_picks: [], income_picks: [], already_accepted: [] }}) }};
+    }},
+    document: {{
+        getElementById: (id) => (elements[id] = elements[id] || makeEl(id)),
+        querySelectorAll: () => [],
+        createElement: () => makeEl('created'),
+        head: {{ appendChild() {{}} }},
+        body: {{ appendChild() {{}} }},
+    }},
+    localStorage: {{ setItem() {{}}, getItem() {{ return null; }} }},
+}};
+ctx.window = ctx;
+vm.runInNewContext(code, ctx);
+
+(async () => {{
+    // 1. Open Accept modal for GROWTH track
+    ctx.openAcceptModal('INSW', 'GROWTH');
+    assert.strictEqual(elements['sp-accept-modal'].style.display, 'flex');
+    assert.strictEqual(elements['modal-accept-symbol'].textContent, 'INSW');
+    assert.strictEqual(elements['modal-param-cc-mode'].value, 'TOTAL_RETURN');
+
+    // Wait for refreshParameterAdvice promise to resolve
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(elements['modal-param-trailing-stop'].value, 2.5);
+    assert.strictEqual(elements['modal-param-min-shares'].value, 20);
+
+    // 2. Switch across all 3 strategy modes without throwing
+    ctx.selectCcMode('EQUITY');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(elements['modal-param-cc-mode'].value, 'EQUITY');
+
+    ctx.selectCcMode('INCOME');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(elements['modal-param-cc-mode'].value, 'INCOME');
+
+    // 3. Provision bot and verify modal closes
+    await ctx.confirmProvisionBot();
+    assert.strictEqual(elements['sp-accept-modal'].style.display, 'none');
+
+    // 4. Open Accept modal for INCOME track
+    ctx.openAcceptModal('VZ', 'INCOME');
+    assert.strictEqual(elements['sp-accept-modal'].style.display, 'flex');
+    assert.strictEqual(elements['modal-param-cc-mode'].value, 'INCOME');
+    ctx.closeAcceptModal();
+    assert.strictEqual(elements['sp-accept-modal'].style.display, 'none');
+    assert.deepStrictEqual(consoleErrors, [], 'Unexpected console.error calls: ' + consoleErrors.join('; '));
+    process.exit(0);
+}})().catch((err) => {{
+    console.error(err);
+    process.exit(1);
+}});
+"""
+    result = subprocess.run([node, "-e", test_script], capture_output=True, text=True)
+    assert result.returncode == 0, f"Node test failed:\nSTDOUT: {result.stdout}\nSTDERR: {result.stderr}"
 
 
 def test_stockpicker_js_track_and_status_defined():
