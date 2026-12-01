@@ -403,11 +403,12 @@ def load_bot_configs():
                                     merged_any = True
                         if merged_any:
                             config["bots"] = bots
-                            try:
-                                with open(bots_config_path, "w") as f_out:
-                                    json.dump(config, f_out, indent=2)
-                            except Exception:
-                                pass
+                            if not os.environ.get("PYTEST_CURRENT_TEST") and "tradingbot-config" not in os.path.abspath(bots_config_path):
+                                try:
+                                    with open(bots_config_path, "w") as f_out:
+                                        json.dump(config, f_out, indent=2)
+                                except Exception:
+                                    pass
             except Exception as fs_err:
                 logger.debug(f"Could not merge provisioned bots from Firestore: {fs_err}")
 
@@ -5616,17 +5617,23 @@ async def provision_bot_from_pick(request: Request):
             _stock_picks_cache["data"] = None
             _stock_picks_cache["timestamp"] = None
 
-        # Step 4: Notify VM Bot Control API if reachable (Phase 5 hot-reload hook)
+        # Step 4: Notify VM Bot Control API to persist & start bot dynamically
         try:
             import httpx
-            async with httpx.AsyncClient(timeout=4.0) as client:
+            default_profile = bots_config.get("defaults", {}).get("default_profile", "paper")
+            async with httpx.AsyncClient(timeout=8.0) as client:
                 vm_resp = await client.post(
                     f"{BOT_CONTROL_API_URL}/provision-bot",
                     json={
                         "bot_id": bot_id,
                         "client_id": next_id,
                         "symbol": symbol,
-                        "strategy_track": strategy_track
+                        "strategy": strategy,
+                        "strategy_track": strategy_track,
+                        "initial_score": initial_score,
+                        "description": new_bot_entry["description"],
+                        "profile": default_profile,
+                        "bot_params": bot_params,
                     },
                     headers=_bot_control_headers()
                 )
