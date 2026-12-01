@@ -311,7 +311,7 @@ def test_provision_bot_equity_mode_disables_covered_calls(auth_client, tmp_path)
          patch("builtins.open", side_effect=fake_open), \
          patch("os.makedirs"), \
          patch.object(dashboard_data.stock_picks_ref, "document") as mock_doc_ref, \
-         patch("httpx.AsyncClient.post", return_value=MagicMock(status_code=200)):
+         patch("httpx.AsyncClient.post", return_value=MagicMock(status_code=200)) as mock_post:
 
         mock_doc_ref.return_value.get.return_value = mock_doc
 
@@ -341,6 +341,11 @@ def test_provision_bot_equity_mode_disables_covered_calls(auth_client, tmp_path)
         assert "call_expiration_days" not in bot_cfg["covered_calls"]
         assert bot_cfg["atr_parameters"]["trailing_stop_atr_multiplier"] == 2.2
         assert bot_cfg["atr_parameters"]["position_min_shares"] == 35
+        # Verify VM /provision-bot notification receives bot_params
+        assert any(
+            c.args and "/provision-bot" in str(c.args[0]) and isinstance(c.kwargs.get("json", {}).get("bot_params"), dict)
+            for c in mock_post.call_args_list
+        )
 
 
 def test_frontend_modal_ux_and_custom_dropdown_contract():
