@@ -872,53 +872,6 @@ function applyModeUiState(mode) {
         }
     });
 
-    // 4. Update Call Expiration (Days) field states
-    const expContainer = document.getElementById('modal-call-exp-container');
-    const expStatus = document.getElementById('modal-call-exp-status');
-    const expNotice = document.getElementById('modal-call-exp-notice');
-
-    if (normalizedMode === 'EQUITY') {
-        if (expContainer) expContainer.classList.add('disabled-field');
-        if (expInput) {
-            expInput.disabled = true;
-            expInput.value = '0';
-        }
-        if (expStatus) {
-            expStatus.textContent = 'Disabled (Covered calls ignored in Equity mode)';
-            expStatus.style.color = '#94a3b8';
-        }
-        if (expNotice) expNotice.style.display = 'block';
-    } else if (normalizedMode === 'INCOME') {
-        if (expContainer) expContainer.classList.remove('disabled-field');
-        if (expInput) {
-            expInput.disabled = false;
-            const currentVal = parseInt(expInput.value);
-            if (isNaN(currentVal) || currentVal <= 0 || currentVal === 7) {
-                expInput.value = '30';
-            }
-        }
-        if (expStatus) {
-            expStatus.textContent = 'Active (~30 DTE Monthly Calls)';
-            expStatus.style.color = '#34d399';
-        }
-        if (expNotice) expNotice.style.display = 'none';
-    } else {
-        // TOTAL_RETURN
-        if (expContainer) expContainer.classList.remove('disabled-field');
-        if (expInput) {
-            expInput.disabled = false;
-            const currentVal = parseInt(expInput.value);
-            if (isNaN(currentVal) || currentVal <= 0 || currentVal === 30) {
-                expInput.value = '7';
-            }
-        }
-        if (expStatus) {
-            expStatus.textContent = 'Active (7-14 DTE Weekly Calls)';
-            expStatus.style.color = '#34d399';
-        }
-        if (expNotice) expNotice.style.display = 'none';
-    }
-
     closeCcModeDropdown();
 }
 
@@ -1000,22 +953,10 @@ async function refreshParameterAdvice() {
 
             const p = advice.recommended_params || {};
             const atr = p.atr_parameters || {};
-            const cc = p.covered_calls || {};
             const elStop = document.getElementById('modal-param-trailing-stop');
             if (elStop && atr.trailing_stop_atr_multiplier) elStop.value = atr.trailing_stop_atr_multiplier;
             const elShares = document.getElementById('modal-param-min-shares');
             if (elShares && atr.position_min_shares) elShares.value = atr.position_min_shares;
-
-            if (currentMode === 'EQUITY') {
-                if (elExp) {
-                    elExp.disabled = true;
-                    elExp.value = '0';
-                }
-            } else {
-                if (elExp) {
-                    elExp.disabled = false;
-                }
-            }
         }
     } catch (err) {
         console.error('Error fetching parameter advice:', err);
