@@ -494,9 +494,19 @@ class AgentEfficiencyService:
         cf_helped = 0
         cf_hurt = 0
         cf_neutral = 0
+        cf_exact = 0
+        cf_model_based = 0
+        cf_coupled = 0
+        conf_sum = 0.0
+        reconciled_count = 0
+        with_pnl_breakdown = 0
 
         for a in target:
             outcome = a.get("outcome") or {}
+            if outcome.get("reconciled") is True:
+                reconciled_count += 1
+            if isinstance(outcome.get("pnl_breakdown"), dict) and outcome.get("pnl_breakdown"):
+                with_pnl_breakdown += 1
             cf_r = a.get("counterfactual_r") if a.get("counterfactual_r") is not None else outcome.get("counterfactual_r")
             if isinstance(cf_r, bool) or not isinstance(cf_r, (int, float)):
                 continue
@@ -505,6 +515,20 @@ class AgentEfficiencyService:
             conf = max(0.0, min(1.0, conf))
             if conf <= 0.0:
                 conf = 1.0
+            is_model = bool(
+                a.get("cf_model_based")
+                or outcome.get("cf_model_based")
+                or str(outcome.get("cf_attribution_mode") or "").lower() == "model_based"
+            )
+            is_coupled = bool(a.get("cf_coupled") or outcome.get("cf_coupled"))
+            if is_model:
+                cf_model_based += 1
+            else:
+                cf_exact += 1
+            if is_coupled:
+                cf_coupled += 1
+            conf_sum += conf
+
             cf_val = float(cf_r)
             if cf_val > 0.0:
                 sign = 1.0
@@ -520,6 +544,7 @@ class AgentEfficiencyService:
 
         cf_count = cf_helped + cf_hurt + cf_neutral
         cf_coverage = round(cf_count / resolved_count, 3) if resolved_count else 0.0
+        cf_confidence_avg = round(conf_sum / cf_count, 3) if cf_count > 0 else None
         score = round(weighted_sum / weight_total, 3) if weight_total > 0.0 else None
         return {
             "score": score,
@@ -529,6 +554,73 @@ class AgentEfficiencyService:
             "cf_helped_count": cf_helped,
             "cf_hurt_count": cf_hurt,
             "cf_neutral_count": cf_neutral,
+            "cf_exact_count": cf_exact,
+            "cf_model_based_count": cf_model_based,
+            "cf_coupled_count": cf_coupled,
+            "unattributed_count": max(0, resolved_count - cf_count),
+            "cf_confidence_avg": cf_confidence_avg,
+            "reconciled_count": reconciled_count,
+            "actions_with_pnl_breakdown": with_pnl_breakdown,
+        }
+
+    @classmethod
+    def _extract_provenance_summary(
+        cls,
+        applied_changes: List[Dict[str, Any]],
+        actions: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Extract latest audit provenance across applied_changes and action logs (bots#582 Item 8)."""
+        config_fp = None
+        outcome_doc_ids = None
+        seed_pool_prov = None
+        pnl_breakdown = None
+
+        for change in applied_changes:
+            ev = change.get("evidence") or {}
+            if not isinstance(ev, dict):
+                ev = {}
+            if not config_fp:
+                fp = change.get("config_fingerprint") or ev.get("config_fingerprint")
+                if fp:
+                    config_fp = str(fp)
+            if outcome_doc_ids is None and isinstance(ev.get("outcome_doc_ids"), list):
+                outcome_doc_ids = list(ev["outcome_doc_ids"])
+            if seed_pool_prov is None and isinstance(ev.get("seed_pool_provenance"), dict):
+                seed_pool_prov = dict(ev["seed_pool_provenance"])
+            elif seed_pool_prov is None and ev.get("synthetic_seed_n") is not None:
+                seed_pool_prov = {"synthetic_seed_n": ev.get("synthetic_seed_n")}
+            if pnl_breakdown is None and isinstance(ev.get("pnl_breakdown"), dict):
+                pnl_breakdown = dict(ev["pnl_breakdown"])
+
+        if not config_fp:
+            for a in actions:
+                outcome = a.get("outcome") or {}
+                fp = a.get("config_fingerprint") or outcome.get("config_fingerprint")
+                if fp:
+                    config_fp = str(fp)
+                    break
+
+        return {
+            "config_fingerprint": config_fp,
+            "outcome_doc_ids": outcome_doc_ids or [],
+            "seed_pool_provenance": seed_pool_prov,
+            "pnl_breakdown": pnl_breakdown,
+        }
+
+    @staticmethod
+    def _cf_provenance_from_stats(cf_stats: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract CF attribution provenance breakdown from calculated CF stats."""
+        return {
+            "cf_coverage": cf_stats["cf_coverage"],
+            "cf_count": cf_stats["cf_count"],
+            "resolved_count": cf_stats["resolved_count"],
+            "cf_exact_count": cf_stats["cf_exact_count"],
+            "cf_model_based_count": cf_stats["cf_model_based_count"],
+            "cf_coupled_count": cf_stats["cf_coupled_count"],
+            "unattributed_count": cf_stats["unattributed_count"],
+            "cf_confidence_avg": cf_stats["cf_confidence_avg"],
+            "reconciled_count": cf_stats["reconciled_count"],
+            "actions_with_pnl_breakdown": cf_stats["actions_with_pnl_breakdown"],
         }
 
     @classmethod
@@ -791,6 +883,8 @@ class AgentEfficiencyService:
 
         circuit_breaker_trips = reverted_changes_count
         operator_feedback = self._build_operator_feedback_list(applied_changes, limit=20)
+        audit_provenance = self._extract_provenance_summary(applied_changes, actions)
+        cf_provenance = self._cf_provenance_from_stats(cf_stats)
 
         feedback_status = "HEALTHY"
         if rolling_s < NEGATIVE_ALPHA_THRESHOLD or circuit_breaker_trips > 2:
@@ -808,6 +902,14 @@ class AgentEfficiencyService:
                 "cf_coverage": cf_stats["cf_coverage"],
                 "cf_helped_actions_count": cf_stats["cf_helped_count"],
                 "cf_hurt_actions_count": cf_stats["cf_hurt_count"],
+                "cf_exact_count": cf_stats["cf_exact_count"],
+                "cf_model_based_count": cf_stats["cf_model_based_count"],
+                "cf_coupled_count": cf_stats["cf_coupled_count"],
+                "unattributed_count": cf_stats["unattributed_count"],
+                "cf_confidence_avg": cf_stats["cf_confidence_avg"],
+                "config_fingerprint": audit_provenance["config_fingerprint"],
+                "cf_provenance": cf_provenance,
+                "audit_provenance": audit_provenance,
                 "raw_pnl_helped_count": raw_helped_count,
                 "raw_pnl_hurt_count": raw_hurt_count,
                 "helped_actions_count": helped_count,
@@ -887,6 +989,7 @@ class AgentEfficiencyService:
                 "engine_effectiveness": engine_effectiveness,
                 "raw_pnl_sign_rate": raw_pnl_sign_rate,
                 "cf_coverage": cf_stats["cf_coverage"],
+                "cf_provenance": cf_provenance,
                 "net_giveback_saved": round(giveback_saved_total, 2),
                 "premium_harvested": round(option_premium_harvested, 2),
                 "mean_r_multiple": mean_r,
@@ -977,6 +1080,8 @@ class AgentEfficiencyService:
             ).model_dump()
 
         bot_operator_feedback = self._build_operator_feedback_list(bot_changes, limit=20)
+        bot_provenance = self._extract_provenance_summary(bot_changes, bot_actions)
+        bot_cf_provenance = self._cf_provenance_from_stats(cf_stats)
 
         result = {
             "symbol": sym,
@@ -986,6 +1091,8 @@ class AgentEfficiencyService:
             "engine_effectiveness": engine_effectiveness,
             "raw_pnl_sign_rate": raw_pnl_sign_rate,
             "cf_coverage": cf_stats["cf_coverage"],
+            "cf_provenance": bot_cf_provenance,
+            "provenance": bot_provenance,
             "actions_count": len(bot_actions),
             "recent_actions": bot_actions[:50],
             "parameter_states": param_states,
