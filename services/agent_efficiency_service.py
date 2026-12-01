@@ -336,6 +336,107 @@ class AgentEfficiencyService:
             "delta_pf": delta_pf,
         }
 
+    @classmethod
+    def _extract_operator_feedback(cls, change: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Extract or normalize the machine-readable operator_feedback contract (bots#582 Item 7)."""
+        ev = change.get("evidence") or {}
+        if not isinstance(ev, dict):
+            ev = {}
+        raw_fb = ev.get("operator_feedback")
+        engine = str(change.get("engine") or "").strip().lower()
+        if not isinstance(raw_fb, dict) and engine != "adaptive":
+            return None
+
+        param_name, regime_key = cls._extract_field_param(change)
+        pf_ev = cls._extract_pf_evidence(change)
+        is_reverted = cls._is_rollback_change(change)
+        status_str = str(change.get("status") or "applied").strip().lower()
+        decision_str = str(change.get("decision") or "").strip().lower()
+        applied_at = change.get("applied_at") or change.get("checkpoint") or change.get("timestamp")
+
+        if isinstance(raw_fb, dict):
+            fb = dict(raw_fb)
+        else:
+            old_v = change.get("old_value")
+            new_v = change.get("new_value")
+            delta_v = (
+                round(float(new_v) - float(old_v), 4)
+                if isinstance(old_v, (int, float)) and not isinstance(old_v, bool)
+                and isinstance(new_v, (int, float)) and not isinstance(new_v, bool)
+                else None
+            )
+            bucket = ev.get("bucket")
+            fork_key = ev.get("fork_key") or regime_key
+            if bucket is None and isinstance(fork_key, str) and "|" in fork_key:
+                bucket = fork_key.split("|", 1)[1]
+            score_val = ev.get("score")
+            verdict = None
+            if isinstance(score_val, (int, float)) and not isinstance(score_val, bool):
+                verdict = "helped" if float(score_val) >= 0 else "hurt"
+            fb = {
+                "schema_version": "1.0",
+                "symbol": change.get("symbol"),
+                "action": ev.get("action_type") or param_name,
+                "threshold_attr": param_name,
+                "regime": ev.get("regime") or regime_key or "UNKNOWN",
+                "bucket": bucket,
+                "fork_key": fork_key,
+                "before": old_v,
+                "after": new_v,
+                "delta": delta_v,
+                "direction": decision_str or None,
+                "score": score_val,
+                "n": ev.get("n"),
+                "cf_coverage": ev.get("cf_coverage"),
+                "cf_confidence_avg": ev.get("cf_confidence_avg"),
+                "top_contributing_outcomes": list(ev.get("top_contributing_outcomes") or []),
+                "verdict": verdict,
+                "why": ev.get("why") if isinstance(ev.get("why"), dict) else None,
+                "rollback_state": {
+                    "status": "reverted" if is_reverted else "pending_verification",
+                    "baseline_pf": pf_ev["baseline_pf"],
+                    "floor_pf": pf_ev["floor_pf"],
+                    "measured_pf": pf_ev["measured_pf"],
+                    "pending": not is_reverted,
+                    "reverted": is_reverted,
+                },
+                "expected_effect": ev.get("expected_effect") if isinstance(ev.get("expected_effect"), dict) else None,
+                "summary_text": change.get("reason") or "",
+            }
+
+        rb = dict(fb.get("rollback_state") or {})
+        if is_reverted:
+            rb["status"] = "reverted"
+            rb["pending"] = False
+            rb["reverted"] = True
+        for k in ("baseline_pf", "floor_pf", "measured_pf"):
+            if pf_ev.get(k) is not None and rb.get(k) is None:
+                rb[k] = pf_ev[k]
+        fb["rollback_state"] = rb
+        fb.setdefault("schema_version", "1.0")
+        fb.setdefault("symbol", change.get("symbol"))
+        fb["doc_id"] = change.get("doc_id")
+        fb["applied_at"] = applied_at
+        fb["status"] = status_str
+        fb["decision"] = decision_str or fb.get("direction")
+        return fb
+
+    @classmethod
+    def _build_operator_feedback_list(
+        cls,
+        applied_changes: List[Dict[str, Any]],
+        limit: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """Build newest-first structured operator feedback records from applied_changes."""
+        out: List[Dict[str, Any]] = []
+        for change in applied_changes:
+            fb = cls._extract_operator_feedback(change)
+            if fb is not None:
+                out.append(fb)
+                if len(out) >= limit:
+                    break
+        return out
+
     # -----------------------------------------------------------------------
     # Rolling Effectiveness & S-Score Calculation
     # -----------------------------------------------------------------------
@@ -689,6 +790,7 @@ class AgentEfficiencyService:
                 applied_changes_count += 1
 
         circuit_breaker_trips = reverted_changes_count
+        operator_feedback = self._build_operator_feedback_list(applied_changes, limit=20)
 
         feedback_status = "HEALTHY"
         if rolling_s < NEGATIVE_ALPHA_THRESHOLD or circuit_breaker_trips > 2:
@@ -713,6 +815,8 @@ class AgentEfficiencyService:
                 "applied_changes_count": applied_changes_count,
                 "reverted_changes_count": reverted_changes_count,
                 "circuit_breaker_trips": circuit_breaker_trips,
+                "operator_feedback_count": len(operator_feedback),
+                "latest_operator_feedback": operator_feedback[0] if operator_feedback else None,
             },
             summary="Tunes active thresholds in response to trade outcomes and enforces rollback bounds."
         )
@@ -808,6 +912,7 @@ class AgentEfficiencyService:
                 "proximity_throttle_bypass_rate": round(throttle_bypasses / total_ticks, 3) if total_ticks else 0.0,
             },
             "active_alerts_count": len(alerts),
+            "operator_feedback": operator_feedback,
         }
 
         self._set_in_cache("summary", result)
@@ -871,6 +976,8 @@ class AgentEfficiencyService:
                 is_pinned=is_pinned
             ).model_dump()
 
+        bot_operator_feedback = self._build_operator_feedback_list(bot_changes, limit=20)
+
         result = {
             "symbol": sym,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -882,6 +989,7 @@ class AgentEfficiencyService:
             "actions_count": len(bot_actions),
             "recent_actions": bot_actions[:50],
             "parameter_states": param_states,
+            "operator_feedback": bot_operator_feedback,
         }
 
         self._set_in_cache(cache_key, result)
