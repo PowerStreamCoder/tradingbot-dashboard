@@ -43,6 +43,10 @@ SLA_P99_THRESHOLD_MS = 500.0
 SLA_MAX_THRESHOLD_MS = 2000.0
 NEGATIVE_ALPHA_THRESHOLD = -0.20
 CIRCUIT_BREAKER_PF_DELTA = -0.15
+GOVERNANCE_UNRESOLVED_RATE_THRESHOLD = 0.25
+GOVERNANCE_CF_COVERAGE_MIN = 0.50
+GOVERNANCE_CF_COVERAGE_DROP_DELTA = 0.25
+GOVERNANCE_ALERT_MIN_ACTIONS = 5
 
 ACTIVE_SYMBOLS = ["NVDA", "IWM", "MSFT", "CAT", "QQQ", "AFRM"]
 
@@ -624,6 +628,94 @@ class AgentEfficiencyService:
         }
 
     @classmethod
+    def _evaluate_governance_summary(
+        cls,
+        actions: List[Dict[str, Any]],
+        applied_changes: List[Dict[str, Any]],
+        window: int = 10,
+    ) -> Dict[str, Any]:
+        """Compute unresolved-rate, CF coverage drop, shadow/blocked counts, and alert candidates."""
+        total_actions = len(actions)
+        resolved = [
+            a for a in actions
+            if a.get("resolved") or (a.get("outcome") or {}).get("resolved")
+        ]
+        unresolved_count = max(0, total_actions - len(resolved))
+        unresolved_rate = round(unresolved_count / total_actions, 4) if total_actions else 0.0
+
+        # Sort chronologically if timestamps are present so prior vs recent slices stay accurate
+        if any(a.get("created_at") or a.get("timestamp") for a in resolved):
+            chron = sorted(
+                resolved,
+                key=lambda a: str(a.get("created_at") or a.get("timestamp") or ""),
+            )
+        else:
+            chron = resolved
+
+        if len(chron) >= 2 * GOVERNANCE_ALERT_MIN_ACTIONS:
+            split_idx = max(GOVERNANCE_ALERT_MIN_ACTIONS, len(chron) - min(window, len(chron) // 2))
+            prior_slice = chron[:split_idx]
+            recent_slice = chron[split_idx:]
+        else:
+            prior_slice = []
+            recent_slice = chron[-window:] if len(chron) > window else chron
+
+        recent_cf = cls.calculate_counterfactual_effectiveness(recent_slice, window=max(window, len(recent_slice)))
+        recent_cf_cov = recent_cf["cf_coverage"]
+        prior_cf_cov = (
+            cls.calculate_counterfactual_effectiveness(prior_slice, window=len(prior_slice))["cf_coverage"]
+            if prior_slice
+            else None
+        )
+        cf_drop = (
+            round(max(0.0, float(prior_cf_cov) - float(recent_cf_cov)), 4)
+            if prior_cf_cov is not None and prior_cf_cov > 0.0
+            else 0.0
+        )
+
+        recommended_count = 0
+        blocked_changes = []
+        for c in applied_changes:
+            status_str = str(c.get("status") or "").strip().lower()
+            ev = c.get("evidence") or {}
+            if status_str == "recommended" or (isinstance(ev, dict) and ev.get("shadow_mode")):
+                recommended_count += 1
+            elif status_str == "blocked" or str(c.get("decision") or "").strip().lower() == "gate_rejected":
+                blocked_changes.append(c)
+
+        unresolved_alert = (
+            total_actions >= GOVERNANCE_ALERT_MIN_ACTIONS
+            and unresolved_rate > GOVERNANCE_UNRESOLVED_RATE_THRESHOLD
+        )
+        partial_cf_drop = (
+            len(recent_slice) >= GOVERNANCE_ALERT_MIN_ACTIONS
+            and 0.0 < recent_cf_cov < GOVERNANCE_CF_COVERAGE_MIN
+        )
+        historical_cf_drop = (
+            len(recent_slice) >= GOVERNANCE_ALERT_MIN_ACTIONS
+            and prior_cf_cov is not None
+            and prior_cf_cov > 0.0
+            and (cf_drop >= GOVERNANCE_CF_COVERAGE_DROP_DELTA or recent_cf_cov < GOVERNANCE_CF_COVERAGE_MIN)
+        )
+        cf_drop_alert = bool(partial_cf_drop or historical_cf_drop)
+
+        return {
+            "total_actions": total_actions,
+            "resolved_actions": len(resolved),
+            "unresolved_actions": unresolved_count,
+            "unresolved_action_rate": unresolved_rate,
+            "cf_coverage": recent_cf_cov,
+            "prior_cf_coverage": prior_cf_cov,
+            "cf_coverage_drop": cf_drop,
+            "recommended_only_count": recommended_count,
+            "blocked_writes_count": len(blocked_changes),
+            "blocked_changes": blocked_changes,
+            "unresolved_rate_alert": unresolved_alert,
+            "cf_coverage_drop_alert": cf_drop_alert,
+            "healthy": not (unresolved_alert or cf_drop_alert or len(blocked_changes) > 0),
+        }
+
+    @classmethod
     def calculate_effectiveness_score(cls, actions: List[Dict[str, Any]], window: int = 20) -> float:
         """
         Backward-compatible rolling effectiveness score S in [-1.0, 1.0].
@@ -885,9 +977,18 @@ class AgentEfficiencyService:
         operator_feedback = self._build_operator_feedback_list(applied_changes, limit=20)
         audit_provenance = self._extract_provenance_summary(applied_changes, actions)
         cf_provenance = self._cf_provenance_from_stats(cf_stats)
+        governance_raw = self._evaluate_governance_summary(actions, applied_changes)
+        governance_summary = {
+            k: v for k, v in governance_raw.items() if k != "blocked_changes"
+        }
 
         feedback_status = "HEALTHY"
-        if rolling_s < NEGATIVE_ALPHA_THRESHOLD or circuit_breaker_trips > 2:
+        if (
+            rolling_s < NEGATIVE_ALPHA_THRESHOLD
+            or circuit_breaker_trips > 2
+            or governance_raw["unresolved_rate_alert"]
+            or governance_raw["cf_coverage_drop_alert"]
+        ):
             feedback_status = "DEGRADED"
 
         feedback_engine_score = AgentScoreCard(
@@ -910,6 +1011,7 @@ class AgentEfficiencyService:
                 "config_fingerprint": audit_provenance["config_fingerprint"],
                 "cf_provenance": cf_provenance,
                 "audit_provenance": audit_provenance,
+                "governance": governance_summary,
                 "raw_pnl_helped_count": raw_helped_count,
                 "raw_pnl_hurt_count": raw_hurt_count,
                 "helped_actions_count": helped_count,
@@ -1082,17 +1184,30 @@ class AgentEfficiencyService:
         bot_operator_feedback = self._build_operator_feedback_list(bot_changes, limit=20)
         bot_provenance = self._extract_provenance_summary(bot_changes, bot_actions)
         bot_cf_provenance = self._cf_provenance_from_stats(cf_stats)
+        bot_governance_raw = self._evaluate_governance_summary(bot_actions, bot_changes)
+        bot_governance = {
+            k: v for k, v in bot_governance_raw.items() if k != "blocked_changes"
+        }
 
         result = {
             "symbol": sym,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "status": "HEALTHY" if rolling_s >= NEGATIVE_ALPHA_THRESHOLD else "DEGRADED",
+            "status": (
+                "DEGRADED"
+                if (
+                    rolling_s < NEGATIVE_ALPHA_THRESHOLD
+                    or bot_governance_raw["unresolved_rate_alert"]
+                    or bot_governance_raw["cf_coverage_drop_alert"]
+                )
+                else "HEALTHY"
+            ),
             "rolling_score": rolling_s,
             "engine_effectiveness": engine_effectiveness,
             "raw_pnl_sign_rate": raw_pnl_sign_rate,
             "cf_coverage": cf_stats["cf_coverage"],
             "cf_provenance": bot_cf_provenance,
             "provenance": bot_provenance,
+            "governance": bot_governance,
             "actions_count": len(bot_actions),
             "recent_actions": bot_actions[:50],
             "parameter_states": param_states,
@@ -1283,6 +1398,58 @@ class AgentEfficiencyService:
                     threshold=alert_thresh,
                     timestamp=c.get("applied_at") or c.get("checkpoint") or c.get("timestamp") or datetime.now(timezone.utc).isoformat(),
                 ).model_dump())
+
+        # 4. Governance Health Alerts (bots#582 Item 9): unresolved-action rate,
+        # CF coverage drops, and blocked learned threshold writes.
+        gov = self._evaluate_governance_summary(actions, applied)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if gov["unresolved_rate_alert"]:
+            rate = gov["unresolved_action_rate"]
+            alerts.append(EfficiencyAlert(
+                alert_id=f"gov_unresolved_{int(datetime.now(timezone.utc).timestamp())}",
+                severity="CRITICAL" if rate >= 0.50 else "WARNING",
+                agent="AdaptiveFeedbackEngine",
+                message=(
+                    f"Unresolved adaptive action rate {rate:.1%} exceeds "
+                    f"{GOVERNANCE_UNRESOLVED_RATE_THRESHOLD:.1%} ({gov['unresolved_actions']}/{gov['total_actions']} unresolved)."
+                ),
+                metric="unresolved_action_rate",
+                value=rate,
+                threshold=GOVERNANCE_UNRESOLVED_RATE_THRESHOLD,
+                timestamp=now_iso,
+            ).model_dump())
+
+        if gov["cf_coverage_drop_alert"]:
+            cov = gov["cf_coverage"]
+            prior_cov = gov["prior_cf_coverage"]
+            drop_note = f", prior={prior_cov:.1%}" if prior_cov is not None else ""
+            alerts.append(EfficiencyAlert(
+                alert_id=f"gov_cf_drop_{int(datetime.now(timezone.utc).timestamp())}",
+                severity="CRITICAL" if cov == 0.0 or gov["cf_coverage_drop"] >= 0.40 else "WARNING",
+                agent="AdaptiveFeedbackEngine",
+                message=(
+                    f"Counterfactual coverage dropped to {cov:.1%} "
+                    f"(floor={GOVERNANCE_CF_COVERAGE_MIN:.1%}{drop_note})."
+                ),
+                metric="cf_coverage_drop",
+                value=cov,
+                threshold=GOVERNANCE_CF_COVERAGE_MIN,
+                timestamp=now_iso,
+            ).model_dump())
+
+        for bc in gov["blocked_changes"]:
+            param_name, _ = self._extract_field_param(bc)
+            alerts.append(EfficiencyAlert(
+                alert_id=f"gov_blocked_{bc.get('doc_id', 'gate')}",
+                severity="WARNING",
+                agent="AdaptiveFeedbackEngine",
+                symbol=bc.get("symbol"),
+                message=f"Learned write blocked on {bc.get('symbol')}: {param_name or bc.get('field')} ({bc.get('reason') or 'gate_rejected'}).",
+                metric="governance_write_blocked",
+                value=1.0,
+                threshold=0.0,
+                timestamp=bc.get("applied_at") or now_iso,
+            ).model_dump())
 
         result = {"alerts": alerts}
         self._set_in_cache("alerts", result)
