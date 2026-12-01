@@ -355,3 +355,118 @@ def test_bot_focus_js_mode_and_port_dynamic_sync():
     # updateSwitchButtonText must not overwrite mode indicator with fleet profile when focused bot is live
     assert "const effectiveMode = (CONFIG?.profile || CONFIG?.trading_mode || currentProfile || 'paper').toLowerCase();" in content
 
+
+def test_bot_configs_missing_bot_status_marks_offline_when_fleet_has_statuses():
+    """Enabled bots absent from non-empty bot_status (e.g. newly provisioned bots) should report offline."""
+    client = TestClient(app)
+
+    mock_doc = MagicMock()
+    mock_doc.id = "nvda"
+    mock_doc.to_dict.return_value = {
+        "symbol": "NVDA",
+        "is_trading": True,
+        "market_status": "open",
+    }
+
+    mock_db = MagicMock()
+    def mock_collection(name):
+        col_mock = MagicMock()
+        if name == "bot_status":
+            col_mock.stream.return_value = [mock_doc]
+        else:
+            col_mock.stream.return_value = []
+        return col_mock
+
+    mock_db.collection.side_effect = mock_collection
+
+    with patch("main.dashboard_data.db", mock_db):
+        res = client.get("/api/bot-configs")
+        assert res.status_code == 200
+        data = res.json()
+        nvda = next((b for b in data["bots"] if b.get("symbol") == "NVDA"), None)
+        iwm = next((b for b in data["bots"] if b.get("symbol") == "IWM"), None)
+        assert nvda["status"] == "active"
+        assert iwm is not None
+        assert iwm["status"] == "offline"
+        assert iwm["is_trading"] is False
+        assert iwm["paused"] is True
+
+
+def test_bot_focus_offline_bot_does_not_mark_fleet_paused():
+    """Selecting an offline bot must not mark active bots in the dropdown as PAUSED."""
+    import shutil
+    import subprocess
+
+    content = (STATIC_DIR / "js" / "bot_focus.js").read_text(encoding="utf-8")
+    assert "isFleetPaused || !isTrading" not in content
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+
+    js_path = str((STATIC_DIR / "js" / "bot_focus.js").resolve())
+    script = f"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync({repr(js_path)}, 'utf8');
+
+// Extract syncBotStatusUI function cleanly and execute it against a minimal DOM
+const start = src.indexOf('function syncBotStatusUI(');
+const end = src.indexOf('function selectCustomBot(');
+assert(start !== -1 && end !== -1, 'syncBotStatusUI bounds not found');
+const fnSrc = src.slice(start, end);
+
+const makeOpt = (id, status) => {{
+    const dot = {{ className: '', title: '' }};
+    const pill = {{ className: '', title: '' }};
+    const label = {{ textContent: status.toUpperCase() }};
+    const attrs = {{ 'data-client-id': String(id), 'data-bot-status': status }};
+    return {{
+        classList: {{ contains: (c) => status === 'disabled' && c === 'disabled' }},
+        getAttribute: (k) => attrs[k] ?? null,
+        setAttribute: (k, v) => {{ attrs[k] = String(v); }},
+        querySelector: (sel) => sel.includes('dot') ? dot : (sel.includes('pill') ? pill : label),
+        _label: label,
+        _pill: pill,
+    }};
+}};
+
+const optNvda = makeOpt(4, 'active');
+const optInsw = makeOpt(9, 'offline');
+const menu = {{ querySelectorAll: () => [optNvda, optInsw] }};
+const headerLabel = {{ textContent: '' }};
+const headerPill = {{ className: '', title: '' }};
+const headerInd = {{ className: '', title: '' }};
+
+const document = {{
+    getElementById: (id) => ({{
+        customBotIndicator: headerInd,
+        customBotStatusPill: headerPill,
+        customBotStatusLabel: headerLabel,
+        customBotMenu: menu,
+    }}[id] || null),
+    querySelector: () => null,
+}};
+const localStorage = {{ getItem: () => 'false' }};
+const CONFIG = {{ botId: 9, enabled: true, status: 'offline' }};
+
+const runner = new Function('document', 'localStorage', 'CONFIG', fnSrc + '; return syncBotStatusUI;');
+const syncBotStatusUI = runner(document, localStorage, CONFIG);
+
+// Selecting offline INSW (botId 9) with fleetPaused=false must keep NVDA as ACTIVE
+syncBotStatusUI(9, false, false, 'offline');
+assert.strictEqual(headerLabel.textContent, 'OFFLINE');
+assert.strictEqual(optInsw._label.textContent, 'OFFLINE');
+assert.strictEqual(optNvda._label.textContent, 'ACTIVE');
+
+// Selecting active NVDA (botId 4) must keep INSW as OFFLINE
+CONFIG.botId = 4;
+CONFIG.status = 'active';
+syncBotStatusUI(4, true, false, 'active');
+assert.strictEqual(headerLabel.textContent, 'ACTIVE');
+assert.strictEqual(optNvda._label.textContent, 'ACTIVE');
+assert.strictEqual(optInsw._label.textContent, 'OFFLINE');
+"""
+    res = subprocess.run([node, "-e", script], capture_output=True, text=True)
+    assert res.returncode == 0, f"Node test failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+

@@ -1714,6 +1714,10 @@ async def get_bot_configs():
                             b["is_trading"] = is_trading
                             b["paused"] = not is_trading
                             b["status"] = "active" if is_trading else "paused"
+                    elif statuses:
+                        b["is_trading"] = False
+                        b["paused"] = True
+                        b["status"] = "offline"
             except Exception as e:
                 logger.debug(f"Could not merge bot_status: {e}")
 
