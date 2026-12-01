@@ -228,7 +228,14 @@ class AgentEfficiencyService:
             # In-memory sorting fallback if order_by_field was requested
             if order_by_field and docs:
                 docs.sort(
-                    key=lambda x: str(x.get(order_by_field) or x.get("timestamp") or x.get("created_at") or x.get("ts") or ""),
+                    key=lambda x: str(
+                        x.get(order_by_field)
+                        or x.get("applied_at")
+                        or x.get("created_at")
+                        or x.get("timestamp")
+                        or x.get("ts")
+                        or ""
+                    ),
                     reverse=True
                 )
                 docs = docs[:limit]
@@ -270,14 +277,73 @@ class AgentEfficiencyService:
             sla_breaches=breaches
         )
 
+    @staticmethod
+    def _extract_field_param(change: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+        """Extract ``(param_name, regime_key)`` from a ledger entry.
+
+        Supports both the canonical ``field`` dotted path written by
+        ``correction_ledger.record_change`` (``adaptive_pnl.<attr>`` or
+        ``adaptive_pnl.effective_thresholds.<attr>.<regime>``) and legacy
+        ``parameter`` / ``param`` keys.
+        """
+        field = change.get("field")
+        if isinstance(field, str) and field.strip():
+            parts = field.strip().split(".")
+            if len(parts) >= 4 and parts[0] == "adaptive_pnl" and parts[1] == "effective_thresholds":
+                return parts[2], ".".join(parts[3:])
+            if len(parts) >= 2 and parts[0] == "adaptive_pnl":
+                return parts[1], None
+            return parts[-1], None
+        legacy = change.get("parameter") or change.get("param")
+        return (str(legacy), None) if legacy else (None, None)
+
+    @staticmethod
+    def _is_rollback_change(change: Dict[str, Any]) -> bool:
+        """True when a ledger entry records a rollback/revert."""
+        status = str(change.get("status") or "").strip().lower()
+        decision = str(change.get("decision") or "").strip().lower()
+        return (
+            status == "reverted"
+            or decision == "rollback"
+            or bool(change.get("circuit_breaker_trip"))
+            or change.get("reason") == "circuit_breaker_rollback"
+        )
+
+    @staticmethod
+    def _extract_pf_evidence(change: Dict[str, Any]) -> Dict[str, Optional[float]]:
+        """Extract PF pullback evidence fields from an applied_changes record."""
+        ev = change.get("evidence") or {}
+        if not isinstance(ev, dict):
+            ev = {}
+
+        def _num(val: Any) -> Optional[float]:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return None
+            return float(val)
+
+        measured_pf = _num(ev.get("measured_pf"))
+        floor_pf = _num(ev.get("floor_pf"))
+        baseline_pf = _num(ev.get("baseline_pf"))
+        if baseline_pf is None:
+            baseline_pf = _num(ev.get("pullback_baseline_pf"))
+        delta_pf = _num(change.get("delta_pf"))
+        if delta_pf is None and measured_pf is not None and baseline_pf is not None:
+            delta_pf = round(measured_pf - baseline_pf, 4)
+        return {
+            "measured_pf": measured_pf,
+            "floor_pf": floor_pf,
+            "baseline_pf": baseline_pf,
+            "delta_pf": delta_pf,
+        }
+
     # -----------------------------------------------------------------------
     # Rolling Effectiveness & S-Score Calculation
     # -----------------------------------------------------------------------
 
     @staticmethod
-    def calculate_effectiveness_score(actions: List[Dict[str, Any]], window: int = 20) -> float:
+    def calculate_raw_pnl_sign_rate(actions: List[Dict[str, Any]], window: int = 20) -> float:
         """
-        Calculates rolling effectiveness score S = (1/N) * sum(S_i) in [-1.0, 1.0].
+        Calculates raw trade P&L sign rate in [-1.0, 1.0] across resolved actions.
         Each resolved action produces:
           +1.0 if final_pnl > 0 or realized_r > 0
           -1.0 if final_pnl < 0 or realized_r < 0
@@ -288,8 +354,10 @@ class AgentEfficiencyService:
             outcome = a.get("outcome") or {}
             is_resolved = a.get("resolved") or outcome.get("resolved")
             if is_resolved:
-                pnl = a.get("final_pnl") if a.get("final_pnl") is not None else outcome.get("final_pnl", 0.0)
-                r = a.get("realized_r") if a.get("realized_r") is not None else outcome.get("realized_r", 0.0)
+                raw_pnl = a.get("final_pnl") if a.get("final_pnl") is not None else outcome.get("final_pnl")
+                pnl = 0.0 if raw_pnl is None else float(raw_pnl)
+                raw_r = a.get("realized_r") if a.get("realized_r") is not None else outcome.get("realized_r")
+                r = None if raw_r is None else float(raw_r)
                 score = 0.0
                 if pnl > 0.0 or (r is not None and r > 0.0):
                     score = 1.0
@@ -302,6 +370,77 @@ class AgentEfficiencyService:
 
         target_window = resolved[-window:] if len(resolved) > window else resolved
         return round(sum(target_window) / len(target_window), 3)
+
+    @staticmethod
+    def calculate_counterfactual_effectiveness(
+        actions: List[Dict[str, Any]],
+        window: int = 20,
+    ) -> Dict[str, Any]:
+        """
+        Compute true engine effectiveness from counterfactual attribution
+        (``outcome.counterfactual_r`` weighted by ``outcome.cf_confidence``),
+        separate from raw trade P&L sign rate.
+        """
+        resolved_actions = [
+            a for a in actions
+            if a.get("resolved") or (a.get("outcome") or {}).get("resolved")
+        ]
+        target = resolved_actions[-window:] if len(resolved_actions) > window else resolved_actions
+        resolved_count = len(target)
+
+        weighted_sum = 0.0
+        weight_total = 0.0
+        cf_helped = 0
+        cf_hurt = 0
+        cf_neutral = 0
+
+        for a in target:
+            outcome = a.get("outcome") or {}
+            cf_r = a.get("counterfactual_r") if a.get("counterfactual_r") is not None else outcome.get("counterfactual_r")
+            if isinstance(cf_r, bool) or not isinstance(cf_r, (int, float)):
+                continue
+            raw_conf = a.get("cf_confidence") if a.get("cf_confidence") is not None else outcome.get("cf_confidence")
+            conf = float(raw_conf) if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool) else 1.0
+            conf = max(0.0, min(1.0, conf))
+            if conf <= 0.0:
+                conf = 1.0
+            cf_val = float(cf_r)
+            if cf_val > 0.0:
+                sign = 1.0
+                cf_helped += 1
+            elif cf_val < 0.0:
+                sign = -1.0
+                cf_hurt += 1
+            else:
+                sign = 0.0
+                cf_neutral += 1
+            weighted_sum += sign * conf
+            weight_total += conf
+
+        cf_count = cf_helped + cf_hurt + cf_neutral
+        cf_coverage = round(cf_count / resolved_count, 3) if resolved_count else 0.0
+        score = round(weighted_sum / weight_total, 3) if weight_total > 0.0 else None
+        return {
+            "score": score,
+            "cf_coverage": cf_coverage,
+            "cf_count": cf_count,
+            "resolved_count": resolved_count,
+            "cf_helped_count": cf_helped,
+            "cf_hurt_count": cf_hurt,
+            "cf_neutral_count": cf_neutral,
+        }
+
+    @classmethod
+    def calculate_effectiveness_score(cls, actions: List[Dict[str, Any]], window: int = 20) -> float:
+        """
+        Backward-compatible rolling effectiveness score S in [-1.0, 1.0].
+        Uses counterfactual attribution when available; otherwise falls back to
+        the raw P&L sign rate so legacy callers/tests without CF data remain valid.
+        """
+        cf_stats = cls.calculate_counterfactual_effectiveness(actions, window=window)
+        if cf_stats["score"] is not None:
+            return cf_stats["score"]
+        return cls.calculate_raw_pnl_sign_rate(actions, window=window)
 
     # -----------------------------------------------------------------------
     # Main Aggregate Methods
@@ -316,9 +455,9 @@ class AgentEfficiencyService:
         if cached is not None:
             return cached
 
-        # Fetch telemetry
-        actions = self._fetch_collection_docs("adaptive_action_log", limit=500, order_by_field="timestamp")
-        applied_changes = self._fetch_collection_docs("applied_changes", limit=200, order_by_field="timestamp")
+        # Fetch telemetry using canonical bot Firestore timestamp fields.
+        actions = self._fetch_collection_docs("adaptive_action_log", limit=500, order_by_field="created_at")
+        applied_changes = self._fetch_collection_docs("applied_changes", limit=200, order_by_field="applied_at")
         exec_metrics = self._fetch_collection_docs("execution_metrics", limit=500, order_by_field="timestamp")
         learning_cands = self._fetch_collection_docs("learning_candidates", limit=100, order_by_field="created_at")
         # Use the same population as /api/learning-candidates: suppressed auditor
@@ -520,23 +659,36 @@ class AgentEfficiencyService:
         )
 
         # 6. Agent 5: AdaptiveFeedbackEngine
-        # Rolling S-score, helped vs hurt ratio, circuit breaker trips
-        rolling_s = self.calculate_effectiveness_score(actions, window=20)
-        helped_count = 0
-        hurt_count = 0
-        circuit_breaker_trips = 0
+        # Separate raw P&L sign rate from counterfactual engine effectiveness,
+        # and parse canonical applied/reverted ledger entries.
+        raw_pnl_sign_rate = self.calculate_raw_pnl_sign_rate(actions, window=20)
+        cf_stats = self.calculate_counterfactual_effectiveness(actions, window=20)
+        engine_effectiveness = cf_stats["score"]
+        rolling_s = engine_effectiveness if engine_effectiveness is not None else raw_pnl_sign_rate
 
+        raw_helped_count = 0
+        raw_hurt_count = 0
         for a in actions:
             outcome = a.get("outcome") or {}
-            pnl = a.get("final_pnl") if a.get("final_pnl") is not None else outcome.get("final_pnl", 0.0)
+            raw_pnl = a.get("final_pnl") if a.get("final_pnl") is not None else outcome.get("final_pnl")
+            pnl = 0.0 if raw_pnl is None else float(raw_pnl)
             if pnl > 0:
-                helped_count += 1
+                raw_helped_count += 1
             elif pnl < 0:
-                hurt_count += 1
+                raw_hurt_count += 1
 
+        helped_count = cf_stats["cf_helped_count"] if cf_stats["cf_count"] > 0 else raw_helped_count
+        hurt_count = cf_stats["cf_hurt_count"] if cf_stats["cf_count"] > 0 else raw_hurt_count
+
+        applied_changes_count = 0
+        reverted_changes_count = 0
         for c in applied_changes:
-            if c.get("circuit_breaker_trip") or c.get("reason") == "circuit_breaker_rollback":
-                circuit_breaker_trips += 1
+            if self._is_rollback_change(c):
+                reverted_changes_count += 1
+            elif str(c.get("status") or "applied").strip().lower() == "applied":
+                applied_changes_count += 1
+
+        circuit_breaker_trips = reverted_changes_count
 
         feedback_status = "HEALTHY"
         if rolling_s < NEGATIVE_ALPHA_THRESHOLD or circuit_breaker_trips > 2:
@@ -549,8 +701,17 @@ class AgentEfficiencyService:
             headline_metric_value=f"{rolling_s:+0.2f}",
             metrics={
                 "rolling_score": rolling_s,
+                "engine_effectiveness": engine_effectiveness,
+                "raw_pnl_sign_rate": raw_pnl_sign_rate,
+                "cf_coverage": cf_stats["cf_coverage"],
+                "cf_helped_actions_count": cf_stats["cf_helped_count"],
+                "cf_hurt_actions_count": cf_stats["cf_hurt_count"],
+                "raw_pnl_helped_count": raw_helped_count,
+                "raw_pnl_hurt_count": raw_hurt_count,
                 "helped_actions_count": helped_count,
                 "hurt_actions_count": hurt_count,
+                "applied_changes_count": applied_changes_count,
+                "reverted_changes_count": reverted_changes_count,
                 "circuit_breaker_trips": circuit_breaker_trips,
             },
             summary="Tunes active thresholds in response to trade outcomes and enforces rollback bounds."
@@ -619,12 +780,17 @@ class AgentEfficiencyService:
             "fleet_health": fleet_health,
             "aggregate_alpha": {
                 "rolling_effectiveness": rolling_s,
+                "engine_effectiveness": engine_effectiveness,
+                "raw_pnl_sign_rate": raw_pnl_sign_rate,
+                "cf_coverage": cf_stats["cf_coverage"],
                 "net_giveback_saved": round(giveback_saved_total, 2),
                 "premium_harvested": round(option_premium_harvested, 2),
                 "mean_r_multiple": mean_r,
                 "total_actions_evaluated": len(actions),
                 "helped_actions": helped_count,
                 "hurt_actions": hurt_count,
+                "raw_pnl_helped_actions": raw_helped_count,
+                "raw_pnl_hurt_actions": raw_hurt_count,
             },
             "agent_scores": {
                 "AgentOrchestrator": orchestrator_score.model_dump(),
@@ -657,26 +823,40 @@ class AgentEfficiencyService:
         if cached is not None:
             return cached
 
-        actions = self._fetch_collection_docs("adaptive_action_log", limit=500, order_by_field="timestamp")
+        actions = self._fetch_collection_docs("adaptive_action_log", limit=500, order_by_field="created_at")
         bot_actions = [a for a in actions if a.get("symbol", "").upper() == sym]
 
-        # Calculate symbol-specific rolling effectiveness
-        rolling_s = self.calculate_effectiveness_score(bot_actions, window=10)
+        # Calculate symbol-specific effectiveness (separating CF engine score vs raw sign rate)
+        raw_pnl_sign_rate = self.calculate_raw_pnl_sign_rate(bot_actions, window=10)
+        cf_stats = self.calculate_counterfactual_effectiveness(bot_actions, window=10)
+        engine_effectiveness = cf_stats["score"]
+        rolling_s = engine_effectiveness if engine_effectiveness is not None else raw_pnl_sign_rate
 
-        # Applied changes & parameter drift
-        applied = self._fetch_collection_docs("applied_changes", limit=200, order_by_field="timestamp")
+        # Applied changes & parameter drift (newest-first by applied_at, reading `field`)
+        applied = self._fetch_collection_docs("applied_changes", limit=200, order_by_field="applied_at")
         bot_changes = [c for c in applied if c.get("symbol", "").upper() == sym]
 
         param_states = {}
         for param, (c_min, c_max) in HARD_SAFETY_CLAMPS.items():
-            # Find latest change or default
-            matching_changes = [c for c in bot_changes if c.get("parameter") == param or c.get("param") == param]
+            matching_changes = [
+                c for c in bot_changes
+                if self._extract_field_param(c)[0] == param
+                and str(c.get("status") or "applied").strip().lower() in ("applied", "reverted")
+                and isinstance(c.get("new_value"), (int, float))
+                and not isinstance(c.get("new_value"), bool)
+            ]
+            # Prefer scalar (non-regime-fork) entries when present, otherwise newest entry.
+            scalar_matches = [c for c in matching_changes if self._extract_field_param(c)[1] is None]
+            effective_matches = scalar_matches or matching_changes
             curr_val = (c_min + c_max) / 2.0
             baseline_val = curr_val
-            if matching_changes:
-                latest = matching_changes[-1]
-                curr_val = float(latest.get("new_value", curr_val))
-                baseline_val = float(latest.get("baseline_value", latest.get("old_value", curr_val)))
+            if effective_matches:
+                # Data is newest-first: [0] is the latest state, [-1] is the oldest baseline.
+                latest = effective_matches[0]
+                earliest = effective_matches[-1]
+                curr_val = float(latest["new_value"])
+                raw_base = earliest.get("baseline_value", earliest.get("old_value", curr_val))
+                baseline_val = float(raw_base) if raw_base is not None else curr_val
 
             drift_pct = round(((curr_val - baseline_val) / baseline_val * 100.0) if baseline_val else 0.0, 1)
             is_pinned = (curr_val <= c_min or curr_val >= c_max)
@@ -696,6 +876,9 @@ class AgentEfficiencyService:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "status": "HEALTHY" if rolling_s >= NEGATIVE_ALPHA_THRESHOLD else "DEGRADED",
             "rolling_score": rolling_s,
+            "engine_effectiveness": engine_effectiveness,
+            "raw_pnl_sign_rate": raw_pnl_sign_rate,
+            "cf_coverage": cf_stats["cf_coverage"],
             "actions_count": len(bot_actions),
             "recent_actions": bot_actions[:50],
             "parameter_states": param_states,
@@ -715,7 +898,7 @@ class AgentEfficiencyService:
             return cached
 
         # Fetch actions, execution metrics, and pre-aggregated daily rollups
-        actions = self._fetch_collection_docs("adaptive_action_log", limit=500, order_by_field="timestamp")
+        actions = self._fetch_collection_docs("adaptive_action_log", limit=500, order_by_field="created_at")
         exec_metrics = self._fetch_collection_docs("execution_metrics", limit=500, order_by_field="timestamp")
         rollups = self._fetch_collection_docs("agent_efficiency_rollups", limit=window_days + 5, order_by_field="date")
         rollups_by_date = {r.get("date"): r for r in rollups if r.get("date")}
@@ -839,7 +1022,7 @@ class AgentEfficiencyService:
             ).model_dump())
 
         # 2. Check Sustained Negative Alpha (S-score < -0.20)
-        actions = self._fetch_collection_docs("adaptive_action_log", limit=200, order_by_field="timestamp")
+        actions = self._fetch_collection_docs("adaptive_action_log", limit=200, order_by_field="created_at")
         s_score = self.calculate_effectiveness_score(actions, window=20)
         if s_score < NEGATIVE_ALPHA_THRESHOLD:
             alerts.append(EfficiencyAlert(
@@ -853,20 +1036,37 @@ class AgentEfficiencyService:
                 timestamp=datetime.now(timezone.utc).isoformat()
             ).model_dump())
 
-        # 3. Check Circuit Breaker Trips
-        applied = self._fetch_collection_docs("applied_changes", limit=50, order_by_field="timestamp")
+        # 3. Check Circuit Breaker / PF Pullback Rollbacks
+        applied = self._fetch_collection_docs("applied_changes", limit=50, order_by_field="applied_at")
         for c in applied:
-            if c.get("circuit_breaker_trip") or c.get("reason") == "circuit_breaker_rollback":
+            if self._is_rollback_change(c):
+                param_name, regime_key = self._extract_field_param(c)
+                field_label = f"{param_name}[{regime_key}]" if (param_name and regime_key) else (param_name or c.get("field") or "unknown")
+                pf_ev = self._extract_pf_evidence(c)
+                measured_pf = pf_ev["measured_pf"]
+                floor_pf = pf_ev["floor_pf"]
+                baseline_pf = pf_ev["baseline_pf"]
+                if measured_pf is not None and floor_pf is not None:
+                    pf_note = (
+                        f" (measured_pf={measured_pf:.2f} < floor_pf={floor_pf:.2f}, "
+                        f"baseline_pf={baseline_pf:.2f})"
+                        if baseline_pf is not None
+                        else f" (measured_pf={measured_pf:.2f} < floor_pf={floor_pf:.2f})"
+                    )
+                else:
+                    pf_note = ""
+                alert_val = pf_ev["delta_pf"] if pf_ev["delta_pf"] is not None else CIRCUIT_BREAKER_PF_DELTA
+                alert_thresh = floor_pf if floor_pf is not None else CIRCUIT_BREAKER_PF_DELTA
                 alerts.append(EfficiencyAlert(
                     alert_id=f"cb_{c.get('doc_id', 'trip')}",
                     severity="CRITICAL",
                     agent="AdaptiveFeedbackEngine",
                     symbol=c.get("symbol"),
-                    message=f"Circuit breaker rollback triggered on {c.get('symbol')}: {c.get('param')}.",
+                    message=f"Rollback triggered on {c.get('symbol')}: {field_label}{pf_note}.",
                     metric="circuit_breaker_trip",
-                    value=c.get("delta_pf", CIRCUIT_BREAKER_PF_DELTA),
-                    threshold=CIRCUIT_BREAKER_PF_DELTA,
-                    timestamp=c.get("timestamp", datetime.now(timezone.utc).isoformat())
+                    value=alert_val,
+                    threshold=alert_thresh,
+                    timestamp=c.get("applied_at") or c.get("checkpoint") or c.get("timestamp") or datetime.now(timezone.utc).isoformat(),
                 ).model_dump())
 
         result = {"alerts": alerts}
