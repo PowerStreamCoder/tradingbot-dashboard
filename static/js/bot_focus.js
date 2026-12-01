@@ -188,6 +188,12 @@ async function loadBotConfig() {
             Logger.warn('BotFocus', 'Failed to fetch current profile for bot selector', e);
         }
 
+        // Clear stale local fleetPaused flag when live bot_status reports active bots trading
+        if (localStorage.getItem('fleetPaused') === 'true' &&
+            activeBots.some(b => b.is_trading === true || b.status === 'active')) {
+            localStorage.setItem('fleetPaused', 'false');
+        }
+
         // Populate bot selector dropdown
         populateBotSelector(activeBots, data.bots, currentProfile);
 
@@ -325,6 +331,7 @@ function populateBotSelector(activeBots, allBots, profile) {
                 const stratText = bot.strategy === 'sma_crossover' ? 'SMA 5/20 Crossover' : (bot.strategy || 'Trend Strategy');
                 const capText = bot.capital_override ? `$${(bot.capital_override / 1000).toFixed(0)}k` : '';
                 const rawStatus = bot.enabled === false ? 'disabled' : (bot.status || (isPaused ? 'paused' : 'active')).toLowerCase();
+                optCard.setAttribute('data-bot-status', rawStatus);
                 const dotClass = (rawStatus === 'disabled' || rawStatus === 'offline') ? 'custom-bot-option-status-dot disabled' : (isPaused ? 'custom-bot-option-status-dot paused' : 'custom-bot-option-status-dot active');
                 const statusClass = (rawStatus === 'disabled' || rawStatus === 'offline') ? rawStatus : (isPaused ? 'paused' : 'active');
                 const statusText = rawStatus === 'disabled' ? 'DISABLED' : (rawStatus === 'offline' ? 'OFFLINE' : (isPaused ? 'PAUSED' : 'ACTIVE'));
@@ -379,6 +386,7 @@ function populateBotSelector(activeBots, allBots, profile) {
                 const optCard = document.createElement('div');
                 optCard.className = `custom-bot-option disabled ${isSelected ? 'selected' : ''}`;
                 optCard.setAttribute('data-client-id', bot.client_id);
+                optCard.setAttribute('data-bot-status', 'disabled');
                 optCard.setAttribute('role', 'option');
                 optCard.setAttribute('aria-selected', isSelected ? 'true' : 'false');
                 const symClass = (bot.symbol || '').toLowerCase();
@@ -603,20 +611,36 @@ function syncBotStatusUI(botId, isActive, fleetPaused, statusOverride) {
             const optId = opt.getAttribute('data-client-id');
             const isThisBotSelected = activeBotId !== null && optId === activeBotId;
 
-            // If fleet is paused, every active bot is paused.
-            // If this is the currently selected bot, sync with its known state.
-            const optIsPaused = isFleetPaused || (isThisBotSelected ? isPaused : false);
+            if (isThisBotSelected) {
+                opt.setAttribute('data-bot-status', resolvedStatus);
+            }
+
+            // Preserve each non-selected bot's own status (offline/paused/active);
+            // only a true fleet-wide pause overrides other bots to PAUSED.
+            const cardBaseStatus = (opt.getAttribute('data-bot-status') || 'active').toLowerCase();
+            let optStatus = isThisBotSelected ? resolvedStatus : cardBaseStatus;
+            if (!isThisBotSelected && isFleetPaused && optStatus !== 'disabled' && optStatus !== 'offline') {
+                optStatus = 'paused';
+            }
+
+            const optIsMuted = optStatus === 'disabled' || optStatus === 'offline';
+            const optIsPaused = optStatus === 'paused' || (isFleetPaused && !optIsMuted);
 
             const optDot = opt.querySelector('.custom-bot-option-status-dot');
             const optPill = opt.querySelector('.custom-bot-status-pill');
             const optLabel = opt.querySelector('.custom-bot-status-label');
 
-            const optClass = (isThisBotSelected && isMuted) ? 'disabled' : (optIsPaused ? 'paused' : 'active');
-            const optText = isThisBotSelected ? statusText : (optIsPaused ? 'PAUSED' : 'ACTIVE');
-            const optTitle = isThisBotSelected ? statusTitle : (optIsPaused ? 'Bot is paused (trading suspended)' : 'Bot is active and trading');
+            const optClass = optIsMuted ? optStatus : (optIsPaused ? 'paused' : 'active');
+            const optDotClass = optIsMuted ? 'disabled' : (optIsPaused ? 'paused' : 'active');
+            const optText = optStatus.toUpperCase();
+            const optTitle = optStatus === 'disabled'
+                ? 'Bot is disabled'
+                : (optStatus === 'offline'
+                    ? 'Bot is offline (no recent heartbeat)'
+                    : (optIsPaused ? 'Bot is paused (trading suspended)' : 'Bot is active and trading'));
 
             if (optDot) {
-                optDot.className = `custom-bot-option-status-dot ${optClass}`;
+                optDot.className = `custom-bot-option-status-dot ${optDotClass}`;
                 optDot.title = optTitle;
             }
             if (optPill) {
@@ -4051,14 +4075,20 @@ async function updateBotStatus() {
                 : '<span class="status-dot" style="background-color: #f56565;"></span> Triggered';
         }
 
-        // Sync Pause/Resume button state based on active trading status
+        // Sync Pause/Resume button state based on fleet-wide trading status
+        // (do not let a single offline/unstarted bot flip the fleet button to Resume All Bots)
         const pauseBotBtn = document.getElementById('pauseBotBtn');
         const isFleetPaused = localStorage.getItem('fleetPaused') === 'true';
         const isTrading = data.is_trading === true;
         const isBotActive = isTrading && !isFleetPaused && !(CONFIG && CONFIG.isPaused);
+        const anyOtherBotActive = !!(window._lastBotsData && Array.isArray(window._lastBotsData.activeBots) &&
+            window._lastBotsData.activeBots.some(b =>
+                b.client_id !== (CONFIG && CONFIG.botId) &&
+                (b.status === 'active' || b.is_trading === true)
+            ));
 
         if (pauseBotBtn && !pauseBotBtn.disabled && data.is_trading !== undefined) {
-            if (isTrading && !isFleetPaused) {
+            if (!isFleetPaused && (isTrading || anyOtherBotActive)) {
                 pauseBotBtn.classList.remove('paused');
                 pauseBotBtn.classList.add('btn-danger');
                 pauseBotBtn.innerHTML = '<span>⏸</span> Pause All Bots';
@@ -4084,7 +4114,7 @@ async function updateBotStatus() {
             if (CONFIG) {
                 CONFIG.status = derivedStatus;
             }
-            syncBotStatusUI(CONFIG ? CONFIG.botId : null, isBotActive, isFleetPaused || !isTrading, derivedStatus);
+            syncBotStatusUI(CONFIG ? CONFIG.botId : null, isBotActive, isFleetPaused, derivedStatus);
         }
 
         // Update Macro State & VIX Level
