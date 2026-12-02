@@ -29,6 +29,7 @@ Provides:
 
 import logging
 import math
+import re
 from datetime import datetime, timezone, timedelta
 from threading import Lock
 from typing import Dict, List, Optional, Any, Union, Tuple
@@ -47,6 +48,11 @@ GOVERNANCE_UNRESOLVED_RATE_THRESHOLD = 0.25
 GOVERNANCE_CF_COVERAGE_MIN = 0.50
 GOVERNANCE_CF_COVERAGE_DROP_DELTA = 0.25
 GOVERNANCE_ALERT_MIN_ACTIONS = 5
+
+# Pre-#582 adaptive_action_log documents used timestamped doc IDs with no
+# dedup_key (e.g. "NVDA_20261130_161019_scale_out_pos_nvda_b37ed1d8") and
+# random synthetic UUIDs that can never be matched on position close.
+_LEGACY_TIMESTAMPED_DOC_ID_RE = re.compile(r"^[A-Za-z0-9._-]+_\d{8}_\d{6}_")
 
 ACTIVE_SYMBOLS = ["NVDA", "IWM", "MSFT", "CAT", "QQQ", "AFRM"]
 
@@ -445,51 +451,77 @@ class AgentEfficiencyService:
     # Rolling Effectiveness & S-Score Calculation
     # -----------------------------------------------------------------------
 
-    @staticmethod
-    def calculate_raw_pnl_sign_rate(actions: List[Dict[str, Any]], window: int = 20) -> float:
+    @classmethod
+    def _chronological_resolved_actions(
+        cls,
+        actions: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Return resolved actions sorted oldest-to-newest when timestamps exist.
+
+        Firestore queries return ``adaptive_action_log`` newest-first (DESC),
+        while rolling ``[-window:]`` slices expect oldest-to-newest order.
+        Untimestamped inputs (such as synthetic unit-test lists) preserve their
+        input order.
         """
-        Calculates raw trade P&L sign rate in [-1.0, 1.0] across resolved actions.
+        resolved = [a for a in actions if cls._action_is_resolved(a)]
+        if not any(a.get("created_at") or a.get("timestamp") for a in resolved):
+            return resolved
+
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+
+        def _sort_key(action: Dict[str, Any]) -> Tuple[int, datetime, str]:
+            raw_ts = action.get("created_at") or action.get("timestamp")
+            dt = cls._parse_iso_datetime(raw_ts)
+            if dt is not None:
+                return (1, dt, "")
+            return (0, epoch, str(raw_ts or ""))
+
+        return sorted(resolved, key=_sort_key)
+
+    @classmethod
+    def calculate_raw_pnl_sign_rate(cls, actions: List[Dict[str, Any]], window: int = 20) -> float:
+        """
+        Calculates raw trade P&L sign rate in [-1.0, 1.0] across the newest
+        ``window`` resolved actions.
         Each resolved action produces:
           +1.0 if final_pnl > 0 or realized_r > 0
           -1.0 if final_pnl < 0 or realized_r < 0
            0.0 if neutral / flat
         """
-        resolved = []
-        for a in actions:
-            outcome = a.get("outcome") or {}
-            is_resolved = a.get("resolved") or outcome.get("resolved")
-            if is_resolved:
-                raw_pnl = a.get("final_pnl") if a.get("final_pnl") is not None else outcome.get("final_pnl")
-                pnl = 0.0 if raw_pnl is None else float(raw_pnl)
-                raw_r = a.get("realized_r") if a.get("realized_r") is not None else outcome.get("realized_r")
-                r = None if raw_r is None else float(raw_r)
-                score = 0.0
-                if pnl > 0.0 or (r is not None and r > 0.0):
-                    score = 1.0
-                elif pnl < 0.0 or (r is not None and r < 0.0):
-                    score = -1.0
-                resolved.append(score)
-
-        if not resolved:
+        resolved_actions = cls._chronological_resolved_actions(actions)
+        target_actions = resolved_actions[-window:] if len(resolved_actions) > window else resolved_actions
+        if not target_actions:
             return 0.0
 
-        target_window = resolved[-window:] if len(resolved) > window else resolved
-        return round(sum(target_window) / len(target_window), 3)
+        scores = []
+        for a in target_actions:
+            outcome = a.get("outcome") or {}
+            raw_pnl = a.get("final_pnl") if a.get("final_pnl") is not None else outcome.get("final_pnl")
+            pnl = 0.0 if raw_pnl is None else float(raw_pnl)
+            raw_r = a.get("realized_r") if a.get("realized_r") is not None else outcome.get("realized_r")
+            r = None if raw_r is None else float(raw_r)
+            score = 0.0
+            if pnl > 0.0 or (r is not None and r > 0.0):
+                score = 1.0
+            elif pnl < 0.0 or (r is not None and r < 0.0):
+                score = -1.0
+            scores.append(score)
 
-    @staticmethod
+        return round(sum(scores) / len(scores), 3)
+
+    @classmethod
     def calculate_counterfactual_effectiveness(
+        cls,
         actions: List[Dict[str, Any]],
         window: int = 20,
     ) -> Dict[str, Any]:
         """
         Compute true engine effectiveness from counterfactual attribution
-        (``outcome.counterfactual_r`` weighted by ``outcome.cf_confidence``),
-        separate from raw trade P&L sign rate.
+        (``outcome.counterfactual_r`` weighted by ``outcome.cf_confidence``)
+        over the newest ``window`` resolved actions, separate from raw trade
+        P&L sign rate.
         """
-        resolved_actions = [
-            a for a in actions
-            if a.get("resolved") or (a.get("outcome") or {}).get("resolved")
-        ]
+        resolved_actions = cls._chronological_resolved_actions(actions)
         target = resolved_actions[-window:] if len(resolved_actions) > window else resolved_actions
         resolved_count = len(target)
 
@@ -627,30 +659,168 @@ class AgentEfficiencyService:
             "actions_with_pnl_breakdown": cf_stats["actions_with_pnl_breakdown"],
         }
 
+    @staticmethod
+    def _parse_iso_datetime(value: Any) -> Optional[datetime]:
+        """Parse an ISO-8601 string or datetime into a UTC-aware datetime."""
+        if isinstance(value, datetime):
+            return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            text = value.strip()
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            dt = datetime.fromisoformat(text)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _action_is_resolved(action: Dict[str, Any]) -> bool:
+        """Return True if an action record has been resolved with a trade outcome."""
+        outcome = action.get("outcome") or {}
+        return bool(action.get("resolved") or outcome.get("resolved"))
+
+    @classmethod
+    def _is_legacy_orphan_action(cls, action: Dict[str, Any]) -> bool:
+        """Return True for archived rows or pre-#582 unlinked timestamped orphans."""
+        outcome = action.get("outcome") or {}
+        if action.get("archived") or outcome.get("archived"):
+            return True
+        if cls._action_is_resolved(action) or action.get("dedup_key"):
+            return False
+        doc_id = str(action.get("doc_id") or "")
+        return bool(_LEGACY_TIMESTAMPED_DOC_ID_RE.match(doc_id))
+
+    @classmethod
+    def _extract_open_position_buckets(
+        cls,
+        overview_docs: List[Dict[str, Any]],
+        status_docs: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Build a symbol -> open bucket list map from bot_overview and bot_status."""
+        active_counts: Dict[str, int] = {}
+        for st in status_docs or []:
+            sym = str(st.get("symbol") or st.get("doc_id") or "").strip().upper()
+            if not sym:
+                continue
+            raw_count = st.get("active_buckets")
+            if isinstance(raw_count, (int, float)) and not isinstance(raw_count, bool):
+                active_counts[sym] = int(raw_count)
+
+        sym_items: List[Dict[str, Any]] = []
+        for doc in overview_docs or []:
+            data = doc.get("data")
+            if isinstance(data, list):
+                sym_items.extend(item for item in data if isinstance(item, dict))
+            elif isinstance(data, dict):
+                bots = data.get("bots")
+                if isinstance(bots, list):
+                    sym_items.extend(item for item in bots if isinstance(item, dict))
+                elif data.get("symbol"):
+                    sym_items.append(data)
+                else:
+                    sym_items.extend(v for v in data.values() if isinstance(v, dict))
+            elif doc.get("symbol"):
+                sym_items.append(doc)
+
+        open_by_symbol: Dict[str, List[Dict[str, Any]]] = {}
+        for item in sym_items:
+            sym = str(item.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            # Live bot_status overrides stale bot_overview snapshots after restarts/closes.
+            if sym in active_counts and active_counts[sym] <= 0:
+                continue
+            for key, val in item.items():
+                if not (isinstance(key, str) and key.startswith("bucket") and isinstance(val, dict)):
+                    continue
+                if val.get("entryPrice") is None and not val.get("active"):
+                    continue
+                group = val.get("group")
+                bucket_id = val.get("bucket_id")
+                alias = (
+                    f"{str(group).strip().lower()}:{bucket_id}"
+                    if group is not None and bucket_id is not None
+                    else None
+                )
+                open_by_symbol.setdefault(sym, []).append({
+                    "alias": alias,
+                    "entry_time": cls._parse_iso_datetime(val.get("entryTime")),
+                    "entry_price": val.get("entryPrice"),
+                })
+        return open_by_symbol
+
+    @classmethod
+    def _is_open_position_action(
+        cls,
+        action: Dict[str, Any],
+        open_buckets_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]],
+    ) -> bool:
+        """Return True if an unresolved action belongs to a currently open bucket."""
+        if not open_buckets_by_symbol or cls._action_is_resolved(action):
+            return False
+        sym = str(action.get("symbol") or "").strip().upper()
+        open_buckets = open_buckets_by_symbol.get(sym) or []
+        if not open_buckets:
+            return False
+
+        ctx = action.get("context") or {}
+        aliases = {
+            str(a).strip().lower()
+            for a in (action.get("position_aliases") or ctx.get("position_aliases") or [])
+            if a is not None and str(a).strip()
+        }
+        if not aliases:
+            return False
+
+        action_dt = cls._parse_iso_datetime(action.get("created_at") or action.get("timestamp"))
+        for bucket in open_buckets:
+            alias = bucket.get("alias")
+            if not alias or alias not in aliases:
+                continue
+            entry_dt = bucket.get("entry_time")
+            if action_dt is not None and entry_dt is not None:
+                if action_dt < entry_dt - timedelta(seconds=60):
+                    continue
+            return True
+        return False
+
+    def _fetch_open_position_buckets(
+        self,
+        overview_docs: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Fetch live bot_status + bot_overview docs and return open buckets per symbol."""
+        if overview_docs is None:
+            overview_docs = self._fetch_collection_docs("bot_overview", limit=50)
+        status_docs = self._fetch_collection_docs("bot_status", limit=50)
+        return self._extract_open_position_buckets(overview_docs, status_docs)
+
     @classmethod
     def _evaluate_governance_summary(
         cls,
         actions: List[Dict[str, Any]],
         applied_changes: List[Dict[str, Any]],
         window: int = 10,
+        open_buckets_by_symbol: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     ) -> Dict[str, Any]:
         """Compute unresolved-rate, CF coverage drop, shadow/blocked counts, and alert candidates."""
-        total_actions = len(actions)
-        resolved = [
-            a for a in actions
-            if a.get("resolved") or (a.get("outcome") or {}).get("resolved")
-        ]
-        unresolved_count = max(0, total_actions - len(resolved))
-        unresolved_rate = round(unresolved_count / total_actions, 4) if total_actions else 0.0
+        eligible_actions: List[Dict[str, Any]] = []
+        legacy_orphans_excluded = 0
+        open_position_actions_excluded = 0
+        for a in actions:
+            if cls._is_legacy_orphan_action(a):
+                legacy_orphans_excluded += 1
+                continue
+            if cls._is_open_position_action(a, open_buckets_by_symbol):
+                open_position_actions_excluded += 1
+                continue
+            eligible_actions.append(a)
 
-        # Sort chronologically if timestamps are present so prior vs recent slices stay accurate
-        if any(a.get("created_at") or a.get("timestamp") for a in resolved):
-            chron = sorted(
-                resolved,
-                key=lambda a: str(a.get("created_at") or a.get("timestamp") or ""),
-            )
-        else:
-            chron = resolved
+        total_actions = len(eligible_actions)
+        chron = cls._chronological_resolved_actions(eligible_actions)
+        unresolved_count = max(0, total_actions - len(chron))
+        unresolved_rate = round(unresolved_count / total_actions, 4) if total_actions else 0.0
 
         if len(chron) >= 2 * GOVERNANCE_ALERT_MIN_ACTIONS:
             split_idx = max(GOVERNANCE_ALERT_MIN_ACTIONS, len(chron) - min(window, len(chron) // 2))
@@ -701,9 +871,11 @@ class AgentEfficiencyService:
 
         return {
             "total_actions": total_actions,
-            "resolved_actions": len(resolved),
+            "resolved_actions": len(chron),
             "unresolved_actions": unresolved_count,
             "unresolved_action_rate": unresolved_rate,
+            "legacy_orphans_excluded": legacy_orphans_excluded,
+            "open_position_actions_excluded": open_position_actions_excluded,
             "cf_coverage": recent_cf_cov,
             "prior_cf_coverage": prior_cf_cov,
             "cf_coverage_drop": cf_drop,
@@ -977,7 +1149,10 @@ class AgentEfficiencyService:
         operator_feedback = self._build_operator_feedback_list(applied_changes, limit=20)
         audit_provenance = self._extract_provenance_summary(applied_changes, actions)
         cf_provenance = self._cf_provenance_from_stats(cf_stats)
-        governance_raw = self._evaluate_governance_summary(actions, applied_changes)
+        open_buckets = self._fetch_open_position_buckets(overview_docs=overview_docs)
+        governance_raw = self._evaluate_governance_summary(
+            actions, applied_changes, open_buckets_by_symbol=open_buckets
+        )
         governance_summary = {
             k: v for k, v in governance_raw.items() if k != "blocked_changes"
         }
@@ -1184,7 +1359,10 @@ class AgentEfficiencyService:
         bot_operator_feedback = self._build_operator_feedback_list(bot_changes, limit=20)
         bot_provenance = self._extract_provenance_summary(bot_changes, bot_actions)
         bot_cf_provenance = self._cf_provenance_from_stats(cf_stats)
-        bot_governance_raw = self._evaluate_governance_summary(bot_actions, bot_changes)
+        open_buckets = self._fetch_open_position_buckets()
+        bot_governance_raw = self._evaluate_governance_summary(
+            bot_actions, bot_changes, open_buckets_by_symbol=open_buckets
+        )
         bot_governance = {
             k: v for k, v in bot_governance_raw.items() if k != "blocked_changes"
         }
@@ -1401,7 +1579,10 @@ class AgentEfficiencyService:
 
         # 4. Governance Health Alerts (bots#582 Item 9): unresolved-action rate,
         # CF coverage drops, and blocked learned threshold writes.
-        gov = self._evaluate_governance_summary(actions, applied)
+        open_buckets = self._fetch_open_position_buckets()
+        gov = self._evaluate_governance_summary(
+            actions, applied, open_buckets_by_symbol=open_buckets
+        )
         now_iso = datetime.now(timezone.utc).isoformat()
         if gov["unresolved_rate_alert"]:
             rate = gov["unresolved_action_rate"]
