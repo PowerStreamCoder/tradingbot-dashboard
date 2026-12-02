@@ -219,7 +219,10 @@ class TestDashboardAPI(unittest.TestCase):
             self.assertIn("use_atr_targets", nvda_params.get("exit_logic", {}))
 
         # Test non-existent symbol returns None
-        bad_params = load_bot_parameters("NONEXISTENT")
+        mock_empty_db = MagicMock()
+        mock_empty_db.collection.return_value.where.return_value.limit.return_value.stream.return_value = []
+        with patch("main.dashboard_data.db", mock_empty_db):
+            bad_params = load_bot_parameters("NONEXISTENT")
         self.assertIsNone(bad_params)
 
     @patch('main.dashboard_data')
