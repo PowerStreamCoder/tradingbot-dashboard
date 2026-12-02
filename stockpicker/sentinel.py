@@ -510,12 +510,18 @@ def _info_has_open_position(info: Dict[str, Any]) -> bool:
     for key, bucket in info.items():
         if not str(key).startswith("bucket") or not isinstance(bucket, dict):
             continue
-        for qty_key in ("shares", "quantity"):
-            try:
-                if abs(float(bucket.get(qty_key) or 0.0)) > 0:
-                    return True
-            except (TypeError, ValueError):
-                pass
+        explicitly_cleared = (
+            ("entryPrice" in bucket or "entry_price" in bucket)
+            and bucket.get("entryPrice") is None
+            and bucket.get("entry_price") is None
+        )
+        if not explicitly_cleared:
+            for qty_key in ("shares", "quantity"):
+                try:
+                    if abs(float(bucket.get(qty_key) or 0.0)) > 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
         entry = bucket.get("entryPrice") or bucket.get("entry_price")
         try:
             if entry is not None and float(entry) > 0:

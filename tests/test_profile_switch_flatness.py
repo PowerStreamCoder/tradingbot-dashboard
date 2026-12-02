@@ -262,3 +262,68 @@ def test_switch_profile_blocks_on_active_entry_price(auth_client):
         assert "1 open position(s)" in res.json()["detail"]
 
 
+def test_bot_overview_handles_top_level_scalars_and_filters_cleared_buckets(auth_client):
+    """Top-level scalar telemetry in bot_overview/current must not disable bucket filtering."""
+    from main import dashboard_data
+
+    raw_data = {
+        "ml_arbitration_invocations": 0,
+        "ml_exit_arbitration_enabled": True,
+        "ml_critical_bypass_count": 0,
+        "bot4": {
+            "symbol": "NVDA",
+            "regime": "NEUTRAL",
+            "bucket1": {"entryPrice": 158.38, "quantity": 69},
+            "bucket2": {
+                "entryPrice": None,
+                "quantity": 207,
+                "unrealizedPnL": -249.52,
+            },
+        },
+    }
+    with patch.object(dashboard_data, "_load_bot_data", return_value=raw_data):
+        res = auth_client.get("/api/bot-overview")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ml_arbitration_invocations"] == 0
+    assert body["ml_exit_arbitration_enabled"] is True
+    assert "bucket1" in body["bot4"]
+    assert "bucket2" not in body["bot4"]
+
+
+def test_switch_profile_ignores_cleared_bucket_with_stale_quantity(auth_client):
+    """Cleared buckets (entryPrice=None) with leftover merge=True quantity must not block switch."""
+    mock_db = MagicMock()
+    mock_doc = MagicMock()
+    mock_doc.exists = True
+    mock_doc.to_dict.return_value = {
+        "data": {
+            "bot4": {
+                "symbol": "NVDA",
+                "bucket2": {
+                    "entryPrice": None,
+                    "quantity": 207,
+                    "optionSold": False,
+                },
+            }
+        }
+    }
+    mock_db.collection("bot_overview").document("current").get.return_value = mock_doc
+
+    with patch("google.cloud.firestore.Client", return_value=mock_db), \
+         patch("httpx.AsyncClient.post") as mock_post:
+        mock_post.return_value = MagicMock(
+            status_code=200,
+            json=lambda: {
+                "status": "success",
+                "profile": "live",
+                "profile_confirmed": True,
+            },
+        )
+        res = auth_client.post(
+            "/api/bot-control/switch-profile", json={"profile": "live"}
+        )
+        assert res.status_code == 200
+        assert res.json()["status"] == "success"
+
+

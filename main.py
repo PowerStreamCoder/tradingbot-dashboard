@@ -1988,6 +1988,12 @@ async def get_bot_overview():
         bot_data = {}
 
         for bot_id, bot_info in bot_data_raw.items():
+            if not isinstance(bot_info, dict):
+                # Preserve top-level scalar metadata (e.g. ML exit arbitration
+                # counters) without crashing bucket filtering.
+                bot_data[bot_id] = bot_info
+                continue
+
             bot_data[bot_id] = {}
 
             # Filter buckets: only include those with non-None entryPrice
@@ -3291,15 +3297,27 @@ async def switch_profile(request: Request):
 
         data = bot_overview.to_dict() or {}
 
+        def _bucket_shares_open(bucket_dict: Dict) -> tuple[float, bool]:
+            shares_val = float(bucket_dict.get('shares', 0) or bucket_dict.get('quantity', 0) or 0.0)
+            entry_val = bucket_dict.get('entryPrice') if 'entryPrice' in bucket_dict else bucket_dict.get('entry_price')
+            # A bucket whose entryPrice was explicitly cleared to None is a
+            # cleared shell (Firestore merge=True can leave stale quantity
+            # behind) unless entryPrice itself is active (> 0).
+            explicitly_cleared = (
+                ('entryPrice' in bucket_dict or 'entry_price' in bucket_dict)
+                and bucket_dict.get('entryPrice') is None
+                and bucket_dict.get('entry_price') is None
+            )
+            active_entry = entry_val is not None and float(entry_val or 0) > 0
+            return shares_val, active_entry or (not explicitly_cleared and abs(shares_val) > 0)
+
         # 1. Parse legacy list shape: data['bots'] = [...]
         bots_list = data.get('bots')
         if isinstance(bots_list, list):
             for bot in bots_list:
                 bot_name = bot.get('name', 'Unknown')
                 for bucket in bot.get('buckets', []):
-                    shares = float(bucket.get('shares', 0) or bucket.get('quantity', 0) or 0.0)
-                    entry_price = bucket.get('entryPrice') or bucket.get('entry_price')
-                    has_shares = (abs(shares) > 0) or (entry_price is not None and float(entry_price or 0) > 0)
+                    shares, has_shares = _bucket_shares_open(bucket)
                     opt_state = str(bucket.get('optionState') or bucket.get('option_state') or '').upper()
                     has_option = (
                         bucket.get('option_sold') is True
@@ -3342,9 +3360,7 @@ async def switch_profile(request: Request):
                 # Check per-bucket entries
                 for b_key, b_val in bot_info.items():
                     if b_key.startswith('bucket') and isinstance(b_val, dict):
-                        shares = float(b_val.get('shares', 0) or b_val.get('quantity', 0) or 0.0)
-                        entry_price = b_val.get('entryPrice') or b_val.get('entry_price')
-                        has_shares = (abs(shares) > 0) or (entry_price is not None and float(entry_price or 0) > 0)
+                        shares, has_shares = _bucket_shares_open(b_val)
                         opt_state = str(b_val.get('optionState') or b_val.get('option_state') or '').upper()
                         has_option = (
                             b_val.get('option_sold') is True
