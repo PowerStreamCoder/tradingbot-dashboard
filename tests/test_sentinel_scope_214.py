@@ -273,3 +273,23 @@ def test_mirror_ignores_non_dict_accepted_items(mock_score, mock_hydrate):
         summary = audit_in_flight_positions(db=db, force=True)
 
     assert summary["positions_checked"] == 1
+
+
+def test_info_has_open_position_ignores_cleared_bucket_with_stale_quantity():
+    assert _info_has_open_position({
+        "symbol": "NVDA",
+        "bucket2": {
+            "entryPrice": None,
+            "quantity": 207,
+            "unrealizedPnL": -249.52,
+            "optionSold": False,
+        },
+    }) is False
+    assert _info_has_open_position({
+        "symbol": "NVDA",
+        "bucket2": {
+            "entryPrice": None,
+            "quantity": 207,
+            "optionSold": True,
+        },
+    }) is True
