@@ -110,7 +110,10 @@ class TestDashboardConfigAndData:
         assert iwm_params["symbol"] == "IWM"
 
         assert load_bot_parameters("") is None
-        assert load_bot_parameters("NONEXISTENT_XYZ") is None
+        mock_empty_db = MagicMock()
+        mock_empty_db.collection.return_value.where.return_value.limit.return_value.stream.return_value = []
+        with patch.object(dashboard_data, "db", mock_empty_db):
+            assert load_bot_parameters("NONEXISTENT_XYZ") is None
 
         with patch("builtins.open", side_effect=Exception("open failed")):
             # Clear cache for IWM
@@ -384,19 +387,29 @@ class TestBotConfigsHealthAndMetrics:
 
     def test_get_bot_params_endpoints(self):
         client = TestClient(app)
-        # Single symbol
-        res = client.get("/api/bot-params/NVDA")
-        assert res.status_code == 200
-        assert res.json()["symbol"] == "NVDA"
+        mock_empty_db = MagicMock()
+        mock_empty_db.collection.return_value.where.return_value.limit.return_value.stream.return_value = []
+        mock_picks_ref = MagicMock()
+        mock_picks_ref.document.return_value.get.return_value = MagicMock(exists=False)
+        with _bot_config_cache["lock"]:
+            _bot_config_cache["config"] = None
+            _bot_config_cache["mtime"] = 0
 
-        # Unknown symbol
-        res = client.get("/api/bot-params/UNKNOWN")
-        assert res.status_code == 404
+        with patch.object(dashboard_data, "db", mock_empty_db), \
+             patch.object(dashboard_data, "stock_picks_ref", mock_picks_ref):
+            # Single symbol
+            res = client.get("/api/bot-params/NVDA")
+            assert res.status_code == 200
+            assert res.json()["symbol"] == "NVDA"
 
-        # All params
-        res = client.get("/api/bot-params")
-        assert res.status_code == 200
-        assert "NVDA" in res.json()["bots"]
+            # Unknown symbol
+            res = client.get("/api/bot-params/UNKNOWN")
+            assert res.status_code == 404
+
+            # All params
+            res = client.get("/api/bot-params")
+            assert res.status_code == 200
+            assert "NVDA" in res.json()["bots"]
 
         with patch("main.load_bot_configs", side_effect=Exception("disk error")):
             res = client.get("/api/bot-params")

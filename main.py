@@ -31,6 +31,7 @@ import json
 import time
 import hmac
 import hashlib
+import tempfile
 
 try:
     from dotenv import load_dotenv
@@ -453,9 +454,13 @@ def load_bot_parameters(symbol: str) -> Optional[dict]:
     if not symbol:
         return None
     symbol_clean = symbol.lower().strip()
+    runtime_cache_path = os.path.join(
+        tempfile.gettempdir(), "tradingbot_dashboard_bots", f"{symbol_clean}.json"
+    )
     config_paths = [
         os.path.join(os.path.dirname(__file__), "..", "tradingbot-config", "bots", f"{symbol_clean}.json"),
         os.path.join(os.path.dirname(__file__), "config", "bots", f"{symbol_clean}.json"),
+        runtime_cache_path,
     ]
 
     file_path = None
@@ -465,6 +470,15 @@ def load_bot_parameters(symbol: str) -> Optional[dict]:
             break
 
     if not file_path:
+        with _bot_params_cache['lock']:
+            cached_mtime = _bot_params_cache['mtimes'].get(symbol_clean)
+            if (
+                symbol_clean in _bot_params_cache['params']
+                and isinstance(cached_mtime, float)
+                and (time.time() - cached_mtime) < 300.0
+            ):
+                return _bot_params_cache['params'][symbol_clean]
+
         # Check Firestore for dynamically provisioned bot parameters
         try:
             db_client = getattr(dashboard_data, "db", None) or firestore.Client()
@@ -477,9 +491,10 @@ def load_bot_parameters(symbol: str) -> Optional[dict]:
                         _bot_params_cache['params'][symbol_clean] = params
                         _bot_params_cache['mtimes'][symbol_clean] = time.time()
                     try:
-                        local_path = os.path.join(os.path.dirname(__file__), "config", "bots", f"{symbol_clean}.json")
-                        os.makedirs(os.path.dirname(local_path), exist_ok=True)
-                        with open(local_path, "w") as f:
+                        # Cache outside the git working tree so runtime-provisioned bots
+                        # never dirty config/bots/ on local checkouts.
+                        os.makedirs(os.path.dirname(runtime_cache_path), exist_ok=True)
+                        with open(runtime_cache_path, "w") as f:
                             json.dump(params, f, indent=2)
                     except Exception:
                         pass

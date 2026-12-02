@@ -608,3 +608,78 @@ def test_load_bot_parameters_falls_back_to_firestore(tmp_path):
         assert params["covered_calls"]["cc_mode"] == "EQUITY"
 
 
+def test_load_bot_parameters_firestore_cache_stays_outside_repo(tmp_path):
+    """Firestore-fetched bot params cache under temp dir, never inside config/bots/."""
+    from main import load_bot_parameters, _bot_params_cache
+
+    with _bot_params_cache["lock"]:
+        _bot_params_cache["params"].pop("insw", None)
+        _bot_params_cache["mtimes"].pop("insw", None)
+
+    mock_doc = MagicMock()
+    mock_doc.to_dict.return_value = {
+        "symbol": "INSW",
+        "bot_params": {
+            "symbol": "INSW",
+            "capital": {"capital_per_bucket_long": 5000.0},
+        },
+    }
+    mock_db = MagicMock()
+    mock_db.collection.return_value.where.return_value.limit.return_value.stream.return_value = [mock_doc]
+
+    repo_insw = os.path.join(
+        os.path.dirname(__file__), "..", "config", "bots", "insw.json"
+    )
+    assert not os.path.exists(repo_insw)
+
+    try:
+        with patch("tempfile.gettempdir", return_value=str(tmp_path)), \
+             patch.object(dashboard_data, "db", mock_db):
+            params = load_bot_parameters("INSW")
+            assert params == {"symbol": "INSW", "capital": {"capital_per_bucket_long": 5000.0}}
+            assert not os.path.exists(repo_insw)
+            cached_file = tmp_path / "tradingbot_dashboard_bots" / "insw.json"
+            assert cached_file.is_file()
+
+            # Second call reads the temp cache without re-querying Firestore.
+            mock_db.collection.reset_mock()
+            params2 = load_bot_parameters("INSW")
+            assert params2 == params
+            mock_db.collection.assert_not_called()
+    finally:
+        with _bot_params_cache["lock"]:
+            _bot_params_cache["params"].pop("insw", None)
+            _bot_params_cache["mtimes"].pop("insw", None)
+
+
+def test_load_bot_parameters_firestore_in_memory_cache_hit():
+    """In-memory cache serves repeated Firestore lookups even if disk cache is unwritable."""
+    from main import load_bot_parameters, _bot_params_cache
+
+    sym = "insw_mem"
+    with _bot_params_cache["lock"]:
+        _bot_params_cache["params"].pop(sym, None)
+        _bot_params_cache["mtimes"].pop(sym, None)
+
+    mock_doc = MagicMock()
+    mock_doc.to_dict.return_value = {"bot_params": {"symbol": "INSW_MEM"}}
+    mock_db = MagicMock()
+    mock_db.collection.return_value.where.return_value.limit.return_value.stream.return_value = [mock_doc]
+
+    try:
+        with patch("os.path.exists", return_value=False), \
+             patch("builtins.open", side_effect=PermissionError("read-only")), \
+             patch.object(dashboard_data, "db", mock_db):
+            first = load_bot_parameters(sym)
+            assert first == {"symbol": "INSW_MEM"}
+            assert mock_db.collection.call_count == 1
+
+            second = load_bot_parameters(sym)
+            assert second == {"symbol": "INSW_MEM"}
+            assert mock_db.collection.call_count == 1
+    finally:
+        with _bot_params_cache["lock"]:
+            _bot_params_cache["params"].pop(sym, None)
+            _bot_params_cache["mtimes"].pop(sym, None)
+
+
