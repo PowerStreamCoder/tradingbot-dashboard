@@ -1,9 +1,142 @@
 {
   "symbol": "AFRM",
+  "description": "AFRM automated trader - GROWTH strategy (Moderate risk)",
+  "opportunity_engine": {
+    "opportunity_mode": "shadow",
+    "_opportunity_comment": "#528 Phase 2b canary: log opportunity_candidates and risk-budget verdicts only. SHADOW ONLY - no orders or execution path. High-volatility trend name for comparison with NVDA/MSFT."
+  },
   "capital": {
-    "capital_per_bucket_long": 5000.0
+    "capital_per_bucket_long": 5000.0,
+    "capital_per_bucket_short": 1000.0
+  },
+  "atr_parameters": {
+    "atr_period": 14,
+    "trailing_stop_atr_multiplier": 2.2,
+    "activation_floor_atr_multiplier": 1.0,
+    "max_atr_ratio_for_trailing": 2.0,
+    "trailing_stop_pct": 0.055,
+    "activation_floor_pct": 0.01,
+    "position_risk_per_trade_pct": 0.01,
+    "position_stop_loss_atr_multiplier": 2.5,
+    "position_min_shares": 50,
+    "position_max_capital": 5000.0
   },
   "covered_calls": {
-    "cc_mode": "EQUITY"
+    "use_covered_calls": false,
+    "cc_mode": "TOTAL_RETURN"
+  },
+  "exit_logic": {
+    "use_atr_targets": false,
+    "use_atr_stop": true,
+    "atr_stop_multiplier": 2.0,
+    "atr_stop_replaces_hard_stop": true,
+    "sma_slope_threshold": -0.001,
+    "_comment_backstop": "atr_stop_replaces_hard_stop=true: the ~k*ATR stop is the real risk floor; stop_loss_threshold (-10%) is a catastrophe backstop that effectively never fires behind the fast-exit stack. Behavior-neutral flag that makes the intent explicit and silences the inert-stop warning (bots #231)."
+  },
+  "regime": {
+    "use_regime_filter": true,
+    "max_atr_for_trend": 10.0,
+    "use_adx_regime": true,
+    "adx_period": 14,
+    "adx_trend_threshold": 22.0,
+    "adx_exit_threshold": 18.0,
+    "di_spread_min": 3.0,
+    "adx_regime_sma200_anchor": false
+  },
+  "risk_management": {
+    "profit_target_net": 0.025,
+    "stop_loss_threshold": 0.9
+  },
+  "entry_filters": {
+    "mtf_lookback_bars": 4,
+    "mtf_bullish_threshold": 0.45,
+    "confirmation_ticks_required": 0,
+    "confirmation_min_seconds": 20,
+    "confirmation_mode": "atr_max_floor",
+    "confirmation_min_pct_floor": 0.0008,
+    "confirmation_atr_multiplier": 0.25,
+    "crossover_expiration_seconds": 28800
+  },
+  "trading_behavior": {
+    "allow_extended_hours": false,
+    "skip_market_hours_check": false,
+    "allow_short_entries": false
+  },
+  "neutral_regime": {
+    "neutral_entry_mode": "aggressive"
+  },
+  "threshold_coordination": {
+    "take_profit_without_call_atr": 4.0,
+    "take_profit_absolute_pct": 0.012
+  },
+  "adaptive_pnl": {
+    "enable_adaptive_pnl": true,
+    "streak_dampener_enabled": true,
+    "max_consecutive_losses": 3,
+    "streak_reduction_factor": 0.5,
+    "break_even_lock_r_multiple": 1.0,
+    "time_decay_enabled": true,
+    "time_decay_max_days": 10.0,
+    "time_decay_tighten_pct": 0.5,
+    "scale_out_enabled": true,
+    "scale_out_target_r": 1.5,
+    "scale_out_pct": 0.5,
+    "enable_pyramiding": true,
+    "pyramid_trigger_r_multiple": 1.2,
+    "pyramid_add_pct": 0.5,
+    "peak_giveback_shield_enabled": true,
+    "peak_giveback_protect_pct": 0.75,
+    "peak_giveback_min_r": 2.0,
+    "re_entry_suppression_enabled": true,
+    "re_entry_cooldown_bars": 2,
+    "cascade_throttle_enabled": true
+  },
+  "adaptive_entry": {
+    "base_neutral_mtf_threshold": 0.5,
+    "min_neutral_mtf_threshold": 0.4,
+    "max_neutral_mtf_threshold": 0.65,
+    "lookback_bars_normal": 4,
+    "lookback_bars_breakout": 4,
+    "adx_breakout_threshold": 25.0,
+    "atr_expansion_ratio": 1.25
+  },
+  "adaptive_covered_call": {
+    "enable_adaptive_covered_call": true
+  },
+  "security_profile": {
+    "asset_archetype": "HIGH_GROWTH_EQUITY",
+    "enable_earnings_freeze": true,
+    "enable_ex_dividend_shield": true
+  },
+  "orchestrator": {
+    "enable_orchestrator": true,
+    "enable_portfolio_risk_arbitration": true,
+    "cluster_name": "HIGH_GROWTH_EQUITY",
+    "max_cluster_exposure_usd": 120000.0,
+    "max_cluster_concurrent_positions": 3,
+    "_portfolio_risk_note": "Issue #573: cluster assignment + cap are per-symbol; fleet-wide caps live in profiles/{paper,live}.json.",
+    "strategy_intent": "SURFACE_ALL",
+    "income_mode_mtf_relaxation": 0.15,
+    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) \u2014 COVERED_CALL_INCOME is no longer a valid strategy_intent."
+  },
+  "macro_signals": {
+    "enable_macro_signals": true,
+    "vix_threshold_moderate": 15.0,
+    "vix_threshold_high": 25.0,
+    "benchmark_symbol": "SPY",
+    "pre_event_freeze_minutes": 60
+  },
+  "fundamentals": {
+    "enable_fundamentals": true,
+    "score_source": "auto",
+    "refresh_interval_hours": 24.0,
+    "enable_live_fetch": true,
+    "enable_sec_fetch": false,
+    "fetch_timeout_seconds": 15.0,
+    "firestore_collection": "fundamental_scores",
+    "allow_cache_writebacks": true,
+    "enable_defensive_adaptation": true,
+    "enable_fundamentals_full_adaptivity": true,
+    "metrics": {}
   }
 }

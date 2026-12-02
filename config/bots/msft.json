@@ -1,6 +1,10 @@
 {
   "symbol": "MSFT",
   "description": "MSFT total-return: SMA 5/20 long + covered-call overlay; tuned ATR-20 + min-edge entry gate (2y 1h eval, Sharpe 1.4, DD 8.6% vs B&H 35.5%)",
+  "opportunity_engine": {
+    "opportunity_mode": "shadow",
+    "_opportunity_comment": "#528 Phase 2b canary: log opportunity_candidates and risk-budget verdicts only. SHADOW ONLY - no orders or execution path. MSFT had no SMA crossover on 2026-11-23, so it is the control case proving candidates no longer require one."
+  },
   "capital": {
     "capital_per_bucket_long": 60000.0,
     "capital_per_bucket_short": 2000.0
@@ -36,7 +40,7 @@
     "adx_trend_threshold": 22.0,
     "adx_exit_threshold": 18.0,
     "di_spread_min": 3.0,
-    "adx_regime_sma200_anchor": true
+    "adx_regime_sma200_anchor": false
   },
   "risk_management": {
     "profit_target_net": 0.025,
@@ -45,12 +49,12 @@
   "entry_filters": {
     "mtf_lookback_bars": 4,
     "mtf_bullish_threshold": 0.5,
-    "confirmation_ticks_required": 8,
-    "confirmation_min_seconds": 20,
+    "confirmation_ticks_required": 0,
+    "confirmation_min_seconds": 15,
     "confirmation_mode": "atr_max_floor",
-    "confirmation_min_pct_floor": 0.001,
-    "confirmation_atr_multiplier": 0.25,
-    "use_min_edge_gate": true,
+    "confirmation_min_pct_floor": 0.0008,
+    "confirmation_atr_multiplier": 0.2,
+    "use_min_edge_gate": false,
     "min_edge_cost_pct": 0.0015,
     "min_edge_multiple": 3.0,
     "min_edge_expected_move_atr_mult": 1.0,
@@ -62,7 +66,7 @@
     "allow_short_entries": false
   },
   "neutral_regime": {
-    "neutral_entry_mode": "conservative"
+    "neutral_entry_mode": "aggressive"
   },
   "threshold_coordination": {
     "take_profit_without_call_atr": 4.0,
@@ -84,14 +88,14 @@
     "peak_giveback_protect_pct": 0.75,
     "peak_giveback_min_r": 2.0,
     "re_entry_suppression_enabled": true,
-    "re_entry_cooldown_bars": 4,
+    "re_entry_cooldown_bars": 2,
     "gap_fade_shield_regime_gated": true,
     "_comment_gap_fade_shield_regime_gated": "Shipped 2026-10-15 (v2 rule, tier1 exit-lever validation section 9). A blanket gap_fade_shield_enabled=false is pro-cyclical - it lifts bull return but costs return AND adds drawdown in bear/sideways. This regime-gated form relaxes the ORB/gap-fade shields only in non-downtrends (macro BULL/NEUTRAL and technical regime != BEAR) and stays armed in a downturn. Validated: it dominates the blanket flag on all 5 names x 3 windows, with a clear win on MSFT/QQQ/NVDA; CAT is excluded (max DD 10.2% -> 17.4%, walk-forward OOS P&L down). IWM keeps the blanket flag instead.",
     "cascade_throttle_enabled": true
   },
   "adaptive_entry": {
-    "base_neutral_mtf_threshold": 0.55,
-    "min_neutral_mtf_threshold": 0.45,
+    "base_neutral_mtf_threshold": 0.5,
+    "min_neutral_mtf_threshold": 0.4,
     "max_neutral_mtf_threshold": 0.65,
     "lookback_bars_normal": 4,
     "lookback_bars_breakout": 4,
@@ -108,6 +112,11 @@
   },
   "orchestrator": {
     "enable_orchestrator": true,
+    "enable_portfolio_risk_arbitration": true,
+    "cluster_name": "HIGH_GROWTH_EQUITY",
+    "max_cluster_exposure_usd": 120000.0,
+    "max_cluster_concurrent_positions": 3,
+    "_portfolio_risk_note": "Issue #573: cluster assignment + cap are per-symbol; fleet-wide caps live in profiles/{paper,live}.json.",
     "strategy_intent": "TREND_MOMENTUM_GROWTH",
     "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) \u2014 COVERED_CALL_INCOME is no longer a valid strategy_intent. Template defaults to SURFACE_ALL (mode-agnostic); copy a presets/mode_*.json to set the posture for Growth/Total Return/Income.",
     "income_mode_mtf_relaxation": 0.15

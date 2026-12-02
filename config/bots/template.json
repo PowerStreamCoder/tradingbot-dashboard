@@ -58,7 +58,7 @@
     "allow_short_entries": false
   },
   "neutral_regime": {
-    "neutral_entry_mode": "conservative"
+    "neutral_entry_mode": "aggressive"
   },
   "threshold_coordination": {
     "take_profit_without_call_atr": 5.5,
@@ -90,6 +90,25 @@
     "lookback_bars_breakout": 4,
     "adx_breakout_threshold": 25.0,
     "atr_expansion_ratio": 1.25
+  },
+  "opportunity_engine": {
+    "opportunity_mode": "off",
+    "_opportunity_comment": "#528 Phase 0. off (default) = no opportunity candidates. shadow = generate and log candidates to Firestore opportunity_candidates but place NO orders. live is refused until Phase 3. Trend/momentum only.",
+    "opportunity_trend_enabled": true,
+    "opportunity_momentum_enabled": true,
+    "opportunity_allow_short": false,
+    "opportunity_breakout_lookback": 6,
+    "opportunity_breakout_atr_mult": 0.25,
+    "opportunity_rvol_floor": 0.6,
+    "opportunity_adx_soft_floor": 15.0,
+    "opportunity_min_confidence": 0.0,
+    "opportunity_risk_per_trade_pct": 0.005,
+    "opportunity_max_entries_per_day": 1,
+    "opportunity_max_positions": 1,
+    "opportunity_daily_loss_pct": 0.015,
+    "opportunity_drawdown_pct": 0.06,
+    "opportunity_vix_half_size_above": 25.0,
+    "opportunity_vix_stop_above": 30.0
   },
   "adaptive_covered_call": {
     "enable_adaptive_covered_call": true
