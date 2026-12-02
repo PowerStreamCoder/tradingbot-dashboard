@@ -237,3 +237,61 @@ def test_regime_fork_field_and_neutral_cf_and_non_dict_evidence():
     assert cf["cf_neutral_count"] == 1
     assert cf["score"] == 0.0
 
+
+def test_rolling_effectiveness_selects_newest_actions_from_desc_firestore_stream():
+    # 20 older hurting actions + 5 newer helping actions; _RecordingDb.order_by("created_at")
+    # returns them newest-first (DESC), just like Firestore.
+    actions = []
+    for i in range(20):
+        actions.append({
+            "doc_id": f"old_{i:02d}",
+            "symbol": "NVDA",
+            "action_type": "scale_out",
+            "created_at": f"2026-12-01T08:{i:02d}:00+00:00",
+            "outcome": {
+                "resolved": True,
+                "final_pnl": -100.0,
+                "counterfactual_r": -0.5,
+                "cf_confidence": 1.0,
+            },
+        })
+    for i in range(5):
+        actions.append({
+            "doc_id": f"new_{i:02d}",
+            "symbol": "NVDA",
+            "action_type": "scale_out",
+            "created_at": f"2026-12-01T10:{i:02d}:00+00:00",
+            "outcome": {
+                "resolved": True,
+                "final_pnl": 100.0,
+                "counterfactual_r": 0.5,
+                "cf_confidence": 1.0,
+            },
+        })
+
+    # Window=5 over DESC input must pick the 5 newest (+1.0), not the 5 oldest (-1.0).
+    desc_actions = list(reversed(actions))
+    assert AgentEfficiencyService.calculate_raw_pnl_sign_rate(desc_actions, window=5) == 1.0
+    cf5 = AgentEfficiencyService.calculate_counterfactual_effectiveness(desc_actions, window=5)
+    assert cf5["score"] == 1.0
+    assert cf5["cf_helped_count"] == 5
+    assert cf5["cf_hurt_count"] == 0
+
+    # End-to-end get_summary() with window=20: 5 newest (+1) + 15 older (-1) => -0.50, not -1.00.
+    svc = AgentEfficiencyService(db=_RecordingDb({"adaptive_action_log": actions}))
+    summary = svc.get_summary()
+    ae_metrics = summary["agent_scores"]["AdaptiveFeedbackEngine"]["metrics"]
+    assert ae_metrics["rolling_score"] == -0.5
+    assert ae_metrics["raw_pnl_sign_rate"] == -0.5
+    assert ae_metrics["cf_helped_actions_count"] == 5
+    assert ae_metrics["cf_hurt_actions_count"] == 15
+
+    # Unparseable timestamps still sort deterministically without raising
+    mixed_ts = [
+        {"resolved": True, "final_pnl": -10.0, "created_at": "bad-ts"},
+        {"resolved": True, "final_pnl": 10.0, "created_at": "2026-12-01T10:00:00Z"},
+    ]
+    assert AgentEfficiencyService.calculate_raw_pnl_sign_rate(mixed_ts, window=1) == 1.0
+
+
+
