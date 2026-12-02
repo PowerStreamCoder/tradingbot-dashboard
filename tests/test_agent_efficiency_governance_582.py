@@ -210,3 +210,38 @@ def test_governance_excludes_pre_582_legacy_orphans_and_open_positions():
     assert ae_card["status"] == "HEALTHY"
     assert not any(a["metric"] == "unresolved_action_rate" for a in svc.get_alerts()["alerts"])
 
+
+def test_governance_helper_edge_cases():
+    from datetime import datetime, timezone
+
+    # _parse_iso_datetime variants: datetime (naive & aware), None/empty, invalid string
+    naive = datetime(2026, 12, 1, 10, 0, 0)
+    assert AgentEfficiencyService._parse_iso_datetime(naive) == naive.replace(tzinfo=timezone.utc)
+    assert AgentEfficiencyService._parse_iso_datetime(None) is None
+    assert AgentEfficiencyService._parse_iso_datetime("not-a-date") is None
+
+    # Archived action flag
+    assert AgentEfficiencyService._is_legacy_orphan_action({"outcome": {"archived": True}}) is True
+
+    # _extract_open_position_buckets across dict-wrapped and flat overview docs + blank/empty buckets
+    overview_docs = [
+        {"data": {"bots": [{"symbol": "CAT", "bucket1": {"entryPrice": None}, "bucket2": {"group": "upward", "bucket_id": 2, "entryPrice": 500.0}}]}},
+        {"data": {"symbol": "QQQ", "bucket1": {"group": "upward", "bucket_id": 1, "entryPrice": 600.0}}},
+        {"data": {"MSFT": {"symbol": "MSFT", "bucket1": {"group": "downward", "bucket_id": 1, "entryPrice": 400.0}}}},
+        {"data": [{"symbol": ""}, {"symbol": "IWM", "bucket1": {"group": "upward", "bucket_id": 1, "entryPrice": 270.0}}]},
+    ]
+    status_docs = [
+        {"doc_id": "", "symbol": ""},
+        {"symbol": "IWM", "active_buckets": 0},
+    ]
+    buckets = AgentEfficiencyService._extract_open_position_buckets(overview_docs, status_docs)
+    assert set(buckets.keys()) == {"CAT", "QQQ", "MSFT"}
+
+    # _is_open_position_action edge cases: no aliases, non-matching alias
+    assert AgentEfficiencyService._is_open_position_action({"symbol": "CAT", "outcome": {"resolved": False}}, buckets) is False
+    assert AgentEfficiencyService._is_open_position_action(
+        {"symbol": "CAT", "position_aliases": ["upward:9"], "outcome": {"resolved": False}},
+        buckets,
+    ) is False
+
+

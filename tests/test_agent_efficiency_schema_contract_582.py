@@ -286,4 +286,12 @@ def test_rolling_effectiveness_selects_newest_actions_from_desc_firestore_stream
     assert ae_metrics["cf_helped_actions_count"] == 5
     assert ae_metrics["cf_hurt_actions_count"] == 15
 
+    # Unparseable timestamps still sort deterministically without raising
+    mixed_ts = [
+        {"resolved": True, "final_pnl": -10.0, "created_at": "bad-ts"},
+        {"resolved": True, "final_pnl": 10.0, "created_at": "2026-12-01T10:00:00Z"},
+    ]
+    assert AgentEfficiencyService.calculate_raw_pnl_sign_rate(mixed_ts, window=1) == 1.0
+
+
 
