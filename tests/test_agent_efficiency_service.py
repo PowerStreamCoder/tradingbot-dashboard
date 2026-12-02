@@ -562,6 +562,195 @@ class TestAgentEfficiencyService(unittest.TestCase):
         self.assertEqual(res_fallback[0]["val"], 20)
         self.assertEqual(res_fallback[1]["val"], 10)
 
+    def test_entry_agent_reads_entry_decisions_and_trades(self):
+        """Verifies AdaptiveEntryAgent aggregates entry_decisions, execution_metrics, and engine trades."""
+        db_data = {
+            "entry_decisions": [
+                {
+                    "symbol": "NVDA",
+                    "result": "ALLOWED",
+                    "filter_name": "MultiTimeframeFilter",
+                    "reason": "MTF confirmed - 75% bullish bars",
+                    "timestamp": "2026-12-01T15:00:00Z",
+                },
+                {
+                    "symbol": "IWM",
+                    "result": "ALLOWED",
+                    "filter_name": "MultiTimeframeFilter",
+                    "reason": "MTF confirmed",
+                    "timestamp": "2026-12-01T15:30:00Z",
+                },
+                {
+                    "symbol": "NVDA",
+                    "result": "BLOCKED",
+                    "filter_name": "MultiTimeframeFilter",
+                    "reason": "MTF failed - 25% bullish bars (need 60%)",
+                    "timestamp": "2026-12-01T16:00:00Z",
+                },
+                {
+                    "symbol": "CAT",
+                    "result": "BLOCKED",
+                    "filter_name": "MultiTimeframeFilter",
+                    "reason": "Insufficient 15-min data (have 2, need 4)",
+                    "timestamp": "2026-12-01T16:05:00Z",
+                },
+                {
+                    "symbol": "MSFT",
+                    "result": "BLOCKED",
+                    "filter_name": "MultiTimeframeFilter",
+                    "reason": "PORTFOLIO_CLUSTER_EXPOSURE_EXCEEDED",
+                    "timestamp": "2026-12-01T16:10:00Z",
+                },
+                {
+                    "symbol": "QQQ",
+                    "result": "BLOCKED",
+                    "filter_name": "MultiTimeframeFilter",
+                    "reason": "MTF failed - net displacement below minimum",
+                    "timestamp": "2026-12-01T16:15:00Z",
+                },
+                {
+                    "symbol": "AFRM",
+                    "result": "BLOCKED",
+                    "filter_name": "MinEdgeFilter",
+                    "reason": "Spread exceeds edge",
+                    "timestamp": "2026-12-01T16:20:00Z",
+                },
+            ],
+            "execution_metrics": [
+                {
+                    "symbol": "NVDA",
+                    "timestamp": "2026-12-01T16:00:00Z",
+                    "snapshot": {"counters": {"entry_blocked_mtf_blocked": 3, "entry_blocked_other": 0}},
+                },
+                {"symbol": "IWM", "timestamp": "2026-12-01T16:05:00Z", "snapshot": "not-a-dict"},
+            ],
+            "trades": [
+                # Matching engine win
+                {
+                    "symbol": "NVDA",
+                    "entrySource": "engine",
+                    "profitLoss": 140.0,
+                    "entryTime": "2026-12-01T15:05:00Z",
+                },
+                # Matching engine loss (fallback pnl key)
+                {
+                    "symbol": "IWM",
+                    "entrySource": "engine",
+                    "pnl": -60.0,
+                    "entryTime": "2026-12-01T15:35:00Z",
+                },
+                # Excluded manual dashboard trade
+                {
+                    "symbol": "NVDA",
+                    "entrySource": "manual_dashboard",
+                    "profitLoss": -500.0,
+                    "entryTime": "2026-12-01T15:40:00Z",
+                },
+                # Excluded pre-window trade
+                {
+                    "symbol": "NVDA",
+                    "entrySource": "engine",
+                    "profitLoss": 999.0,
+                    "entryTime": "2026-11-20T10:00:00Z",
+                },
+                # Excluded symbol with no ALLOWED decision
+                {
+                    "symbol": "TSLA",
+                    "entrySource": "engine",
+                    "profitLoss": 200.0,
+                    "entryTime": "2026-12-01T15:45:00Z",
+                },
+                # Excluded non-numeric profitLoss
+                {
+                    "symbol": "NVDA",
+                    "entrySource": "engine",
+                    "profitLoss": True,
+                    "entryTime": "2026-12-01T15:50:00Z",
+                },
+                # Excluded NaN profitLoss
+                {
+                    "symbol": "NVDA",
+                    "entrySource": "engine",
+                    "profitLoss": float("nan"),
+                    "entryTime": "2026-12-01T15:52:00Z",
+                },
+                # Excluded manual closure
+                {
+                    "symbol": "NVDA",
+                    "entrySource": "engine",
+                    "reason": "manual_close",
+                    "profitLoss": -300.0,
+                    "entryTime": "2026-12-01T15:55:00Z",
+                },
+            ],
+        }
+
+        svc = AgentEfficiencyService(db=_FakeDb(db_data))
+        summary = svc.get_summary()
+        entry = summary["agent_scores"]["AdaptiveEntryAgent"]
+
+        self.assertEqual(entry["status"], "HEALTHY")
+        self.assertEqual(entry["metrics"]["total_signals_evaluated"], 7)
+        self.assertEqual(entry["metrics"]["rejected_candidates"], 5)
+        self.assertEqual(entry["metrics"]["admitted_candidates"], 2)
+        self.assertEqual(entry["metrics"]["selectivity_ratio"], round(5 / 7, 3))
+        self.assertEqual(entry["headline_metric_value"], "71.4%")
+        self.assertEqual(entry["metrics"]["admitted_win_rate"], 0.5)
+        blocks = entry["metrics"]["pre_queue_blocks"]
+        self.assertEqual(blocks["mtf_blocked"], 1)
+        self.assertEqual(blocks["insufficient_15min_data"], 1)
+        self.assertEqual(blocks["portfolio_budget"], 1)
+        self.assertEqual(blocks["net_displacement"], 1)
+        self.assertEqual(blocks["MinEdgeFilter"], 1)
+        self.assertEqual(blocks["entry_blocked_mtf_blocked"], 3)
+
+    def test_entry_agent_inline_outcomes_degraded_and_exec_fallback(self):
+        """Verifies DEGRADED status on low inline admitted win rate and execution_metrics fallback."""
+        # 1. Inline outcomes with < 35% win rate across >= 5 resolved allowed decisions -> DEGRADED
+        decisions_degraded = [
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": 25.0}, "timestamp": "2026-12-01T14:00:00Z"},
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": -40.0}, "timestamp": "2026-12-01T14:10:00Z"},
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": -50.0}, "timestamp": "2026-12-01T14:20:00Z"},
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": -60.0}, "timestamp": "2026-12-01T14:30:00Z"},
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": -70.0}, "timestamp": "2026-12-01T14:40:00Z"},
+        ]
+        svc_deg = AgentEfficiencyService(db=_FakeDb({"entry_decisions": decisions_degraded}))
+        entry_deg = svc_deg.get_summary()["agent_scores"]["AdaptiveEntryAgent"]
+        self.assertEqual(entry_deg["status"], "DEGRADED")
+        self.assertEqual(entry_deg["metrics"]["admitted_win_rate"], 0.2)
+
+        # 2. Fallback to execution_metrics + trades when entry_decisions and legacy actions are absent
+        svc_fb = AgentEfficiencyService(db=_FakeDb({
+            "execution_metrics": [
+                {"counters": {"entry_blocked_mtf_blocked": 4, "entry_blocked_tick_confirm": 2}},
+            ],
+            "trades": [
+                {"symbol": "NVDA", "entrySource": "engine", "profitLoss": 100.0},
+                {"symbol": "IWM", "entrySource": "engine", "profitLoss": -30.0},
+            ],
+        }))
+        entry_fb = svc_fb.get_summary()["agent_scores"]["AdaptiveEntryAgent"]
+        self.assertEqual(entry_fb["metrics"]["total_signals_evaluated"], 8)
+        self.assertEqual(entry_fb["metrics"]["rejected_candidates"], 6)
+        self.assertEqual(entry_fb["metrics"]["admitted_candidates"], 2)
+        self.assertEqual(entry_fb["metrics"]["selectivity_ratio"], 0.75)
+        self.assertEqual(entry_fb["metrics"]["admitted_win_rate"], 0.5)
+
+        # 3. Low win rate (< 35%) with positive net PnL stays HEALTHY (asymmetric R winners) + non-dict outcome
+        decisions_asymmetric = [
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": 400.0}, "timestamp": "2026-12-01T14:00:00Z"},
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": -25.0}, "timestamp": "2026-12-01T14:10:00Z"},
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": -25.0}, "timestamp": "2026-12-01T14:20:00Z"},
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": -25.0}, "timestamp": "2026-12-01T14:30:00Z"},
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": {"final_pnl": -25.0}, "timestamp": "2026-12-01T14:40:00Z"},
+            {"symbol": "NVDA", "result": "ALLOWED", "outcome": "malformed", "timestamp": "2026-12-01T14:50:00Z"},
+        ]
+        svc_asym = AgentEfficiencyService(db=_FakeDb({"entry_decisions": decisions_asymmetric}))
+        summary_asym = svc_asym.get_summary()
+        self.assertEqual(summary_asym["agent_scores"]["AdaptiveEntryAgent"]["status"], "HEALTHY")
+        self.assertEqual(summary_asym["agent_scores"]["AdaptiveEntryAgent"]["metrics"]["admitted_win_rate"], 0.2)
+        self.assertEqual(summary_asym["fleet_health"], "HEALTHY")
+
 
 if __name__ == "__main__":
     unittest.main()

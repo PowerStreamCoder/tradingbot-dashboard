@@ -14,6 +14,8 @@ Aggregates telemetry from Firestore collections:
 - adaptive_action_log
 - applied_changes
 - execution_metrics
+- entry_decisions
+- trades
 - learning_candidates
 - audit_findings
 - bot_overview
@@ -887,6 +889,221 @@ class AgentEfficiencyService:
             "healthy": not (unresolved_alert or cf_drop_alert or len(blocked_changes) > 0),
         }
 
+    @staticmethod
+    def _categorize_entry_block_reason(decision: Dict[str, Any]) -> str:
+        """Map an entry_decisions block snapshot to a concise attribution bucket."""
+        lowered = str(decision.get("reason") or "").lower()
+        if "portfolio" in lowered or "cluster_exposure" in lowered:
+            return "portfolio_budget"
+        if "insufficient" in lowered:
+            return "insufficient_15min_data"
+        if "displacement" in lowered:
+            return "net_displacement"
+        if "mtf" in lowered:
+            return "mtf_blocked"
+        filter_name = str(decision.get("filter_name") or "").strip()
+        return filter_name or "entry_blocked"
+
+    @staticmethod
+    def _extract_execution_entry_blocks(exec_metrics: List[Dict[str, Any]]) -> Dict[str, int]:
+        """Aggregate pre-queue `entry_blocked_*` counters from execution_metrics snapshots."""
+        blocks: Dict[str, int] = {}
+        for em in exec_metrics:
+            snap = em.get("snapshot")
+            counters = snap.get("counters") if isinstance(snap, dict) else em.get("counters")
+            if not isinstance(counters, dict):
+                continue
+            for key, val in counters.items():
+                if (
+                    isinstance(key, str)
+                    and key.startswith("entry_blocked_")
+                    and isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and val > 0
+                ):
+                    blocks[key] = blocks.get(key, 0) + int(val)
+        return blocks
+
+    _MANUAL_TRADE_REASONS = frozenset({
+        "manual_dashboard",
+        "manual",
+        "manual_close",
+        "exit_close_all",
+        "exit_close_profitable",
+        "cli_close_all",
+        "fleet_kill_flatten_all",
+    })
+
+    @classmethod
+    def _match_admitted_trade_pnls(
+        cls,
+        trades: List[Dict[str, Any]],
+        allowed_symbols: Optional[set] = None,
+        earliest_ts: Optional[datetime] = None,
+    ) -> List[float]:
+        """Extract realized PnL values for engine-executed trades matching the entry window."""
+        window_start = earliest_ts - timedelta(seconds=60) if earliest_ts is not None else None
+        pnls: List[float] = []
+        for t in trades:
+            entry_source = str(t.get("entrySource") or t.get("entry_source") or "").strip().lower()
+            reason_lower = str(t.get("reason") or "").strip().lower()
+            if entry_source == "manual_dashboard" or reason_lower in cls._MANUAL_TRADE_REASONS:
+                continue
+            raw_pnl = t.get("profitLoss")
+            if raw_pnl is None:
+                raw_pnl = t.get("pnl") if t.get("pnl") is not None else t.get("final_pnl")
+            if isinstance(raw_pnl, bool) or not isinstance(raw_pnl, (int, float)):
+                continue
+            pnl_val = float(raw_pnl)
+            if not math.isfinite(pnl_val):
+                continue
+            sym = str(t.get("symbol") or "").strip().upper()
+            if allowed_symbols and sym and sym not in allowed_symbols:
+                continue
+            if window_start is not None:
+                trade_ts = cls._parse_iso_datetime(
+                    t.get("entryTime") or t.get("timestamp") or t.get("exitTime")
+                )
+                if trade_ts is not None and trade_ts < window_start:
+                    continue
+            pnls.append(pnl_val)
+        return pnls
+
+    @classmethod
+    def _evaluate_entry_agent(
+        cls,
+        entry_decisions: List[Dict[str, Any]],
+        trades: List[Dict[str, Any]],
+        exec_metrics: List[Dict[str, Any]],
+        actions: List[Dict[str, Any]],
+    ) -> AgentScoreCard:
+        """Compute AdaptiveEntryAgent scorecard from entry_decisions, execution_metrics, and trades.
+
+        Falls back to legacy ``adaptive_action_log`` ``entry_*`` rows when
+        ``entry_decisions`` is empty so historical/mocked callers remain valid.
+        """
+        rejected_candidates = 0
+        admitted_candidates = 0
+        admitted_wins = 0
+        resolved_admitted = 0
+        net_admitted_pnl = 0.0
+        pre_queue_blocks: Dict[str, int] = {}
+        exec_blocks = cls._extract_execution_entry_blocks(exec_metrics)
+
+        if entry_decisions:
+            allowed_symbols = set()
+            earliest_allowed_ts: Optional[datetime] = None
+            inline_wins = 0
+            inline_resolved = 0
+            inline_pnl_sum = 0.0
+
+            for d in entry_decisions:
+                res_str = str(d.get("result") or "").strip().upper()
+                if res_str in ("BLOCKED", "REJECTED"):
+                    rejected_candidates += 1
+                    bucket = cls._categorize_entry_block_reason(d)
+                    pre_queue_blocks[bucket] = pre_queue_blocks.get(bucket, 0) + 1
+                elif res_str in ("ALLOWED", "ADMITTED"):
+                    admitted_candidates += 1
+                    sym = str(d.get("symbol") or "").strip().upper()
+                    if sym:
+                        allowed_symbols.add(sym)
+                    dt = cls._parse_iso_datetime(d.get("timestamp") or d.get("created_at"))
+                    if dt is not None and (earliest_allowed_ts is None or dt < earliest_allowed_ts):
+                        earliest_allowed_ts = dt
+                    raw_outcome = d.get("outcome")
+                    outcome = raw_outcome if isinstance(raw_outcome, dict) else {}
+                    inline_pnl = d.get("final_pnl") if d.get("final_pnl") is not None else outcome.get("final_pnl")
+                    if (
+                        not isinstance(inline_pnl, bool)
+                        and isinstance(inline_pnl, (int, float))
+                        and math.isfinite(float(inline_pnl))
+                    ):
+                        pnl_val = float(inline_pnl)
+                        inline_resolved += 1
+                        inline_pnl_sum += pnl_val
+                        if pnl_val > 0:
+                            inline_wins += 1
+
+            for key, cnt in exec_blocks.items():
+                pre_queue_blocks[key] = pre_queue_blocks.get(key, 0) + cnt
+
+            if inline_resolved > 0:
+                admitted_wins = inline_wins
+                resolved_admitted = inline_resolved
+                net_admitted_pnl = inline_pnl_sum
+            elif admitted_candidates > 0 and trades:
+                matched_pnls = cls._match_admitted_trade_pnls(
+                    trades,
+                    allowed_symbols=allowed_symbols or None,
+                    earliest_ts=earliest_allowed_ts,
+                )
+                resolved_admitted = len(matched_pnls)
+                admitted_wins = sum(1 for p in matched_pnls if p > 0)
+                net_admitted_pnl = sum(matched_pnls)
+        else:
+            legacy_entry_actions = [
+                a for a in actions
+                if a.get("action_type", "").startswith("entry_") or "entry" in a.get("action_type", "")
+            ]
+            if legacy_entry_actions:
+                for a in legacy_entry_actions:
+                    a_type = a.get("action_type", "")
+                    raw_ctx = a.get("context")
+                    ctx = raw_ctx if isinstance(raw_ctx, dict) else {}
+                    sub = ctx.get("block_reason", a_type)
+                    pre_queue_blocks[sub] = pre_queue_blocks.get(sub, 0) + 1
+                    if "block" in a_type or "reject" in a_type:
+                        rejected_candidates += 1
+                    else:
+                        admitted_candidates += 1
+                        resolved_admitted += 1
+                        raw_outcome = a.get("outcome")
+                        outcome = raw_outcome if isinstance(raw_outcome, dict) else {}
+                        pnl = outcome.get("final_pnl", 0)
+                        if not isinstance(pnl, bool) and isinstance(pnl, (int, float)) and math.isfinite(float(pnl)):
+                            net_admitted_pnl += float(pnl)
+                            if float(pnl) > 0:
+                                admitted_wins += 1
+            elif exec_blocks:
+                rejected_candidates = sum(exec_blocks.values())
+                pre_queue_blocks.update(exec_blocks)
+                matched_pnls = cls._match_admitted_trade_pnls(trades)
+                admitted_candidates = len(matched_pnls)
+                resolved_admitted = len(matched_pnls)
+                admitted_wins = sum(1 for p in matched_pnls if p > 0)
+                net_admitted_pnl = sum(matched_pnls)
+
+        total_entry_signals = rejected_candidates + admitted_candidates
+        selectivity_ratio = round(rejected_candidates / total_entry_signals, 3) if total_entry_signals else 0.0
+        admitted_win_rate = round(admitted_wins / resolved_admitted, 3) if resolved_admitted else None
+        entry_status = (
+            "DEGRADED"
+            if (
+                admitted_win_rate is not None
+                and resolved_admitted >= 5
+                and admitted_win_rate < 0.35
+                and net_admitted_pnl < 0
+            )
+            else "HEALTHY"
+        )
+
+        return AgentScoreCard(
+            agent_name="AdaptiveEntryAgent",
+            status=entry_status,
+            headline_metric_name="Filter Selectivity",
+            headline_metric_value=f"{round(selectivity_ratio * 100, 1)}%",
+            metrics={
+                "selectivity_ratio": selectivity_ratio,
+                "admitted_win_rate": admitted_win_rate,
+                "pre_queue_blocks": pre_queue_blocks,
+                "total_signals_evaluated": total_entry_signals,
+                "rejected_candidates": rejected_candidates,
+                "admitted_candidates": admitted_candidates,
+            },
+            summary="Screens pre-entry technical signals and rejects false breakouts."
+        )
+
     @classmethod
     def calculate_effectiveness_score(cls, actions: List[Dict[str, Any]], window: int = 20) -> float:
         """
@@ -916,6 +1133,8 @@ class AgentEfficiencyService:
         actions = self._fetch_collection_docs("adaptive_action_log", limit=500, order_by_field="created_at")
         applied_changes = self._fetch_collection_docs("applied_changes", limit=200, order_by_field="applied_at")
         exec_metrics = self._fetch_collection_docs("execution_metrics", limit=500, order_by_field="timestamp")
+        entry_decisions = self._fetch_collection_docs("entry_decisions", limit=500, order_by_field="timestamp")
+        trades = self._fetch_collection_docs("trades", limit=500, order_by_field="timestamp")
         learning_cands = self._fetch_collection_docs("learning_candidates", limit=100, order_by_field="created_at")
         # Use the same population as /api/learning-candidates: suppressed auditor
         # rows and retained archived/expired history are not pending proposals.
@@ -1000,45 +1219,11 @@ class AgentEfficiencyService:
         )
 
         # 3. Agent 2: AdaptiveEntryAgent
-        # Selectivity ratio, pre-queue blocks
-        rejected_candidates = 0
-        admitted_candidates = 0
-        admitted_wins = 0
-        admitted_losses = 0
-        pre_queue_blocks: Dict[str, int] = {}
-
-        for a in actions:
-            a_type = a.get("action_type", "")
-            if a_type.startswith("entry_") or "entry" in a_type:
-                sub = a.get("context", {}).get("block_reason", a_type)
-                pre_queue_blocks[sub] = pre_queue_blocks.get(sub, 0) + 1
-                if "block" in a_type or "reject" in a_type:
-                    rejected_candidates += 1
-                else:
-                    admitted_candidates += 1
-                    outcome = a.get("outcome") or {}
-                    pnl = outcome.get("final_pnl", 0)
-                    if pnl > 0:
-                        admitted_wins += 1
-                    elif pnl < 0:
-                        admitted_losses += 1
-
-        total_entry_signals = rejected_candidates + admitted_candidates
-        selectivity_ratio = round(rejected_candidates / total_entry_signals, 3) if total_entry_signals else 0.0
-        admitted_win_rate = round(admitted_wins / admitted_candidates, 3) if admitted_candidates else None
-
-        entry_agent_score = AgentScoreCard(
-            agent_name="AdaptiveEntryAgent",
-            status="HEALTHY",
-            headline_metric_name="Filter Selectivity",
-            headline_metric_value=f"{round(selectivity_ratio * 100, 1)}%",
-            metrics={
-                "selectivity_ratio": selectivity_ratio,
-                "admitted_win_rate": admitted_win_rate,
-                "pre_queue_blocks": pre_queue_blocks,
-                "total_signals_evaluated": total_entry_signals,
-            },
-            summary="Screens pre-entry technical signals and rejects false breakouts."
+        entry_agent_score = self._evaluate_entry_agent(
+            entry_decisions=entry_decisions,
+            trades=trades,
+            exec_metrics=exec_metrics,
+            actions=actions,
         )
 
         # 4. Agent 3: AdaptivePnLAgent
