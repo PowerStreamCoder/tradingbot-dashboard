@@ -1,6 +1,10 @@
 {
   "symbol": "NVDA",
   "description": "NVDA-specific parameters - aggressive growth strategy with covered calls",
+  "opportunity_engine": {
+    "opportunity_mode": "shadow",
+    "_opportunity_comment": "#528 Phase 2b canary: generate and log opportunity_candidates to Firestore plus risk-budget verdicts to opportunity_allocations. SHADOW ONLY - no orders, no execution path. Single canary; template stays off. Remove this block to disable."
+  },
   "capital": {
     "capital_per_bucket_long": 25000.0,
     "capital_per_bucket_short": 2000.0
@@ -40,7 +44,7 @@
     "adx_trend_threshold": 22.0,
     "adx_exit_threshold": 18.0,
     "di_spread_min": 3.0,
-    "adx_regime_sma200_anchor": true
+    "adx_regime_sma200_anchor": false
   },
   "risk_management": {
     "profit_target_net": 0.025,
@@ -48,12 +52,12 @@
   },
   "entry_filters": {
     "mtf_lookback_bars": 4,
-    "mtf_bullish_threshold": 0.65,
-    "confirmation_ticks_required": 8,
-    "confirmation_min_seconds": 45,
+    "mtf_bullish_threshold": 0.45,
+    "confirmation_ticks_required": 0,
+    "confirmation_min_seconds": 20,
     "confirmation_mode": "atr_max_floor",
-    "confirmation_min_pct_floor": 0.001,
-    "confirmation_atr_multiplier": 0.4,
+    "confirmation_min_pct_floor": 0.0008,
+    "confirmation_atr_multiplier": 0.25,
     "crossover_expiration_seconds": 28800
   },
   "trading_behavior": {
@@ -62,7 +66,7 @@
     "allow_short_entries": false
   },
   "neutral_regime": {
-    "neutral_entry_mode": "moderate"
+    "neutral_entry_mode": "aggressive"
   },
   "threshold_coordination": {
     "take_profit_without_call_atr": 4.0,
@@ -87,14 +91,14 @@
     "peak_giveback_protect_pct": 0.75,
     "peak_giveback_min_r": 2.0,
     "re_entry_suppression_enabled": true,
-    "re_entry_cooldown_bars": 4,
+    "re_entry_cooldown_bars": 2,
     "gap_fade_shield_regime_gated": true,
     "_comment_gap_fade_shield_regime_gated": "Shipped 2026-10-15 (v2 rule, tier1 exit-lever validation section 9). A blanket gap_fade_shield_enabled=false is pro-cyclical - it lifts bull return but costs return AND adds drawdown in bear/sideways. This regime-gated form relaxes the ORB/gap-fade shields only in non-downtrends (macro BULL/NEUTRAL and technical regime != BEAR) and stays armed in a downturn. Validated: it dominates the blanket flag on all 5 names x 3 windows, with a clear win on MSFT/QQQ/NVDA; CAT is excluded (max DD 10.2% -> 17.4%, walk-forward OOS P&L down). IWM keeps the blanket flag instead.",
     "cascade_throttle_enabled": true
   },
   "adaptive_entry": {
-    "base_neutral_mtf_threshold": 0.55,
-    "min_neutral_mtf_threshold": 0.45,
+    "base_neutral_mtf_threshold": 0.5,
+    "min_neutral_mtf_threshold": 0.4,
     "max_neutral_mtf_threshold": 0.65,
     "lookback_bars_normal": 4,
     "lookback_bars_breakout": 4,
@@ -111,6 +115,11 @@
   },
   "orchestrator": {
     "enable_orchestrator": true,
+    "enable_portfolio_risk_arbitration": true,
+    "cluster_name": "HIGH_GROWTH_EQUITY",
+    "max_cluster_exposure_usd": 120000.0,
+    "max_cluster_concurrent_positions": 3,
+    "_portfolio_risk_note": "Issue #573: cluster assignment + cap are per-symbol; fleet-wide caps live in profiles/{paper,live}.json.",
     "strategy_intent": "SURFACE_ALL",
     "income_mode_mtf_relaxation": 0.15,
     "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) \u2014 COVERED_CALL_INCOME is no longer a valid strategy_intent."
@@ -120,7 +129,7 @@
     "vix_threshold_moderate": 15.0,
     "vix_threshold_high": 25.0,
     "benchmark_symbol": "SPY",
-    "pre_event_freeze_minutes": 120
+    "pre_event_freeze_minutes": 60
   },
   "fundamentals": {
     "enable_fundamentals": true,
