@@ -546,4 +546,23 @@ def test_fleet_control_assets_are_cache_busted():
         return tuple(int(part) for part in template[start:end].split("."))
 
     assert version_of("config") >= (2, 8, 0)
-    assert version_of("bot_focus") >= (2, 9, 8)
+    assert version_of("bot_focus") >= (2, 9, 10)
+
+
+def test_bot_control_handlers_refresh_via_fetch_initial_data():
+    """Phase-5 handlers in bot_focus.js must call fetchInitialData(), not undefined fetchData()."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    root = Path(__file__).parent.parent
+    js = (root / "static" / "js" / "bot_focus.js").read_text(encoding="utf-8")
+    assert "fetchData(" not in js
+    assert "await fetchInitialData()" in js
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    script = Path(__file__).parent / "js" / "test_bot_control_refresh.js"
+    result = subprocess.run([node, str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
