@@ -2274,7 +2274,7 @@ async function handleToggleEnableBot() {
             // Clear cache and reload
             document.querySelectorAll('[data-last-content]').forEach(el => { delete el.dataset.lastContent; });
             await loadBotConfig();
-            fetchData();
+            await fetchInitialData();
         } else {
             showNotification(`❌ Failed to ${action} bot: ${data.message || data.detail || 'Unknown error'}`, 'error');
         }
@@ -2395,7 +2395,7 @@ async function executeGraduateLive() {
             closeGraduateModal();
             document.querySelectorAll('[data-last-content]').forEach(el => { delete el.dataset.lastContent; });
             await loadBotConfig();
-            fetchData();
+            await fetchInitialData();
         } else {
             // Blocked by pre-flight gate or error
             let errMsg = data.message || 'Promotion blocked by pre-flight gates.';
@@ -2466,7 +2466,7 @@ async function handleDemoteBot() {
             showNotification(`✓ ${CONFIG.symbol} successfully demoted to Paper trading`, 'success');
             document.querySelectorAll('[data-last-content]').forEach(el => { delete el.dataset.lastContent; });
             await loadBotConfig();
-            fetchData();
+            await fetchInitialData();
         } else if (response.status === 409) {
             // Open positions exist - prompt for Emergency Flatten & Demote
             openEmergencyFlattenModal();
@@ -2531,7 +2531,7 @@ async function executeEmergencyFlatten() {
             closeEmergencyFlattenModal();
             document.querySelectorAll('[data-last-content]').forEach(el => { delete el.dataset.lastContent; });
             await loadBotConfig();
-            fetchData();
+            await fetchInitialData();
         } else {
             showNotification(`❌ Emergency flatten failed: ${data.message || 'Check IBKR gateway logs'}`, 'error');
         }
@@ -2811,7 +2811,7 @@ async function handleResetOverride() {
             showNotification(`✓ ${CONFIG.symbol} override reset to config baseline`, 'success');
             document.querySelectorAll('[data-last-content]').forEach(el => { delete el.dataset.lastContent; });
             await loadBotConfig();
-            fetchData();
+            await fetchInitialData();
         } else {
             showNotification(`❌ Reset failed: ${data.message || data.detail}`, 'error');
         }
