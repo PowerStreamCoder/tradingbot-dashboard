@@ -193,12 +193,12 @@ BasePaperTrader._heartbeat_loop() → Writes last_heartbeat timestamp, connectio
 ### Known Failure Modes & Diagnostic Playbook
 | Error ID | Symptom | Quick Resolution |
 |---|---|---|
+| `ERR_TRAILING_STOP_BELOW_BREAK_EVEN` | A profit-protection trailing stop remains below en | Synchronize break_even_locked into trailing-stop state, persist i |
+| `ERR_EXIT_HANDLER_REMAINING_QTY_UPSCALE` | Either (a) the Trade Log Auditor raises entry_exit | Validate and guard against bucket.remaining_quantity when positiv |
+| `ERR_AUDITOR_FALSE_SLIPPAGE_INDUCED_STOP` | The Trade Log Auditor pages a stop/shield loss as  | Capture bid/ask and midpoint at order submission for both legs, p |
 | `ERR_AUDITOR_HISTORICAL_BROKER_MISSING_FILL` | Operator receives high-severity audit notification | In auditor/pipeline.py, capture same-day broker execution snapsho |
 | `ERR_IBKR_COMPETING_SESSION_10197` | Market data is frozen across all bots; tick stream | Stop competing gateway/session (e.g. 'sudo docker stop ib-gateway |
 | `ERR_NAIVE_DATETIME` | Trade timestamps mismatched or offset datetime err | Use datetime.now(timezone.utc) or utcnow() helper. All Firestore  |
-| `ERR_PHANTOM_EXIT` | Bot triggers exit callback for position no longer  | Check ib.positions() before processing fill and enforce exec_id d |
-| `ERR_IBKR_HMDS_162` | Bot receives 0 historical bars on startup and rema | Use bar_size '5 mins' and whatToShow='TRADES'. |
-| `ERR_OPTION_PNL_ZERO` | Tick-based exit calculations evaluate covered call | Pass bucket parameter explicitly to _check_exit_conditions to pul |
 
 ### Quick Verification Tools
 - Fast parameter eval: `python3 tradingbot-tools/scripts/quick_backtest_eval.py --symbol <TICKER> --compact`
