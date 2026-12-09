@@ -47,8 +47,6 @@
     "stop_loss_threshold": 0.9
   },
   "entry_filters": {
-    "mtf_lookback_bars": 4,
-    "mtf_bullish_threshold": 0.5,
     "confirmation_ticks_required": 0,
     "confirmation_min_seconds": 15,
     "confirmation_mode": "atr_max_floor",
@@ -87,15 +85,7 @@
     "re_entry_cooldown_bars": 2,
     "cascade_throttle_enabled": true
   },
-  "adaptive_entry": {
-    "base_neutral_mtf_threshold": 0.5,
-    "min_neutral_mtf_threshold": 0.4,
-    "max_neutral_mtf_threshold": 0.65,
-    "lookback_bars_normal": 4,
-    "lookback_bars_breakout": 4,
-    "adx_breakout_threshold": 25.0,
-    "atr_expansion_ratio": 1.25
-  },
+  "adaptive_entry": {},
   "adaptive_covered_call": {
     "enable_adaptive_covered_call": true
   },
@@ -112,8 +102,7 @@
     "max_cluster_concurrent_positions": 3,
     "_portfolio_risk_note": "Issue #573: cluster assignment + cap are per-symbol; fleet-wide caps live in profiles/{paper,live}.json.",
     "strategy_intent": "TREND_MOMENTUM_GROWTH",
-    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) \u2014 COVERED_CALL_INCOME is no longer a valid strategy_intent. Template defaults to SURFACE_ALL (mode-agnostic); copy a presets/mode_*.json to set the posture for Growth/Total Return/Income.",
-    "income_mode_mtf_relaxation": 0.15
+    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) — COVERED_CALL_INCOME is no longer a valid strategy_intent. Template defaults to SURFACE_ALL (mode-agnostic); copy a presets/mode_*.json to set the posture for Growth/Total Return/Income."
   },
   "macro_signals": {
     "enable_macro_signals": true,

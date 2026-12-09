@@ -1315,6 +1315,9 @@ function fmtParamTags(arr) {
 function renderBotParameters(params) {
     const gridEl = document.getElementById('paramsCardsGrid');
     if (!gridEl || !params) return;
+    const formatBand = (value) => value === undefined || value === null
+        ? '<span class="param-pill tag">inherit base</span>'
+        : `<span class="param-val number">${Number(value).toFixed(2)}</span>`;
 
     const cards = [
         // 1. Capital Allocation & Sizing
@@ -1360,19 +1363,35 @@ function renderBotParameters(params) {
             category: 'entry',
             icon: '🎯',
             title: 'Entry Filters & Timing',
-            desc: 'Multi-timeframe trend alignment, tick confirmation, and price floors',
+            desc: 'Legacy crossover tick confirmation and signal expiry',
             rows: [
-                { key: 'MTF Lookback Bars', val: `<span class="param-val number highlight-blue">${params.entry_filters?.mtf_lookback_bars ?? 4} bars (L0 Invariant)</span>` },
-                { key: 'MTF Bullish Threshold', val: `<span class="param-val number highlight-blue">${Number(params.entry_filters?.mtf_bullish_threshold ?? 0.5).toFixed(2)}</span>` },
-                { key: 'Confirmation Ticks', val: `<span class="param-val number">${params.entry_filters?.confirmation_ticks_required ?? 8} ticks</span>` },
-                { key: 'Min Confirmation Time', val: `<span class="param-val number">${params.entry_filters?.confirmation_min_seconds ?? 15} sec</span>` },
+                { key: 'Confirmation Ticks', val: `<span class="param-val number">${params.entry_filters?.confirmation_ticks_required ?? 0} ticks</span>` },
+                { key: 'Min Confirmation Time', val: `<span class="param-val number">${params.entry_filters?.confirmation_min_seconds ?? 20} sec</span>` },
                 { key: 'Confirmation Mode', val: `<span class="param-pill tag">${params.entry_filters?.confirmation_mode ?? 'atr_max_floor'}</span>` },
-                { key: 'Min % Price Floor', val: `<span class="param-val number">${fmtParamPercent(params.entry_filters?.confirmation_min_pct_floor ?? 0.0008)}</span>` },
-                { key: 'Confirmation ATR Mult', val: `<span class="param-val number">${params.entry_filters?.confirmation_atr_multiplier ?? 0.2}x ATR</span>` },
-                { key: 'Breakout Lookback', val: `<span class="param-val number">${params.adaptive_entry?.lookback_bars_breakout ?? 4} bars (L0 Invariant)</span>` }
+                { key: 'Min % Price Floor', val: `<span class="param-val number">${fmtParamPercent(params.entry_filters?.confirmation_min_pct_floor ?? 0.001)}</span>` },
+                { key: 'Confirmation ATR Mult', val: `<span class="param-val number">${params.entry_filters?.confirmation_atr_multiplier ?? 0.25}x ATR</span>` },
+                { key: 'Crossover Expiry', val: `<span class="param-val number">${params.entry_filters?.crossover_expiration_seconds ?? 3600} sec</span>` }
             ]
         },
-        // 4. Covered Calls Overlay
+        // 4. Shadow opportunity entry quality; risk/sizing remains allocator-owned.
+        {
+            category: 'opportunity',
+            icon: '🧭',
+            title: 'Opportunity Entry Quality',
+            desc: 'Shadow candidate thresholds; adaptive bands inherit the configured base unless explicitly set',
+            rows: [
+                { key: 'Opportunity Mode', val: `<span class="param-pill tag">${params.opportunity_engine?.opportunity_mode ?? 'off'}</span>` },
+                { key: 'Base Min Confidence', val: `<span class="param-val number">${Number(params.opportunity_engine?.opportunity_min_confidence ?? 0).toFixed(2)}</span>` },
+                { key: 'Base RVOL Floor', val: `<span class="param-val number">${Number(params.opportunity_engine?.opportunity_rvol_floor ?? 0.6).toFixed(2)}</span>` },
+                { key: 'Base ADX Soft Floor', val: `<span class="param-val number">${Number(params.opportunity_engine?.opportunity_adx_soft_floor ?? 15).toFixed(1)}</span>` },
+                { key: 'Base Breakout ATR Mult', val: `<span class="param-val number">${Number(params.opportunity_engine?.opportunity_breakout_atr_mult ?? 0.25).toFixed(2)}</span>` },
+                { key: 'Relaxed Confidence / RVOL', val: `${formatBand(params.adaptive_entry?.relaxed_min_confidence)} / ${formatBand(params.adaptive_entry?.relaxed_rvol_floor)}` },
+                { key: 'Strict Confidence / RVOL', val: `${formatBand(params.adaptive_entry?.strict_min_confidence)} / ${formatBand(params.adaptive_entry?.strict_rvol_floor)}` },
+                { key: 'Relaxed ADX / Breakout ATR', val: `${formatBand(params.adaptive_entry?.relaxed_adx_soft_floor)} / ${formatBand(params.adaptive_entry?.relaxed_breakout_atr_mult)}` },
+                { key: 'Strict ADX / Breakout ATR', val: `${formatBand(params.adaptive_entry?.strict_adx_soft_floor)} / ${formatBand(params.adaptive_entry?.strict_breakout_atr_mult)}` }
+            ]
+        },
+        // 5. Covered Calls Overlay
         {
             category: 'calls',
             icon: '📜',
@@ -1393,7 +1412,7 @@ function renderBotParameters(params) {
                 { key: 'Profit Target Buyback', val: '<span class="param-val number" style="opacity:.8">Off by default (discretionary)</span>' }
             ]
         },
-        // 5. Regime & Macro Trend
+        // 6. Regime & Macro Trend
         {
             category: 'regime',
             icon: '🧭',
@@ -1410,7 +1429,7 @@ function renderBotParameters(params) {
                 { key: 'Neutral Entry Mode', val: `<span class="param-pill tag">${params.neutral_regime?.neutral_entry_mode ?? 'aggressive'}</span>` }
             ]
         },
-        // 6. Adaptive PnL & Scaling
+        // 7. Adaptive PnL & Scaling
         {
             category: 'adaptive',
             icon: '⚡',
@@ -1444,7 +1463,7 @@ function renderBotParameters(params) {
                 })() }
             ]
         },
-        // 7. Exits & Threshold Coordination
+        // 8. Exits & Threshold Coordination
         {
             category: 'coordination',
             icon: '🔄',
@@ -1464,7 +1483,7 @@ function renderBotParameters(params) {
                 { key: 'Use ATR Targets', val: fmtParamPill(params.exit_logic?.use_atr_targets) }
             ]
         },
-        // 8. Security Profile & Behavior
+        // 9. Security Profile & Behavior
         {
             category: 'security',
             icon: '🛡️',

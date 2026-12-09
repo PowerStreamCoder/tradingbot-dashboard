@@ -1,6 +1,6 @@
 {
   "symbol": "XXXX",
-  "description": "XXXX-specific parameters. Baseline = Total Return mode (long-only + covered-call overlay, HIGH_GROWTH_EQUITY, k\u00d7ATR stop as the real floor with -5% as a catastrophe backstop). To switch modes, copy the matching presets/mode_{growth,total_return,income}.json blocks over this baseline. Covered calls need capital_per_bucket_long >= 100 x share_price or they never fire (#239).",
+  "description": "XXXX-specific parameters. Baseline = Total Return mode (long-only + covered-call overlay, HIGH_GROWTH_EQUITY, k×ATR stop as the real floor with -5% as a catastrophe backstop). To switch modes, copy the matching presets/mode_{growth,total_return,income}.json blocks over this baseline. Covered calls need capital_per_bucket_long >= 100 x share_price or they never fire (#239).",
   "capital": {
     "capital_per_bucket_long": 22000.0,
     "capital_per_bucket_short": 2000.0
@@ -43,8 +43,6 @@
     "stop_loss_threshold": 0.95
   },
   "entry_filters": {
-    "mtf_lookback_bars": 2,
-    "mtf_bullish_threshold": 0.5,
     "confirmation_ticks_required": 10,
     "confirmation_min_seconds": 20,
     "confirmation_mode": "atr_max_floor",
@@ -83,13 +81,15 @@
     "re_entry_cooldown_bars": 4
   },
   "adaptive_entry": {
-    "base_neutral_mtf_threshold": 0.55,
-    "min_neutral_mtf_threshold": 0.45,
-    "max_neutral_mtf_threshold": 0.65,
-    "lookback_bars_normal": 4,
-    "lookback_bars_breakout": 4,
-    "adx_breakout_threshold": 25.0,
-    "atr_expansion_ratio": 1.25
+    "_comment": "Optional Opportunity Engine entry-quality band overrides. Null inherits the opportunity_engine base; keep null until shadow validation approves values.",
+    "relaxed_min_confidence": null,
+    "strict_min_confidence": null,
+    "relaxed_rvol_floor": null,
+    "strict_rvol_floor": null,
+    "relaxed_adx_soft_floor": null,
+    "strict_adx_soft_floor": null,
+    "relaxed_breakout_atr_mult": null,
+    "strict_breakout_atr_mult": null
   },
   "opportunity_engine": {
     "opportunity_mode": "off",
@@ -121,8 +121,7 @@
   "orchestrator": {
     "enable_orchestrator": true,
     "strategy_intent": "SURFACE_ALL",
-    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) \u2014 COVERED_CALL_INCOME is no longer a valid strategy_intent. Template defaults to SURFACE_ALL (mode-agnostic); copy a presets/mode_*.json to set the posture for Growth/Total Return/Income.",
-    "income_mode_mtf_relaxation": 0.15
+    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) — COVERED_CALL_INCOME is no longer a valid strategy_intent. Template defaults to SURFACE_ALL (mode-agnostic); copy a presets/mode_*.json to set the posture for Growth/Total Return/Income."
   },
   "macro_signals": {
     "enable_macro_signals": true,

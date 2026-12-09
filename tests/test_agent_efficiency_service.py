@@ -562,8 +562,8 @@ class TestAgentEfficiencyService(unittest.TestCase):
         self.assertEqual(res_fallback[0]["val"], 20)
         self.assertEqual(res_fallback[1]["val"], 10)
 
-    def test_entry_agent_reads_entry_decisions_and_trades(self):
-        """Verifies AdaptiveEntryAgent aggregates entry_decisions, execution_metrics, and engine trades."""
+    def test_entry_agent_reads_opportunity_candidates_and_archived_decisions(self):
+        """Current candidate thresholds are surfaced; archived decisions remain readable."""
         db_data = {
             "entry_decisions": [
                 {
@@ -623,6 +623,34 @@ class TestAgentEfficiencyService(unittest.TestCase):
                     "snapshot": {"counters": {"entry_blocked_mtf_blocked": 3, "entry_blocked_other": 0}},
                 },
                 {"symbol": "IWM", "timestamp": "2026-12-01T16:05:00Z", "snapshot": "not-a-dict"},
+            ],
+            "opportunity_candidates": [
+                {
+                    "symbol": "NVDA",
+                    "generated_at": "2026-12-01T15:00:00Z",
+                    "confidence": 0.8,
+                    "features": {
+                        "entry_quality_band": "relaxed",
+                        "entry_quality_reason": "confirmed breakout",
+                        "entry_quality_min_confidence": 0.0,
+                        "entry_quality_rvol_floor": 0.4,
+                        "entry_quality_adx_soft_floor": 12.0,
+                        "entry_quality_breakout_atr_mult": 0.2,
+                    },
+                },
+                {
+                    "symbol": "IWM",
+                    "generated_at": "2026-12-01T15:30:00Z",
+                    "confidence": 0.6,
+                    "features": {
+                        "entry_quality_band": "strict",
+                        "entry_quality_reason": "high macro volatility",
+                        "entry_quality_min_confidence": 0.7,
+                        "entry_quality_rvol_floor": 0.8,
+                        "entry_quality_adx_soft_floor": 20.0,
+                        "entry_quality_breakout_atr_mult": 0.4,
+                    },
+                },
             ],
             "trades": [
                 # Matching engine win
@@ -690,19 +718,32 @@ class TestAgentEfficiencyService(unittest.TestCase):
         entry = summary["agent_scores"]["AdaptiveEntryAgent"]
 
         self.assertEqual(entry["status"], "HEALTHY")
+        self.assertEqual(entry["headline_metric_name"], "Opportunity Candidates")
+        self.assertEqual(entry["headline_metric_value"], "2")
+        self.assertEqual(entry["metrics"]["opportunity_candidate_count"], 2)
+        self.assertEqual(entry["metrics"]["opportunity_quality_bands"], {"relaxed": 1, "strict": 1})
+        self.assertEqual(entry["metrics"]["mean_opportunity_confidence"], 0.7)
+        self.assertEqual(
+            entry["metrics"]["latest_quality_thresholds"],
+            {
+                "min_confidence": 0.7,
+                "rvol_floor": 0.8,
+                "adx_soft_floor": 20.0,
+                "breakout_atr_mult": 0.4,
+            },
+        )
         self.assertEqual(entry["metrics"]["total_signals_evaluated"], 7)
         self.assertEqual(entry["metrics"]["rejected_candidates"], 5)
         self.assertEqual(entry["metrics"]["admitted_candidates"], 2)
         self.assertEqual(entry["metrics"]["selectivity_ratio"], round(5 / 7, 3))
-        self.assertEqual(entry["headline_metric_value"], "71.4%")
         self.assertEqual(entry["metrics"]["admitted_win_rate"], 0.5)
         blocks = entry["metrics"]["pre_queue_blocks"]
-        self.assertEqual(blocks["mtf_blocked"], 1)
+        self.assertEqual(blocks["legacy_mtf_blocked"], 1)
         self.assertEqual(blocks["insufficient_15min_data"], 1)
         self.assertEqual(blocks["portfolio_budget"], 1)
         self.assertEqual(blocks["net_displacement"], 1)
-        self.assertEqual(blocks["MinEdgeFilter"], 1)
-        self.assertEqual(blocks["entry_blocked_mtf_blocked"], 3)
+        self.assertEqual(blocks["legacy_min_edge_gate"], 1)
+        self.assertEqual(blocks["legacy_entry_blocked_mtf"], 3)
 
     def test_entry_agent_inline_outcomes_degraded_and_exec_fallback(self):
         """Verifies DEGRADED status on low inline admitted win rate and execution_metrics fallback."""

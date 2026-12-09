@@ -15,6 +15,7 @@ Aggregates telemetry from Firestore collections:
 - applied_changes
 - execution_metrics
 - entry_decisions
+- opportunity_candidates
 - trades
 - learning_candidates
 - audit_findings
@@ -900,8 +901,13 @@ class AgentEfficiencyService:
         if "displacement" in lowered:
             return "net_displacement"
         if "mtf" in lowered:
-            return "mtf_blocked"
+            # Retain attribution for archived entry_decisions only. The MTF
+            # veto no longer runs in the current strategy entry path.
+            return "legacy_mtf_blocked"
         filter_name = str(decision.get("filter_name") or "").strip()
+        if filter_name == "MinEdgeFilter":
+            # Retired opt-in gate; keep the historical label explicit.
+            return "legacy_min_edge_gate"
         return filter_name or "entry_blocked"
 
     @staticmethod
@@ -921,6 +927,9 @@ class AgentEfficiencyService:
                     and not isinstance(val, bool)
                     and val > 0
                 ):
+                    if key == "entry_blocked_mtf_blocked":
+                        # Historical counter name; current code no longer emits it.
+                        key = "legacy_entry_blocked_mtf"
                     blocks[key] = blocks.get(key, 0) + int(val)
         return blocks
 
@@ -976,12 +985,15 @@ class AgentEfficiencyService:
         trades: List[Dict[str, Any]],
         exec_metrics: List[Dict[str, Any]],
         actions: List[Dict[str, Any]],
+        opportunity_candidates: Optional[List[Dict[str, Any]]] = None,
     ) -> AgentScoreCard:
-        """Compute AdaptiveEntryAgent scorecard from entry_decisions, execution_metrics, and trades.
+        """Score current opportunity thresholds and retain archived funnel telemetry.
 
-        Falls back to legacy ``adaptive_action_log`` ``entry_*`` rows when
-        ``entry_decisions`` is empty so historical/mocked callers remain valid.
+        Current agent decisions are recorded in ``opportunity_candidates.features``.
+        Archived ``entry_decisions`` and ``adaptive_action_log`` rows remain
+        readable for historical dashboards; they are not current MTF-gate events.
         """
+        opportunity_candidates = opportunity_candidates or []
         rejected_candidates = 0
         admitted_candidates = 0
         admitted_wins = 0
@@ -989,6 +1001,41 @@ class AgentEfficiencyService:
         net_admitted_pnl = 0.0
         pre_queue_blocks: Dict[str, int] = {}
         exec_blocks = cls._extract_execution_entry_blocks(exec_metrics)
+        quality_bands: Dict[str, int] = {}
+        quality_reasons: Dict[str, int] = {}
+        candidate_confidences: List[float] = []
+        latest_quality_thresholds: Dict[str, Any] = {}
+        latest_quality_at: Optional[datetime] = None
+
+        for candidate in opportunity_candidates:
+            raw_features = candidate.get("features")
+            features = raw_features if isinstance(raw_features, dict) else {}
+            band = str(features.get("entry_quality_band") or "unreported")
+            reason = str(features.get("entry_quality_reason") or "unreported")
+            quality_bands[band] = quality_bands.get(band, 0) + 1
+            quality_reasons[reason] = quality_reasons.get(reason, 0) + 1
+            confidence = candidate.get("confidence")
+            if (
+                not isinstance(confidence, bool)
+                and isinstance(confidence, (int, float))
+                and math.isfinite(float(confidence))
+            ):
+                candidate_confidences.append(float(confidence))
+            candidate_at = cls._parse_iso_datetime(candidate.get("generated_at"))
+            if candidate_at is not None and (
+                latest_quality_at is None or candidate_at >= latest_quality_at
+            ):
+                latest_quality_at = candidate_at
+                latest_quality_thresholds = {
+                    key.replace("entry_quality_", "", 1): features.get(key)
+                    for key in (
+                        "entry_quality_min_confidence",
+                        "entry_quality_rvol_floor",
+                        "entry_quality_adx_soft_floor",
+                        "entry_quality_breakout_atr_mult",
+                    )
+                    if features.get(key) is not None
+                }
 
         if entry_decisions:
             allowed_symbols = set()
@@ -1052,6 +1099,10 @@ class AgentEfficiencyService:
                     raw_ctx = a.get("context")
                     ctx = raw_ctx if isinstance(raw_ctx, dict) else {}
                     sub = ctx.get("block_reason", a_type)
+                    if "mtf" in str(sub).lower():
+                        sub = "legacy_mtf_blocked"
+                    elif "minedge" in str(sub).lower():
+                        sub = "legacy_min_edge_gate"
                     pre_queue_blocks[sub] = pre_queue_blocks.get(sub, 0) + 1
                     if "block" in a_type or "reject" in a_type:
                         rejected_candidates += 1
@@ -1087,12 +1138,19 @@ class AgentEfficiencyService:
             )
             else "HEALTHY"
         )
+        has_opportunity_telemetry = bool(opportunity_candidates)
+        headline_name = "Opportunity Candidates" if has_opportunity_telemetry else "Legacy Filter Selectivity"
+        headline_value = (
+            str(len(opportunity_candidates))
+            if has_opportunity_telemetry
+            else f"{round(selectivity_ratio * 100, 1)}%"
+        )
 
         return AgentScoreCard(
             agent_name="AdaptiveEntryAgent",
             status=entry_status,
-            headline_metric_name="Filter Selectivity",
-            headline_metric_value=f"{round(selectivity_ratio * 100, 1)}%",
+            headline_metric_name=headline_name,
+            headline_metric_value=headline_value,
             metrics={
                 "selectivity_ratio": selectivity_ratio,
                 "admitted_win_rate": admitted_win_rate,
@@ -1100,8 +1158,21 @@ class AgentEfficiencyService:
                 "total_signals_evaluated": total_entry_signals,
                 "rejected_candidates": rejected_candidates,
                 "admitted_candidates": admitted_candidates,
+                "opportunity_candidate_count": len(opportunity_candidates),
+                "opportunity_quality_bands": quality_bands,
+                "opportunity_quality_reasons": quality_reasons,
+                "mean_opportunity_confidence": (
+                    round(sum(candidate_confidences) / len(candidate_confidences), 3)
+                    if candidate_confidences else None
+                ),
+                "latest_quality_thresholds": latest_quality_thresholds,
             },
-            summary="Screens pre-entry technical signals and rejects false breakouts."
+            summary=(
+                "Tunes Opportunity Engine entry-quality thresholds; portfolio risk and sizing "
+                "remain allocator-owned."
+                if has_opportunity_telemetry
+                else "Historical filter selectivity only; the MTF entry veto is retired."
+            )
         )
 
     @classmethod
@@ -1134,6 +1205,9 @@ class AgentEfficiencyService:
         applied_changes = self._fetch_collection_docs("applied_changes", limit=200, order_by_field="applied_at")
         exec_metrics = self._fetch_collection_docs("execution_metrics", limit=500, order_by_field="timestamp")
         entry_decisions = self._fetch_collection_docs("entry_decisions", limit=500, order_by_field="timestamp")
+        opportunity_candidates = self._fetch_collection_docs(
+            "opportunity_candidates", limit=500, order_by_field="generated_at"
+        )
         trades = self._fetch_collection_docs("trades", limit=500, order_by_field="timestamp")
         learning_cands = self._fetch_collection_docs("learning_candidates", limit=100, order_by_field="created_at")
         # Use the same population as /api/learning-candidates: suppressed auditor
@@ -1224,6 +1298,7 @@ class AgentEfficiencyService:
             trades=trades,
             exec_metrics=exec_metrics,
             actions=actions,
+            opportunity_candidates=opportunity_candidates,
         )
 
         # 4. Agent 3: AdaptivePnLAgent
