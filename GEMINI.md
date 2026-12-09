@@ -146,24 +146,24 @@ _Auto-updated 2026-12-09. Full graph: `tradingbot-tools/knowledge-graph/output/`
 ### Key Classes
 | Class | File | Role |
 |---|---|---|
-| `ActionRecord` | `adaptive_feedback_engine.py` | In-memory mirror of a single Firestore adaptive_action_log d |
-| `AdaptiveCoveredCallAgent` | `adaptive_covered_call_agent.py` | Adaptive Covered Call Agent. |
-| `AdaptiveCoveredCallConfig` | `config.py` | Legacy adaptive CC config container. |
-| `AdaptiveEntryAgent` | `adaptive_entry_agent.py` | Regime/volatility/macro adaptivity for the opportunity entry |
-| `AdaptiveEntryConfig` | `config.py` | Adaptive entry-quality tuning for the #528 Opportunity Engin |
-| `AdaptiveFeedbackEngine` | `adaptive_feedback_engine.py` | Records adaptive agent decisions, links outcomes on position |
-| `AdaptivePnLAgent` | `adaptive_pnl_agent.py` | Adaptive Profit Loss Agent. |
-| `AdaptivePnLConfig` | `config.py` | Configuration for Adaptive Profit Loss Agent. |
-| `AgentEfficiencyNotifier` | `services/agent_efficiency_notifier.py` | Handles formatting and webhook/email dispatch for agent effi |
-| `AgentEfficiencyService` | `services/agent_efficiency_service.py` | Core aggregator service for evaluating agent performance, al |
-| `AgentOrchestrator` | `agent_orchestrator.py` | Agent Orchestrator. |
+| `ActionRecord` | `adaptive_feedback_engine.py` | In-memory mirror of a single Firestore adaptive_action_log |
+| `AdaptiveCoveredCallAgent` | `adaptive_covered_call_agent.py` | Adaptive Covered Call |
+| `AdaptiveCoveredCallConfig` | `config.py` | Legacy adaptive CC config |
+| `AdaptiveEntryAgent` | `adaptive_entry_agent.py` | Regime/volatility/macro adaptivity for the opportunity |
+| `AdaptiveEntryConfig` | `config.py` | Adaptive entry-quality tuning for the #528 Opportunity |
+| `AdaptiveFeedbackEngine` | `adaptive_feedback_engine.py` | Records adaptive agent decisions, links outcomes on |
+| `AdaptivePnLAgent` | `adaptive_pnl_agent.py` | Adaptive Profit Loss |
+| `AdaptivePnLConfig` | `config.py` | Configuration for Adaptive Profit Loss |
+| `AgentEfficiencyNotifier` | `services/agent_efficiency_notifier.py` | Handles formatting and webhook/email dispatch for agent |
+| `AgentEfficiencyService` | `services/agent_efficiency_service.py` | Core aggregator service for evaluating agent performance, |
+| `AgentOrchestrator` | `agent_orchestrator.py` | Agent |
 | `AgentScoreCard` | `services/agent_efficiency_service.py` |  |
-| `AlertRateLimiter` | `services/alert_rate_limiter.py` | Thread-safe rate limiter enforcing cooldowns, backoff, and h |
-| `AllocationContext` | `opportunity_allocator.py` | Point-in-time portfolio state supplied by the live strategy  |
-| `AllocationDecision` | `opportunity_allocator.py` | The allocator's verdict. Contains no execution instruction. |
+| `AlertRateLimiter` | `services/alert_rate_limiter.py` | Thread-safe rate limiter enforcing cooldowns, backoff, and |
+| `AllocationContext` | `opportunity_allocator.py` | Point-in-time portfolio state supplied by the live strategy |
+| `AllocationDecision` | `opportunity_allocator.py` | The allocator's verdict. Contains no execution |
 
 ### Trade Entry Lifecycle
-SMACrossoverTrader detects SMA5/SMA20 crossover on 1-hour bar → EntryFilterChain validates: RegimeFilter, MultiTimeframeFilter, volatility guards → UnifiedEntryHandler.execute_entry() → ExecutionManager.execute() → BasePaperTrader.on_entry_fill()
+SMACrossoverTrader detects SMA5/SMA20 crossover on 1-hour bar → EntryFilterChain validates: RegimeFilter (+ optional tick confirmation); Opportunity Engine runs shadow-side → UnifiedEntryHandler.execute_entry() → ExecutionManager.execute() → BasePaperTrader.on_entry_fill()
 
 ### Trade Exit Lifecycle
 UnifiedExitHandler monitors per price tick: ATR profit target (2.0x ATR), trailing stop (0.5x ATR from peak), hard stop (-5%) → Exit condition met → ExecutionManager.execute() → BasePaperTrader.on_exit_fill() → DashboardClient.log_trade()
