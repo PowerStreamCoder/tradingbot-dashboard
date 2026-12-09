@@ -465,6 +465,52 @@ class TestAgentEfficiencyService(unittest.TestCase):
         bot_zero = svc_zero.get_bot_efficiency("NVDA")
         self.assertEqual(bot_zero["parameter_states"]["break_even_lock_r_multiple"]["drift_pct"], 0.0)
 
+    def test_auditor_pass_rate_uses_registered_check_count(self):
+        """TradeLogAuditor pass rate must use the 25-check registry denominator.
+
+        Regression: the denominator was hardcoded /14.0 from when the auditor
+        registry had 14 checks (registry v1.1.0 now registers 25), overstating
+        degradation for any given critical/high finding count.
+        """
+        from services.agent_efficiency_service import REGISTERED_AUDITOR_CHECKS
+
+        self.assertEqual(REGISTERED_AUDITOR_CHECKS, 25)
+        db_data = {
+            "audit_findings": [
+                {"finding_id": f"f{i}", "severity": "HIGH"} for i in range(5)
+            ],
+        }
+        service = AgentEfficiencyService(db=_FakeDb(db_data))
+        auditor = service.get_summary()["agent_scores"]["TradeLogAuditor"]
+        self.assertEqual(auditor["headline_metric_name"], "25-Check Pass Rate")
+        self.assertEqual(auditor["metrics"]["registered_checks"], 25)
+        self.assertEqual(auditor["metrics"]["critical_findings"], 5)
+        # 1 - 5/25 = 0.8 (the old /14 denominator would give 0.64)
+        self.assertEqual(auditor["metrics"]["pass_rate"], 0.8)
+        self.assertEqual(auditor["status"], "DEGRADED")
+
+    def test_registered_auditor_checks_matches_sibling_registry(self):
+        """Pin REGISTERED_AUDITOR_CHECKS to the tools registry when present.
+
+        Skips cleanly when the sibling tradingbot-tools checkout is absent
+        (e.g. dashboard-only CI), so this never breaks isolated checkouts.
+        """
+        import json
+        from pathlib import Path
+
+        from services.agent_efficiency_service import REGISTERED_AUDITOR_CHECKS
+
+        sibling = (
+            Path(__file__).resolve().parents[2]
+            / "tradingbot-tools" / "auditor" / "check_registry.json"
+        )
+        if not sibling.exists():
+            self.skipTest("sibling tradingbot-tools registry not present")
+        registry = json.loads(sibling.read_text(encoding="utf-8"))
+        checks = registry["checks"]
+        enabled = sum(1 for c in checks.values() if c.get("enabled", True)) if isinstance(checks, dict) else len(checks)
+        self.assertEqual(REGISTERED_AUDITOR_CHECKS, enabled)
+
     def test_cache_lru_eviction(self):
         """Verifies LRU capacity clamping and expired entry eviction."""
         svc = AgentEfficiencyService(db=_FakeDb(), cache_ttl=1.0, max_cache_entries=16)
