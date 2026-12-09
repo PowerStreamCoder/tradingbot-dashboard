@@ -610,6 +610,7 @@ def test_load_bot_parameters_falls_back_to_firestore(tmp_path):
 
 def test_load_bot_parameters_firestore_cache_stays_outside_repo(tmp_path):
     """Firestore-fetched bot params cache under temp dir, never inside config/bots/."""
+    import main as main_module
     from main import load_bot_parameters, _bot_params_cache
 
     with _bot_params_cache["lock"]:
@@ -631,9 +632,20 @@ def test_load_bot_parameters_firestore_cache_stays_outside_repo(tmp_path):
         os.path.dirname(__file__), "..", "config", "bots", "insw.json"
     )
     assert not os.path.exists(repo_insw)
+    canonical_insw = os.path.join(
+        os.path.dirname(main_module.__file__), "..", "tradingbot-config",
+        "bots", "insw.json",
+    )
+    real_exists = os.path.exists
+
+    def exists_without_repository_configs(path):
+        if os.fspath(path) in {repo_insw, canonical_insw}:
+            return False
+        return real_exists(path)
 
     try:
         with patch("tempfile.gettempdir", return_value=str(tmp_path)), \
+             patch("main.os.path.exists", side_effect=exists_without_repository_configs), \
              patch.object(dashboard_data, "db", mock_db):
             params = load_bot_parameters("INSW")
             assert params == {"symbol": "INSW", "capital": {"capital_per_bucket_long": 5000.0}}
