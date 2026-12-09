@@ -162,7 +162,7 @@ _Auto-updated 2026-12-09. Full graph: `tradingbot-tools/knowledge-graph/output/`
 | `AllocationDecision` | `opportunity_allocator.py` | The allocator's verdict. Contains no execution instruction. |
 
 ### Trade Entry Lifecycle
-SMACrossoverTrader detects SMA5/SMA20 crossover on 1-hour bar → EntryFilterChain validates: RegimeFilter, MultiTimeframeFilter, volatility guards → UnifiedEntryHandler.execute_entry() → ExecutionManager.execute() → BasePaperTrader.on_entry_fill()
+SMACrossoverTrader detects SMA5/SMA20 crossover on 1-hour bar → EntryFilterChain validates: RegimeFilter, RVolFloorFilter (15-min closes feed Opportunity features only) → UnifiedEntryHandler.execute_entry() → ExecutionManager.execute() → BasePaperTrader.on_entry_fill()
 
 ### Trade Exit Lifecycle
 UnifiedExitHandler monitors per price tick: ATR profit target (2.0x ATR), trailing stop (0.5x ATR from peak), hard stop (-5%) → Exit condition met → ExecutionManager.execute() → BasePaperTrader.on_exit_fill() → DashboardClient.log_trade()

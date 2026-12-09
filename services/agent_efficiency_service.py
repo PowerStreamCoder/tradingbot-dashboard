@@ -39,6 +39,12 @@ from typing import Dict, List, Optional, Any, Union, Tuple
 
 from pydantic import BaseModel, Field
 
+# Registered Trade Log Auditor checks (tradingbot-tools/auditor/check_registry.json
+# v1.1.0: 11 INTEGRITY + 9 ANOMALY + 4 TRADE_LOGIC + 1 GOOD_PRACTICE). The
+# TradeLogAuditor pass-rate denominator MUST track the registry — a unit test
+# pins this constant against the sibling registry when that checkout is present.
+REGISTERED_AUDITOR_CHECKS = 25
+
 logger = logging.getLogger(__name__)
 
 # Constants
@@ -1488,22 +1494,24 @@ class AgentEfficiencyService:
         )
 
         # 8. Agent 7: TradeLogAuditor
-        # 14-check pass rate, anomaly severity
+        # Pass rate over the registered check set (registry v1.1.0 = 25 checks),
+        # anomaly severity. (Was hardcoded /14.0 when the registry had 14 checks.)
         total_findings = len(audit_findings)
         critical_anomalies = sum(1 for f in audit_findings if f.get("severity") in ("CRITICAL", "HIGH"))
-        auditor_pass_rate = round(max(0.0, 1.0 - (critical_anomalies / 14.0)), 2)
+        auditor_pass_rate = round(max(0.0, 1.0 - (critical_anomalies / float(REGISTERED_AUDITOR_CHECKS))), 2)
 
         auditor_score = AgentScoreCard(
             agent_name="TradeLogAuditor",
             status="HEALTHY" if critical_anomalies == 0 else "DEGRADED",
-            headline_metric_name="14-Check Pass Rate",
+            headline_metric_name=f"{REGISTERED_AUDITOR_CHECKS}-Check Pass Rate",
             headline_metric_value=f"{round(auditor_pass_rate * 100, 1)}%",
             metrics={
                 "pass_rate": auditor_pass_rate,
+                "registered_checks": REGISTERED_AUDITOR_CHECKS,
                 "total_findings": total_findings,
                 "critical_findings": critical_anomalies,
             },
-            summary="Reconciles broker fills with internal logs across 14 deterministic integrity checks."
+            summary=f"Reconciles broker fills with internal logs across {REGISTERED_AUDITOR_CHECKS} registered deterministic checks."
         )
 
         # Alerts count
