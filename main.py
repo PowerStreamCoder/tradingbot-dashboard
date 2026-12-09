@@ -32,6 +32,7 @@ import time
 import hmac
 import hashlib
 import tempfile
+import uuid
 
 try:
     from dotenv import load_dotenv
@@ -76,7 +77,6 @@ from services.performance_engine import (
 )
 from services.agent_efficiency_service import (
     AgentEfficiencyService,
-    FleetEfficiencySummary,
 )
 from services.agent_efficiency_notifier import AgentEfficiencyNotifier
 
@@ -988,58 +988,6 @@ TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # Data Models
-class BucketData(BaseModel):
-    """Bucket status data model for active trading positions."""
-    # Original fields (v1.0)
-    referencePriceBefore: Optional[float] = None
-    entryPrice: Optional[float] = None
-    referencePriceAfter: Optional[float] = None
-
-    # Position basics (v3.1.3)
-    side: Optional[str] = None  # "long" or "short"
-    quantity: Optional[float] = None  # Number of shares
-    entryTime: Optional[str] = None  # ISO timestamp
-    currentPrice: Optional[float] = None  # Live price
-
-    # P&L tracking (v3.1.3)
-    unrealizedPnL: Optional[float] = None  # Live P&L in dollars
-    unrealizedPnLPct: Optional[float] = None  # Live P&L as percentage
-
-    # Exit targets (v3.1.3)
-    profitTargetPrice: Optional[float] = None
-    stopLossPrice: Optional[float] = None
-    trailingStopPrice: Optional[float] = None
-
-    # Market context (v3.1.3)
-    regime: Optional[str] = None  # "trending", "sideways", etc.
-
-    # Covered call info (v3.1.3)
-    optionSold: Optional[bool] = None
-    optionStrike: Optional[float] = None
-    optionExpiration: Optional[str] = None  # ISO timestamp
-    optionPremium: Optional[float] = None  # Premium collected
-
-    # Covered call monitoring (v3.1.4)
-    optionDaysToExpiry: Optional[int] = None  # Days remaining
-    optionBuybackThreshold: Optional[float] = None  # Price threshold
-    optionApproachingStrike: Optional[bool] = None  # Alert flag
-
-class RegimeData(BaseModel):
-    """
-    Market regime information for adaptive trading.
-
-    Sent by bots using adaptive configuration to display volatility-based
-    parameter adjustments on the dashboard.
-
-    Attributes:
-        regime: Market condition ("trending", "sideways", "low_volatility")
-        volatility: Standard deviation of returns (e.g., 0.004 = 0.4%)
-        confidence: Classification confidence score (0.0 to 1.0)
-    """
-    regime: Optional[str] = None
-    volatility: Optional[float] = None
-    confidence: Optional[float] = None
-
 class Trade(BaseModel):
     """Trade record model with bot identification and metadata."""
     referencePriceBefore: float
@@ -2542,17 +2490,6 @@ async def export_trade_history(start_month: str, end_month: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}")
 
-@app.get("/api/pnl-statement")
-async def get_pnl_statement():
-    """
-    DEPRECATED: Dashboard calculates P&L client-side from trade data (v1.2.0+).
-    This endpoint is kept for backward compatibility only and is not used by the frontend.
-
-    Frontend calls /api/trade-history and calculates P&L locally for instant
-    date selector updates without server round-trips.
-    """
-    return dashboard_data.calculate_pnl()
-
 # Update endpoints (for future integration with real trading bots)
 
 @app.post("/api/bot-overview/update")
@@ -3911,6 +3848,112 @@ async def get_learning_candidates(status: Optional[str] = None,
         raise HTTPException(status_code=500, detail=f"Failed to fetch learning candidates: {str(e)}")
 
 
+# Phase 9 field-ownership policy, mirrored from tradingbot-bots
+# ``trading/correction_policy.owner_for`` (the bot re-derives the owner at
+# apply time, so this tagging only needs to match for evidence/escalation).
+_LEARNING_DERIVED_CONFIG_KEYS = frozenset({
+    "use_sma_slope_exit", "trend_capture_residence", "exit_on_regime_flip_to_bear",
+    "max_hold_hours", "threshold_coordination.max_hold_hours",
+    "exit_logic.use_sma_slope_exit", "exit_logic.trend_capture_residence",
+    "use_option_midpoint_unwinds", "option_midpoint_timeout_sec",
+})
+_LEARNING_DECODER_FIELDS = frozenset({
+    "stop_loss_threshold", "use_atr_targets", "use_covered_calls",
+    "threshold_coordination.take_profit_without_call_atr",
+    "threshold_coordination.overnight_gap_action",
+    "threshold_coordination.enable_opportunity_exit",
+})
+_LEARNING_ARCHETYPE_FIELDS = frozenset({"stop_loss_atr_mult"})
+
+
+def _learning_field_owner(field: str) -> str:
+    """Mirror of bots ``correction_policy.owner_for`` for ledger evidence."""
+    if not isinstance(field, str) or not field.strip():
+        return "learning"
+    f = field.strip()
+    if f in _LEARNING_DERIVED_CONFIG_KEYS:
+        return "decoder"
+    if f == "adaptive_pnl" or f.startswith("adaptive_pnl."):
+        return "adaptive"
+    if f in _LEARNING_DECODER_FIELDS or f.startswith("threshold_coordination."):
+        return "decoder"
+    if f in _LEARNING_ARCHETYPE_FIELDS or f.startswith("archetype."):
+        return "archetype"
+    return "learning"
+
+
+def _emit_learning_approval_ledger(db, finding_id: str, candidate, user_notes: str) -> int:
+    """Phase 9 M5 (tools#189 review): on human approval, write one
+    ``applied_changes`` ledger record per proposed config field so the running
+    bot's governance refresh picks the approval up and auto-applies
+    learning-owned fields. Mirrors bots ``LearningEngine._emit_approval_ledger_records``
+    (which only runs in-process in the bot) — the dashboard is the only UI that
+    approves findings, so it must emit here. Best-effort: ledger failures are
+    logged and never fail the approval itself. Returns records emitted."""
+    try:
+        if not isinstance(candidate, dict):
+            return 0
+        changes = candidate.get("config_changes") or {}
+        if not isinstance(changes, dict) or not changes:
+            return 0
+        symbol = candidate.get("symbol") or ""
+        candidate_evidence = candidate.get("evidence") or {}
+        if not isinstance(candidate_evidence, dict):
+            candidate_evidence = {}
+        origin_finding = (
+            candidate_evidence.get("dedup_key")
+            or candidate_evidence.get("origin_finding")
+            or finding_id
+        )
+        config_fingerprint = candidate.get("config_fingerprint", "") or ""
+
+        def _short_hash(seed: str) -> str:
+            return hashlib.sha256(str(seed).encode("utf-8")).hexdigest()[:8]
+
+        emitted = 0
+        for field, new_value in changes.items():
+            owner = _learning_field_owner(field)
+            doc_id = (
+                f"learning_{_short_hash(field)}_{_short_hash(config_fingerprint)}"
+                f"_{uuid.uuid4().hex[:8]}"
+            )
+            payload = {
+                "doc_id": doc_id,
+                "engine": "learning",
+                "symbol": symbol,
+                "field": field,
+                "old_value": None,  # resolved by the bot at apply time
+                "new_value": new_value,
+                "reason": f"learning candidate {finding_id} approved by human",
+                "evidence": {
+                    "finding_id": finding_id,
+                    "origin_finding": origin_finding,
+                    "dedup_key": origin_finding,
+                    "origin_check": candidate_evidence.get("check_id", ""),
+                    "title": candidate.get("title", ""),
+                    "user_notes": user_notes,
+                    "owner": owner,
+                },
+                "config_fingerprint": config_fingerprint,
+                "owner": owner,
+                "status": "approved",
+                "decision": "",
+                "attempts": 1,
+                "applied_at": datetime.now(timezone.utc).isoformat(),
+            }
+            db.collection("applied_changes").document(doc_id).set(payload)
+            emitted += 1
+        if emitted:
+            logger.info(
+                "[LEARNING] Emitted %s ledger record(s) for approved finding %s",
+                emitted, finding_id,
+            )
+        return emitted
+    except Exception as e:  # best-effort, mirrors bots ledger contract
+        logger.warning("[LEARNING] Failed to emit approval ledger for %s: %s", finding_id, e)
+        return 0
+
+
 class LearningDecision(BaseModel):
     """Request model for learning candidate decision."""
     finding_id: str
@@ -3974,17 +4017,21 @@ async def handle_learning_decision(decision: LearningDecision):
 
         doc_ref.update(update_data)
 
-        # If approved, you would trigger strategy update here
-        # For now, just log it
+        # Phase 9 M5: approval must emit applied_changes ledger records or the
+        # bot's governance refresh never sees it (tools#189 review). Best-effort
+        # — _emit_learning_approval_ledger never raises into the decision.
+        ledger_records_emitted = 0
         if decision.decision == "approved":
-            # TODO: Implement strategy update logic
-            # This would update bot config files and trigger redeployment
-            pass
+            candidate_data = doc.to_dict()
+            ledger_records_emitted = _emit_learning_approval_ledger(
+                db, finding_id, candidate_data, notes
+            )
 
         return {
             "status": "success",
             "message": f"Finding {decision.decision} successfully",
-            "finding_id": decision.finding_id
+            "finding_id": decision.finding_id,
+            "ledger_records_emitted": ledger_records_emitted,
         }
 
     except HTTPException:

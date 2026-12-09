@@ -18,12 +18,10 @@ Author: Trading Bot Core Team / AI Pair Programmer
 Created: October 4, 2026
 """
 
-import os
-import sys
 import logging
 import statistics
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 

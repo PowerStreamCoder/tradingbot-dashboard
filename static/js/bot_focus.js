@@ -1303,11 +1303,6 @@ function fmtParamPill(bool, trueText = 'ENABLED', falseText = 'DISABLED') {
     return `<span class="param-pill ${isTrue ? 'enabled' : 'disabled'}">${isTrue ? trueText : falseText}</span>`;
 }
 
-function fmtParamTags(arr) {
-    if (!Array.isArray(arr) || arr.length === 0) return '--';
-    return `<div class="param-pills-wrap">${arr.map(t => `<span class="param-pill tag">${t}</span>`).join('')}</div>`;
-}
-
 /**
  * Render bot parameter domain cards
  * @param {Object} params - The parsed bot parameters JSON
@@ -3270,13 +3265,6 @@ function pollPositionCommandStatus(botId, symbol, startTime) {
     }, 1500);
 }
 
-/**
- * Check for command result from bot (legacy fallback)
- */
-async function checkCommandResult() {
-    // Handled by pollPositionCommandStatus
-}
-
 // Chart State
 let activeBarRange = 100;
 let allIndicatorsVisible = true;
@@ -3731,14 +3719,6 @@ function updateChartInfoDebounced(lastPrice, sessionChange, sessionChangeClass) 
         sessionChangeEl.style.display = 'block';
         sessionChangeEl.style.visibility = 'visible';
     }
-}
-
-/**
- * Update positions table (called every 5 seconds)
- * No debouncing - relies on accurate change detection to prevent flicker
- */
-function updatePositionsTableDebounced(botData) {
-    updatePositionsTable(botData);
 }
 
 /**
@@ -4741,64 +4721,6 @@ function generateSyntheticBars(currentPrice, count) {
     }
 
     return bars;
-}
-
-/**
- * Calculate Sharpe Ratio (simplified - assumes daily returns)
- */
-function calculateSharpeRatio(trades) {
-    if (!trades || trades.length < 2) return null;
-
-    // Calculate returns
-    const returns = trades.map(t => (t.stock_pnl !== undefined ? (t.stock_pnl + (t.option_pnl || 0)) : (t.profitLoss || 0)));
-
-    // Calculate average return
-    const avgReturn = returns.reduce((sum, r) => sum + r, 0) / returns.length;
-
-    // Calculate standard deviation
-    const variance = returns.reduce((sum, r) => sum + Math.pow(r - avgReturn, 2), 0) / returns.length;
-    const stdDev = Math.sqrt(variance);
-
-    if (stdDev === 0) return null;
-
-    // Sharpe ratio (simplified, without risk-free rate)
-    return avgReturn / stdDev;
-}
-
-/**
- * Calculate Max Drawdown
- */
-function calculateMaxDrawdown(trades) {
-    if (!trades || trades.length === 0) return null;
-
-    // Sort trades by timestamp
-    const sortedTrades = [...trades].sort((a, b) => {
-        return new Date(a.timestamp) - new Date(b.timestamp);
-    });
-
-    // Calculate cumulative P&L
-    let cumulativePnL = 0;
-    let peak = 0;
-    let maxDrawdown = 0;
-
-    sortedTrades.forEach(trade => {
-        cumulativePnL += (trade.stock_pnl !== undefined ? (trade.stock_pnl + (trade.option_pnl || 0)) : (trade.profitLoss || 0));
-
-        // Update peak if we've reached a new high
-        if (cumulativePnL > peak) {
-            peak = cumulativePnL;
-        }
-
-        // Calculate drawdown from peak
-        const drawdown = cumulativePnL - peak;
-
-        // Update max drawdown if this is worse
-        if (drawdown < maxDrawdown) {
-            maxDrawdown = drawdown;
-        }
-    });
-
-    return maxDrawdown;
 }
 
 let currentTradeHistoryFilter = 'all';

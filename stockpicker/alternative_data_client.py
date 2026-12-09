@@ -8,11 +8,9 @@ Fetches quantitative catalyst data from free public government endpoints:
 4. Optional QuiverQuant API wrapper (enabled only if QUIVER_API_KEY is configured)
 """
 
-import json
 import logging
 import math
 import os
-import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 import requests

@@ -38,7 +38,6 @@ from main import (
     bot_focus,
     pnl_reporting,
     health_check,
-    get_pnl_statement,
     _stock_picks_cache,
     _trade_history_cache,
 )
@@ -692,10 +691,12 @@ def test_main_remaining_branches(auth_client):
         res_exp = client.get("/api/trade-history/export?start_month=2026-10&end_month=2026-10")
         assert res_exp.status_code == 200
 
-    # Line 1734: Direct call to deprecated get_pnl_statement()
-    with patch.object(dashboard_data, "calculate_pnl", return_value={"pnl": 0.0}):
-        res_dep = asyncio.run(get_pnl_statement())
-        assert res_dep == {"pnl": 0.0}
+    # tools#189: the shadowed deprecated get_pnl_statement() stub (former
+    # main.py:2546) is deleted; the name now binds the real
+    # GET /api/pnl-statement handler registered first. Assert no duplicate
+    # route remains instead of calling the stub directly.
+    pnl_routes = [r for r in app.routes if getattr(r, "path", None) == "/api/pnl-statement"]
+    assert len(pnl_routes) == 1
 
     # Direct call to the surviving (rate-limited) health_check(). The old
     # duplicate route exposed an argument-free function; the limiter needs a

@@ -6,11 +6,9 @@ QR code to add the Trading Dashboard to Google Authenticator on iOS / Android.
 """
 
 import argparse
-import os
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 # Repo root
