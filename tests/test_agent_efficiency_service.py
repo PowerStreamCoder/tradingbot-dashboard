@@ -269,6 +269,77 @@ class TestAgentEfficiencyService(unittest.TestCase):
         cached_summary = service.get_summary()
         self.assertEqual(summary["timestamp"], cached_summary["timestamp"])
 
+    def test_ml_exit_status_aggregation_stub_and_approved(self):
+        """#646: fleet ML status/policy aggregate from bot_overview docs."""
+        stub_docs = [
+            {
+                "symbol": "NVDA",
+                "regime_status": "BULL",
+                "strategy_intent": "TREND_MOMENTUM_GROWTH",
+                "ml_exit_arbitration_enabled": True,
+                "ml_arbitration_invocations": 0,
+                "ml_exit_arbitration_resolved_policy": "parity",
+                "ml_exit_model_status": "stub",
+                "ml_exit_model_trained_at": 0.0,
+                "ml_exit_model_sample_count": 0,
+                "ml_exit_model_profit_head_count": 0,
+                "ml_exit_model_validation_approved": False,
+            },
+            {
+                "symbol": "IWM",
+                "regime_status": "NEUTRAL",
+                "strategy_intent": "NEUTRAL_RANGE_HARVEST",
+                "ml_exit_arbitration_enabled": True,
+                "ml_arbitration_invocations": 0,
+                "ml_exit_arbitration_resolved_policy": "parity",
+                "ml_exit_model_status": "stub",
+                "ml_exit_model_trained_at": 0.0,
+                "ml_exit_model_sample_count": 0,
+                "ml_exit_model_profit_head_count": 0,
+                "ml_exit_model_validation_approved": False,
+            },
+        ]
+        service = AgentEfficiencyService(db=_FakeDb({"bot_overview": stub_docs}))
+        metrics = service.get_summary()["agent_scores"]["AgentOrchestrator"]["metrics"]
+        self.assertEqual(metrics["ml_exit_model_status"], "stub")
+        self.assertEqual(metrics["ml_exit_arbitration_resolved_policy"], "parity")
+        self.assertTrue(metrics["ml_exit_arbitration_enabled"])  # flag on, model dormant
+        self.assertEqual(metrics["ml_exit_model_sample_count"], 0)
+
+        approved_docs = [
+            dict(
+                stub_docs[0],
+                ml_exit_arbitration_resolved_policy="ml_weighted",
+                ml_exit_model_status="approved",
+                ml_exit_model_trained_at=1_800_000_000.0,
+                ml_exit_model_sample_count=420,
+                ml_exit_model_profit_head_count=4,
+                ml_exit_model_validation_approved=True,
+            ),
+            stub_docs[1],
+        ]
+        service = AgentEfficiencyService(db=_FakeDb({"bot_overview": approved_docs}))
+        metrics = service.get_summary()["agent_scores"]["AgentOrchestrator"]["metrics"]
+        self.assertEqual(metrics["ml_exit_model_status"], "approved")
+        self.assertEqual(metrics["ml_exit_arbitration_resolved_policy"], "ml_weighted")
+        self.assertEqual(metrics["ml_exit_model_sample_count"], 420)
+        self.assertEqual(metrics["ml_exit_model_profit_head_count"], 4)
+        self.assertEqual(metrics["ml_exit_model_trained_at"], 1_800_000_000.0)
+        self.assertTrue(metrics["ml_exit_model_validation_approved"])
+
+    def test_ml_exit_status_label_js(self):
+        """#646: scorecard JS shows Parity (stub), never bare Enabled for a stub."""
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = Path(__file__).parent / "js" / "test_ml_exit_status_label.js"
+        result = subprocess.run([node, str(script)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_get_bot_efficiency(self):
         db_data = {
             "adaptive_action_log": [

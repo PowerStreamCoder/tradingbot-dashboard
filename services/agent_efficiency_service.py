@@ -1264,6 +1264,35 @@ class AgentEfficiencyService:
 
         orchestrator_match_rate = round(intent_matches / total_regime_checks, 3) if total_regime_checks else 1.0
 
+        # #646: fleet ML-exit status. The bundled model is fleet-identical, so
+        # sample_count/trained_at aggregate by max; resolved policy prefers
+        # the strongest non-parity policy any bot resolved to; model status
+        # is "approved" if any bot reports it, else the most common status.
+        _policy_rank = {"parity": 0, "ml_shadow": 1, "ml_advisory": 2, "ml_weighted": 3}
+        _resolved_policy = "parity"
+        for _b in overview_docs:
+            _p = str(_b.get("ml_exit_arbitration_resolved_policy") or "parity")
+            if _policy_rank.get(_p, 0) > _policy_rank.get(_resolved_policy, 0):
+                _resolved_policy = _p
+        _statuses = [
+            str(_b.get("ml_exit_model_status"))
+            for _b in overview_docs
+            if _b.get("ml_exit_model_status")
+        ]
+        if "approved" in _statuses:
+            _model_status = "approved"
+        elif _statuses:
+            _model_status = sorted(
+                _statuses, key=lambda s: (-_statuses.count(s), s)
+            )[0]
+        else:
+            _model_status = None
+        _trained_candidates = [
+            float(_b.get("ml_exit_model_trained_at"))
+            for _b in overview_docs
+            if isinstance(_b.get("ml_exit_model_trained_at"), (int, float))
+        ]
+
         orchestrator_score = AgentScoreCard(
             agent_name="AgentOrchestrator",
             status="HEALTHY" if orchestrator_match_rate >= 0.8 else "DEGRADED",
@@ -1281,6 +1310,24 @@ class AgentEfficiencyService:
                 ),
                 "ml_critical_bypass_count": sum(
                     (b.get("ml_critical_bypass_count") or 0) for b in overview_docs
+                ),
+                "ml_exit_arbitration_resolved_policy": _resolved_policy,
+                "ml_exit_model_status": _model_status,
+                "ml_exit_model_trained_at": max(_trained_candidates) if _trained_candidates else None,
+                "ml_exit_model_sample_count": max(
+                    [
+                        int(_b.get("ml_exit_model_sample_count") or 0)
+                        for _b in overview_docs
+                    ] + [0]
+                ),
+                "ml_exit_model_profit_head_count": max(
+                    [
+                        int(_b.get("ml_exit_model_profit_head_count") or 0)
+                        for _b in overview_docs
+                    ] + [0]
+                ),
+                "ml_exit_model_validation_approved": any(
+                    b.get("ml_exit_model_validation_approved", False) for b in overview_docs
                 ),
             },
             summary="Arbitrates high-level regime posture and resolves exit conflicts. "

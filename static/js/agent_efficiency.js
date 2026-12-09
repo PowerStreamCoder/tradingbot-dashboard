@@ -266,11 +266,23 @@ function formatPct(ratio) {
 function getAgentSubmetrics(agentName, metrics) {
     const m = metrics || {};
     switch (agentName) {
-        case "AgentOrchestrator":
+        case "AgentOrchestrator": {
+            // #646: never show a bare "Enabled" for a dormant stub — surface
+            // the resolved policy and why (Parity (stub|stale|...)).
+            const mlStatus = m.ml_exit_model_status;
+            let mlValue;
+            if (mlStatus === "approved") {
+                mlValue = m.ml_exit_arbitration_resolved_policy || "ml_weighted";
+            } else if (mlStatus) {
+                mlValue = `Parity (${mlStatus})`;
+            } else {
+                mlValue = m.ml_exit_arbitration_enabled ? "Enabled" : "Static";
+            }
             return [
-                { label: "ML Arbitration", value: m.ml_exit_arbitration_enabled ? "Enabled" : "Static" },
+                { label: "ML Arbitration", value: mlValue },
                 { label: "ML Invocations", value: String(m.ml_arbitration_invocations ?? 0) }
             ];
+        }
         case "AdaptiveEntryAgent":
             return [
                 { label: "Signals Eval", value: String(m.total_signals_evaluated ?? 0) },
