@@ -489,6 +489,31 @@ class TestAgentEfficiencyService(unittest.TestCase):
         self.assertEqual(auditor["metrics"]["pass_rate"], 0.8)
         self.assertEqual(auditor["status"], "DEGRADED")
 
+    def test_active_symbols_cover_enabled_fleet(self):
+        """ACTIVE_SYMBOLS must cover every enabled bot in the canonical registry.
+
+        Regression (Dec 2026): INSW (client_id 9) was enabled in
+        tradingbot-config/bots.json but missing here, so the agent-efficiency
+        bot dropdown (fed by summary.active_bots) never offered it.
+        """
+        from services.agent_efficiency_service import ACTIVE_SYMBOLS
+
+        self.assertIn("INSW", ACTIVE_SYMBOLS)
+        self.assertEqual(len(ACTIVE_SYMBOLS), len(set(ACTIVE_SYMBOLS)))
+
+        import json
+        from pathlib import Path
+
+        registry = (
+            Path(__file__).resolve().parents[2]
+            / "tradingbot-config" / "bots.json"
+        )
+        if not registry.exists():
+            self.skipTest("sibling tradingbot-config registry not present")
+        bots = json.loads(registry.read_text(encoding="utf-8"))["bots"]
+        enabled = {b["symbol"] for b in bots if b.get("enabled")}
+        self.assertLessEqual(enabled, set(ACTIVE_SYMBOLS))
+
     def test_registered_auditor_checks_matches_sibling_registry(self):
         """Pin REGISTERED_AUDITOR_CHECKS to the tools registry when present.
 

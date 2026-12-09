@@ -63,7 +63,7 @@ GOVERNANCE_ALERT_MIN_ACTIONS = 5
 # random synthetic UUIDs that can never be matched on position close.
 _LEGACY_TIMESTAMPED_DOC_ID_RE = re.compile(r"^[A-Za-z0-9._-]+_\d{8}_\d{6}_")
 
-ACTIVE_SYMBOLS = ["NVDA", "IWM", "MSFT", "CAT", "QQQ", "AFRM"]
+ACTIVE_SYMBOLS = ["NVDA", "IWM", "MSFT", "CAT", "QQQ", "AFRM", "INSW"]
 
 HARD_SAFETY_CLAMPS = {
     "break_even_lock_r_multiple": (0.5, 2.0),
