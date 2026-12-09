@@ -119,16 +119,6 @@ class AgentScoreCard(BaseModel):
     summary: str = ""
 
 
-class FleetEfficiencySummary(BaseModel):
-    timestamp: str
-    active_bots: List[str]
-    fleet_health: str = "HEALTHY"
-    aggregate_alpha: Dict[str, Any] = Field(default_factory=dict)
-    agent_scores: Dict[str, AgentScoreCard] = Field(default_factory=dict)
-    sla_metrics: Dict[str, LatencyStats] = Field(default_factory=dict)
-    active_alerts_count: int = 0
-
-
 # ---------------------------------------------------------------------------
 # Core Service
 # ---------------------------------------------------------------------------

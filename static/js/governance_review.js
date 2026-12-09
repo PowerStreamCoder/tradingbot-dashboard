@@ -24,12 +24,6 @@ function chip(status, label) {
     return `<span class="chip chip-${cls}">${label}</span>`;
 }
 
-function fmtVal(v) {
-    if (v === null || v === undefined || v === '') return '—';
-    if (typeof v === 'object') return `<pre>${JSON.stringify(v).slice(0, 120)}</pre>`;
-    return String(v).length > 90 ? String(v).slice(0, 90) + '…' : String(v);
-}
-
 async function fetchJSON(url) {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);

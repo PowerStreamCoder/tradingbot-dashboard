@@ -47,7 +47,6 @@ from services.pnl_statement_engine import (
     calculate_sharpe_and_sortino,
     calculate_max_drawdown,
     extract_bot_overview_metrics,
-    DEFAULT_RISK_FREE_RATE,
     TRADING_DAYS_PER_YEAR,
 )
 
