@@ -86,6 +86,15 @@ class TestAgentEfficiencyService(unittest.TestCase):
         self.mock_db = _FakeDb()
         self.service = AgentEfficiencyService(db=self.mock_db, cache_ttl=60.0)
 
+    def test_categorize_rvol_block_reason(self):
+        """Live RVOL floor gate (RVolFloorFilter) maps to the rvol_too_low bucket."""
+        cat = AgentEfficiencyService._categorize_entry_block_reason
+        self.assertEqual(
+            cat({"filter_name": "RVolFloorFilter",
+                 "reason": "RVOL 0.40x below floor 0.60x"}),
+            "rvol_too_low",
+        )
+
     def test_calculate_latency_percentiles_empty(self):
         stats = AgentEfficiencyService.calculate_latency_percentiles([])
         self.assertEqual(stats.count, 0)
