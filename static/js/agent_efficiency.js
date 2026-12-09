@@ -14,6 +14,7 @@ let latencyChartInstance = null;
 
 const AGENT_ICONS = {
     "AgentOrchestrator": "🎯",
+    "MLExitArbitrator": "🧮",
     "AdaptiveEntryAgent": "🚪",
     "AdaptivePnLAgent": "🛡️",
     "AdaptiveCoveredCallAgent": "📜",
@@ -281,6 +282,23 @@ function getAgentSubmetrics(agentName, metrics) {
             return [
                 { label: "ML Arbitration", value: mlValue },
                 { label: "ML Invocations", value: String(m.ml_arbitration_invocations ?? 0) }
+            ];
+        }
+        case "MLExitArbitrator": {
+            // #646 dedicated card: dormant stub reads PAUSED/stub, never a
+            // bare "Enabled" with zero invocations.
+            const trainedAt = m.ml_exit_model_trained_at;
+            const trainedLabel = trainedAt
+                ? new Date(trainedAt * 1000).toISOString().slice(0, 10)
+                : "—";
+            return [
+                { label: "Resolved Policy", value: String(m.ml_exit_arbitration_resolved_policy || "parity") },
+                { label: "Invocations", value: String(m.ml_arbitration_invocations ?? 0) },
+                { label: "Critical Bypasses", value: String(m.ml_critical_bypass_count ?? 0) },
+                { label: "Model Samples", value: String(m.ml_exit_model_sample_count ?? 0) },
+                { label: "Profit Heads", value: String(m.ml_exit_model_profit_head_count ?? 0) },
+                { label: "Validation", value: m.ml_exit_model_validation_approved ? "Approved" : "Not approved" },
+                { label: "Trained", value: trainedLabel }
             ];
         }
         case "AdaptiveEntryAgent":

@@ -150,8 +150,9 @@ class TestAgentEfficiencyService(unittest.TestCase):
         summary = self.service.get_summary()
         self.assertIn("timestamp", summary)
         self.assertEqual(summary["fleet_health"], "HEALTHY")
-        self.assertEqual(len(summary["agent_scores"]), 7)
+        self.assertEqual(len(summary["agent_scores"]), 8)  # +1 MLExitArbitrator (#646)
         self.assertIn("AgentOrchestrator", summary["agent_scores"])
+        self.assertIn("MLExitArbitrator", summary["agent_scores"])
         self.assertIn("AdaptivePnLAgent", summary["agent_scores"])
         self.assertIn("AdaptiveFeedbackEngine", summary["agent_scores"])
         self.assertIn("TradeLogAuditor", summary["agent_scores"])
@@ -326,6 +327,61 @@ class TestAgentEfficiencyService(unittest.TestCase):
         self.assertEqual(metrics["ml_exit_model_profit_head_count"], 4)
         self.assertEqual(metrics["ml_exit_model_trained_at"], 1_800_000_000.0)
         self.assertTrue(metrics["ml_exit_model_validation_approved"])
+
+    def test_ml_exit_card_status_mapping_and_fleet_health(self):
+        """#646 viz: dedicated MLExitArbitrator card; stub=PAUSED (fleet stays
+        HEALTHY), revoked=DEGRADED (fleet DEGRADED), approved=HEALTHY."""
+        def docs(status, policy="parity", approved=False):
+            return [{
+                "symbol": "NVDA",
+                "regime_status": "BULL",
+                "strategy_intent": "TREND_MOMENTUM_GROWTH",
+                "ml_exit_arbitration_enabled": True,
+                "ml_arbitration_invocations": 3,
+                "ml_critical_bypass_count": 1,
+                "ml_exit_arbitration_resolved_policy": policy,
+                "ml_exit_model_status": status,
+                "ml_exit_model_trained_at": 1_727_000_000.0,
+                "ml_exit_model_sample_count": 420,
+                "ml_exit_model_profit_head_count": 4,
+                "ml_exit_model_validation_approved": approved,
+            }]
+
+        summary = AgentEfficiencyService(db=_FakeDb({"bot_overview": docs("stub")})).get_summary()
+        card = summary["agent_scores"]["MLExitArbitrator"]
+        self.assertEqual(card["status"], "PAUSED")
+        self.assertEqual(card["headline_metric_name"], "Model Status")
+        self.assertEqual(card["headline_metric_value"], "stub")
+        self.assertEqual(card["metrics"]["ml_arbitration_invocations"], 3)
+        self.assertEqual(card["metrics"]["ml_critical_bypass_count"], 1)
+        self.assertEqual(summary["fleet_health"], "HEALTHY")
+
+        summary = AgentEfficiencyService(
+            db=_FakeDb({"bot_overview": docs("validation_revoked")})
+        ).get_summary()
+        self.assertEqual(summary["agent_scores"]["MLExitArbitrator"]["status"], "DEGRADED")
+        self.assertEqual(summary["fleet_health"], "DEGRADED")
+
+        summary = AgentEfficiencyService(
+            db=_FakeDb({"bot_overview": docs("approved", policy="ml_shadow", approved=True)})
+        ).get_summary()
+        card = summary["agent_scores"]["MLExitArbitrator"]
+        self.assertEqual(card["status"], "HEALTHY")
+        self.assertEqual(card["headline_metric_value"], "approved")
+        self.assertEqual(summary["fleet_health"], "HEALTHY")
+
+    def test_ml_exit_card_js(self):
+        """#646 viz: MLExitArbitrator submetrics render policy/samples/trained."""
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = Path(__file__).parent / "js" / "test_ml_exit_card.js"
+        result = subprocess.run([node, str(script)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_ml_exit_status_label_js(self):
         """#646: scorecard JS shows Parity (stub), never bare Enabled for a stub."""

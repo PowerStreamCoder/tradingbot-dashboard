@@ -1,8 +1,9 @@
 """
 Agent Efficiency Measurement & Regular Monitoring Service
 
-Computes quantitative efficiency metrics across all 7 autonomous agents:
+Computes quantitative efficiency metrics across all 8 autonomous agents:
 - AgentOrchestrator
+- MLExitArbitrator (#646 scorecard: model status/policy/invocations from bot_overview)
 - AdaptiveEntryAgent
 - AdaptivePnLAgent
 - AdaptiveCoveredCallAgent
@@ -1189,7 +1190,7 @@ class AgentEfficiencyService:
     def get_summary(self) -> Dict[str, Any]:
         """
         Returns high-level fleet overview, health status, and KPI scorecard
-        across all 7 autonomous agents.
+        across all 8 autonomous agents.
         """
         cached = self._get_from_cache("summary")
         if cached is not None:
@@ -1293,6 +1294,36 @@ class AgentEfficiencyService:
             if isinstance(_b.get("ml_exit_model_trained_at"), (int, float))
         ]
 
+        _ml_metrics = {
+            "ml_exit_arbitration_enabled": any(
+                b.get("ml_exit_arbitration_enabled", False) for b in overview_docs
+            ),
+            "ml_arbitration_invocations": sum(
+                (b.get("ml_arbitration_invocations") or 0) for b in overview_docs
+            ),
+            "ml_critical_bypass_count": sum(
+                (b.get("ml_critical_bypass_count") or 0) for b in overview_docs
+            ),
+            "ml_exit_arbitration_resolved_policy": _resolved_policy,
+            "ml_exit_model_status": _model_status,
+            "ml_exit_model_trained_at": max(_trained_candidates) if _trained_candidates else None,
+            "ml_exit_model_sample_count": max(
+                [
+                    int(_b.get("ml_exit_model_sample_count") or 0)
+                    for _b in overview_docs
+                ] + [0]
+            ),
+            "ml_exit_model_profit_head_count": max(
+                [
+                    int(_b.get("ml_exit_model_profit_head_count") or 0)
+                    for _b in overview_docs
+                ] + [0]
+            ),
+            "ml_exit_model_validation_approved": any(
+                b.get("ml_exit_model_validation_approved", False) for b in overview_docs
+            ),
+        }
+
         orchestrator_score = AgentScoreCard(
             agent_name="AgentOrchestrator",
             status="HEALTHY" if orchestrator_match_rate >= 0.8 else "DEGRADED",
@@ -1302,36 +1333,34 @@ class AgentEfficiencyService:
                 "intent_match_rate": orchestrator_match_rate,
                 "conflict_arbitration_count": conflict_arbitrations,
                 "shadowed_rule_ratio": 0.0,
-                "ml_exit_arbitration_enabled": any(
-                    b.get("ml_exit_arbitration_enabled", False) for b in overview_docs
-                ),
-                "ml_arbitration_invocations": sum(
-                    (b.get("ml_arbitration_invocations") or 0) for b in overview_docs
-                ),
-                "ml_critical_bypass_count": sum(
-                    (b.get("ml_critical_bypass_count") or 0) for b in overview_docs
-                ),
-                "ml_exit_arbitration_resolved_policy": _resolved_policy,
-                "ml_exit_model_status": _model_status,
-                "ml_exit_model_trained_at": max(_trained_candidates) if _trained_candidates else None,
-                "ml_exit_model_sample_count": max(
-                    [
-                        int(_b.get("ml_exit_model_sample_count") or 0)
-                        for _b in overview_docs
-                    ] + [0]
-                ),
-                "ml_exit_model_profit_head_count": max(
-                    [
-                        int(_b.get("ml_exit_model_profit_head_count") or 0)
-                        for _b in overview_docs
-                    ] + [0]
-                ),
-                "ml_exit_model_validation_approved": any(
-                    b.get("ml_exit_model_validation_approved", False) for b in overview_docs
-                ),
+                **_ml_metrics,
             },
             summary="Arbitrates high-level regime posture and resolves exit conflicts. "
                     "ML exit arbitration metrics reflect Pillar 1 dynamic learned precedence."
+        )
+
+        # #646 visualization: dedicated MLExitArbitrator scorecard. Dormant-
+        # but-known states (stub/stale/no profit heads) are PAUSED so the
+        # expected stub does not permanently degrade fleet health; a revoked
+        # or unloadable model needs operator action, so it is DEGRADED.
+        if _model_status == "approved":
+            _ml_card_status = "HEALTHY"
+        elif _model_status in ("validation_revoked", "load_error"):
+            _ml_card_status = "DEGRADED"
+        else:
+            _ml_card_status = "PAUSED"
+        ml_exit_score = AgentScoreCard(
+            agent_name="MLExitArbitrator",
+            status=_ml_card_status,
+            headline_metric_name="Model Status",
+            headline_metric_value=_model_status or "unknown",
+            metrics=dict(_ml_metrics),
+            summary=(
+                "Dynamic ML exit arbitration (#264/#646): ranks simultaneously "
+                "fireable discretionary exits only; critical branches always "
+                f"bypass. Model status={_model_status or 'unknown'}, resolved "
+                f"policy={_resolved_policy}, invocations={_ml_metrics['ml_arbitration_invocations']}."
+            ),
         )
 
         # 3. Agent 2: AdaptiveEntryAgent
@@ -1552,9 +1581,9 @@ class AgentEfficiencyService:
 
         # Fleet overall health
         agent_statuses = [
-            orchestrator_score.status, entry_agent_score.status, pnl_agent_score.status,
-            cc_agent_score.status, feedback_engine_score.status, learning_score.status,
-            auditor_score.status
+            orchestrator_score.status, ml_exit_score.status, entry_agent_score.status,
+            pnl_agent_score.status, cc_agent_score.status, feedback_engine_score.status,
+            learning_score.status, auditor_score.status
         ]
         if any(s == "DEGRADED" for s in agent_statuses) or sla_adaptive.sla_breaches > 0:
             fleet_health = "DEGRADED"
@@ -1582,6 +1611,7 @@ class AgentEfficiencyService:
             },
             "agent_scores": {
                 "AgentOrchestrator": orchestrator_score.model_dump(),
+                "MLExitArbitrator": ml_exit_score.model_dump(),
                 "AdaptiveEntryAgent": entry_agent_score.model_dump(),
                 "AdaptivePnLAgent": pnl_agent_score.model_dump(),
                 "AdaptiveCoveredCallAgent": cc_agent_score.model_dump(),
