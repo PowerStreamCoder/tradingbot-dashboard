@@ -1,14 +1,13 @@
 """
 Market hours utilities — single source of truth for trading session checks.
 
-Used by both base.py (TradingBot) and execution_manager.py (ExecutionManager).
-
-VENDORED COPY (dashboard #98): copied from
+VENDORED COPY (dashboard #187/#209): copied from
 tradingbot-bots/trading/market_hours.py so the dashboard's order endpoints
 (/api/create-position, /api/close-position) refuse commands using the SAME
 session rules the bots' handlers use to refuse them (region- and
 extended-hours-aware, early-close sessions included). This copy was refreshed
-on 2026-11-30 to pick up the shared US_EARLY_CLOSE_SESSIONS_ET table.
+on 2026-12-09 (tools#197 consolidation) to pick up _session_bounds /
+get_session_close alongside the shared US_EARLY_CLOSE_SESSIONS_ET table.
 
 Do not change the logic here in isolation: change it in the bots repo first,
 then re-vendor this copy. tests/test_market_hours.py pins the expected
@@ -16,7 +15,7 @@ behaviour so a divergent copy is caught in CI.
 """
 
 import logging
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -148,33 +147,102 @@ def is_eu_holiday(ts: datetime) -> bool:
     return (ts.month, ts.day) in _EU_HOLIDAYS_FIXED
 
 
+def _session_bounds(
+    ts: datetime,
+    market_region: str = "US",
+    allow_extended_hours: bool = False,
+) -> Optional[Tuple[datetime, datetime, datetime]]:
+    """Return ``(ts_local, session_open_dt, session_close_dt)`` or ``None`` if closed all day."""
+    if market_region == "EU":
+        tz = CET
+        ts_local = ts.astimezone(tz) if ts.tzinfo else ts.replace(tzinfo=tz)
+        if ts_local.weekday() >= 5 or is_eu_holiday(ts_local):
+            return None
+        open_t = time(8, 0) if allow_extended_hours else time(9, 0)
+        close_t = time(18, 30) if allow_extended_hours else time(17, 30)
+    else:
+        tz = ET
+        ts_local = ts.astimezone(tz) if ts.tzinfo else ts.replace(tzinfo=tz)
+        if ts_local.weekday() >= 5 or is_us_holiday(ts_local):
+            return None
+        early_close = is_us_early_close(ts_local)
+        open_t = time(4, 0) if allow_extended_hours else time(9, 30)
+        if early_close:
+            close_t = time(17, 0) if allow_extended_hours else time(13, 0)
+        else:
+            close_t = time(20, 0) if allow_extended_hours else time(16, 0)
+
+    day = ts_local.date()
+    return (
+        ts_local,
+        datetime.combine(day, open_t, tzinfo=tz),
+        datetime.combine(day, close_t, tzinfo=tz),
+    )
+
+
+def get_session_close(ts: datetime, market_region: str = "US",
+                      allow_extended_hours: bool = False) -> Optional[datetime]:
+    """Return the official session close for ``ts`` in the session timezone.
+
+    ``None`` means the market is closed all day (weekend/holiday). The close is
+    16:00 ET on a normal US session and 13:00 ET on a versioned early close, so
+    pre-close risk rules can derive their cutoff from one source of truth.
+    """
+    bounds = _session_bounds(ts, market_region=market_region,
+                             allow_extended_hours=allow_extended_hours)
+    if bounds is None:
+        return None
+    return bounds[2]
+
+
 def is_market_hours(ts: datetime, market_region: str = "US",
                     allow_extended_hours: bool = False) -> bool:
     """
     Return True if ts falls within trading hours for the given region.
     Excludes weekends, holidays, and respects US 13:00 ET early closes.
     """
-    if ts.weekday() >= 5:
+    bounds = _session_bounds(ts, market_region=market_region, allow_extended_hours=allow_extended_hours)
+    if bounds is None:
         return False
+    ts_local, open_dt, close_dt = bounds
+    return open_dt <= ts_local <= close_dt
 
-    if market_region == "EU":
-        ts_local = ts.astimezone(CET) if ts.tzinfo else ts.replace(tzinfo=CET)
-        if is_eu_holiday(ts_local):
-            return False
-        open_ = time(8, 0) if allow_extended_hours else time(9, 0)
-        close = time(18, 30) if allow_extended_hours else time(17, 30)
-    else:
-        ts_local = ts.astimezone(ET) if ts.tzinfo else ts.replace(tzinfo=ET)
-        if is_us_holiday(ts_local):
-            return False
-        early_close = is_us_early_close(ts_local)
-        open_ = time(4, 0) if allow_extended_hours else time(9, 30)
-        if early_close:
-            close = time(17, 0) if allow_extended_hours else time(13, 0)
-        else:
-            close = time(20, 0) if allow_extended_hours else time(16, 0)
 
-    return open_ <= ts_local.time() <= close
+def calculate_trading_seconds(
+    start_dt: datetime,
+    end_dt: datetime,
+    market_region: str = "US",
+    allow_extended_hours: bool = False,
+) -> float:
+    """Return elapsed seconds inside active market sessions between ``start_dt`` and ``end_dt``.
+
+    Excludes weekends, holidays, overnight closures, and respects early-close sessions
+    so time-decay checks count actual trading time rather than calendar wall-clock time.
+    """
+    tz = CET if market_region == "EU" else ET
+    start_local = start_dt.astimezone(tz) if start_dt.tzinfo else start_dt.replace(tzinfo=tz)
+    end_local = end_dt.astimezone(tz) if end_dt.tzinfo else end_dt.replace(tzinfo=tz)
+    if end_local <= start_local:
+        return 0.0
+
+    total = 0.0
+    cur_date = start_local.date()
+    end_date = end_local.date()
+    while cur_date <= end_date:
+        probe = datetime.combine(cur_date, time(12, 0), tzinfo=tz)
+        bounds = _session_bounds(
+            probe,
+            market_region=market_region,
+            allow_extended_hours=allow_extended_hours,
+        )
+        if bounds is not None:
+            _, open_dt, close_dt = bounds
+            seg_start = max(start_local, open_dt)
+            seg_end = min(end_local, close_dt)
+            if seg_end > seg_start:
+                total += (seg_end - seg_start).total_seconds()
+        cur_date += timedelta(days=1)
+    return total
 
 
 def is_rth(ts: datetime) -> bool:
@@ -192,6 +260,98 @@ def is_rth(ts: datetime) -> bool:
         return False
     close = time(13, 0) if is_us_early_close(ts_et) else time(16, 0)
     return time(9, 30) <= ts_et.time() <= close
+
+
+class MarketHoursCalculator:
+    """Buffered operating-window calculator for ops tooling (timer schedules).
+
+    Consolidated here from the former ``scripts/market_hours.py`` copy
+    (tools#197): session bounds and holidays come from the canonical
+    functions above — no ``pandas_market_calendars`` dependency. The
+    operating window is the session widened by 20% of its duration in total
+    (10% each side; 08:51–16:39 ET on a normal US session).
+    """
+
+    BUFFER_PERCENT = 0.20
+
+    def is_weekend(self, dt: datetime) -> bool:
+        return dt.weekday() >= 5
+
+    def is_holiday(self, dt: datetime) -> bool:
+        ts_et = dt.astimezone(ET) if dt.tzinfo else dt.replace(tzinfo=ET)
+        return is_us_holiday(ts_et)
+
+    def is_trading_day(self, dt: datetime) -> bool:
+        return not self.is_weekend(dt) and not self.is_holiday(dt)
+
+    def _operating_bounds(self, dt: datetime):
+        """Return ``(operating_start, operating_end)`` datetimes or ``None``."""
+        bounds = _session_bounds(dt)
+        if bounds is None:
+            return None
+        _, open_dt, close_dt = bounds
+        buffer = (close_dt - open_dt) * (self.BUFFER_PERCENT / 2)
+        return open_dt - buffer, close_dt + buffer
+
+    def is_market_open(self, dt: Optional[datetime] = None) -> bool:
+        if dt is None:
+            dt = datetime.now(ET)
+        bounds = self._operating_bounds(dt)
+        if bounds is None:
+            return False
+        start, end = bounds
+        ts_et = dt.astimezone(ET) if dt.tzinfo else dt.replace(tzinfo=ET)
+        return start <= ts_et <= end
+
+    def next_market_open(self, from_dt: Optional[datetime] = None) -> datetime:
+        """Next buffered operating-session start strictly after ``from_dt``."""
+        current = from_dt or datetime.now(ET)
+        if not current.tzinfo:
+            current = current.replace(tzinfo=ET)
+        for offset in range(11):
+            day = current + timedelta(days=offset)
+            bounds = self._operating_bounds(day)
+            if bounds is not None and bounds[0] > current:
+                return bounds[0]
+        raise RuntimeError("Could not find next market open within 10 days")
+
+    def next_market_close(self, from_dt: Optional[datetime] = None) -> datetime:
+        """Next buffered operating-session end strictly after ``from_dt``."""
+        current = from_dt or datetime.now(ET)
+        if not current.tzinfo:
+            current = current.replace(tzinfo=ET)
+        for offset in range(11):
+            day = current + timedelta(days=offset)
+            bounds = self._operating_bounds(day)
+            if bounds is not None and bounds[1] > current:
+                return bounds[1]
+        raise RuntimeError("Could not find next market close within 10 days")
+
+    def get_info(self) -> dict:
+        """Current status snapshot for CLI display."""
+        now = datetime.now(ET)
+        is_open = self.is_market_open(now)
+        bounds = self._operating_bounds(now) or self._operating_bounds(self.next_market_open(now))
+        start, end = bounds
+        buffer_minutes = int((end - start).total_seconds() / 60 * self.BUFFER_PERCENT / (1 + self.BUFFER_PERCENT) / 2)
+        info = {
+            "current_time": now.isoformat(),
+            "is_trading_day": self.is_trading_day(now),
+            "is_weekend": self.is_weekend(now),
+            "is_holiday": self.is_holiday(now),
+            "is_market_open": is_open,
+            "operating_hours": {
+                "start": start.strftime("%H:%M"),
+                "end": end.strftime("%H:%M"),
+                "buffer_minutes": buffer_minutes,
+                "buffer_percent": f"{self.BUFFER_PERCENT * 100}%",
+            },
+        }
+        if is_open:
+            info["next_close"] = self.next_market_close(now).isoformat()
+        else:
+            info["next_open"] = self.next_market_open(now).isoformat()
+        return info
 
 
 def main() -> int:

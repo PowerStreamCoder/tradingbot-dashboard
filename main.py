@@ -55,7 +55,7 @@ from security_hardening import (
 # #98: vendored copy of tradingbot-bots/trading/market_hours.py — the same
 # session rules the bots' command handlers use, so the dashboard's refusal
 # can never disagree with the bot's.
-from market_hours import is_market_hours
+from market_hours import is_market_hours, warn_if_early_close_table_expiring
 from threading import Lock
 import logging
 
@@ -67,6 +67,10 @@ from slowapi.errors import RateLimitExceeded
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# tools#209: watchdog for the versioned early-close table (vendored copy) —
+# warn at startup inside its 90-day expiry window.
+warn_if_early_close_table_expiring()
 
 # P&L Statement Engine
 from services.pnl_statement_engine import aggregate_portfolio_pnl, PortfolioStatementResponse
@@ -1068,15 +1072,6 @@ class DashboardData:
             print(f"Error loading bot data from Firestore: {e}")
         return {}
 
-    def _save_bot_data(self):
-        """Save bot overview data to Firestore"""
-        try:
-            self.bot_data_ref.document('current').set({
-                'data': self.bot_data,
-                'updated_at': firestore.SERVER_TIMESTAMP
-            })
-        except Exception as e:
-            print(f"Error saving bot data to Firestore: {e}")
 
     def _load_trades(self, limit: int = 25) -> List[Dict]:
         """Load trades from Firestore
@@ -6094,10 +6089,6 @@ def get_agent_efficiency_service() -> AgentEfficiencyService:
     return _agent_efficiency_service_instance
 
 
-def set_agent_efficiency_service(service: Optional[AgentEfficiencyService]) -> None:
-    """Setter for AgentEfficiencyService (useful for test isolation)."""
-    global _agent_efficiency_service_instance
-    _agent_efficiency_service_instance = service
 
 
 @app.get("/agent-efficiency", response_class=HTMLResponse)

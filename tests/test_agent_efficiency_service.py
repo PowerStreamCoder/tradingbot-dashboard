@@ -379,7 +379,7 @@ class TestAgentEfficiencyService(unittest.TestCase):
         # Test cache clear and expiration
         service._set_in_cache("test_key", "test_val")
         self.assertEqual(service._get_from_cache("test_key"), "test_val")
-        service.clear_cache()
+        service._cache.clear()
         self.assertIsNone(service._get_from_cache("test_key"))
 
         # Test TTL expiration

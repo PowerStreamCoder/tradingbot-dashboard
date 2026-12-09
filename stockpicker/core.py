@@ -1382,12 +1382,6 @@ _av_earnings_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _finnhub_earnings_cache: Dict[str, Tuple[float, Optional[float]]] = {}
 
 
-def _clear_core_caches():
-    """Clear in-memory caches for testing."""
-    _fundamental_cache.clear()
-    _fundamental_scores_cache.clear()
-    _av_earnings_cache.clear()
-    _finnhub_earnings_cache.clear()
 
 
 def get_alpha_earnings(ticker: str) -> Dict:

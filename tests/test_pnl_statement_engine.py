@@ -11,14 +11,14 @@ from services.pnl_statement_engine import (
     calculate_max_drawdown,
     estimate_trade_commission,
     get_period_start_date,
-    clear_statement_cache,
     PortfolioStatementResponse
 )
 
 
 class TestPnLStatementEngine(unittest.TestCase):
     def setUp(self):
-        clear_statement_cache()
+        from services import pnl_statement_engine as _pse
+        _pse._statement_cache.clear()
         self.now = datetime(2026, 10, 5, 12, 0, 0, tzinfo=timezone.utc)
         self.mock_configs = [
             {"name": "nvda_sma", "symbol": "NVDA", "client_id": 4, "strategy": "sma_crossover", "enabled": True, "allocated_capital": 70000.0},

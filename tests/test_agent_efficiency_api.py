@@ -11,7 +11,7 @@ Covers:
   - GET /api/agent-efficiency/history
   - GET /api/agent-efficiency/alerts
   - POST /api/agent-efficiency/daily-digest
-  - Singleton getter/setter functions (get_agent_efficiency_service, set_agent_efficiency_service)
+  - Singleton getter function (get_agent_efficiency_service)
 """
 
 import datetime
@@ -72,9 +72,9 @@ def mock_service():
 
     # Inject mock into main
     original_service = main._agent_efficiency_service_instance
-    main.set_agent_efficiency_service(service)
+    main._agent_efficiency_service_instance = service
     yield service
-    main.set_agent_efficiency_service(original_service)
+    main._agent_efficiency_service_instance = original_service
 
 
 # ---------------------------------------------------------------------------
@@ -302,9 +302,9 @@ def test_send_agent_efficiency_daily_digest_error(client, mock_service):
 # Singleton Getter / Setter Tests
 # ---------------------------------------------------------------------------
 
-def test_singleton_getter_and_setter():
-    """Verify get_agent_efficiency_service and set_agent_efficiency_service behavior."""
-    main.set_agent_efficiency_service(None)
+def test_singleton_getter():
+    """Verify get_agent_efficiency_service lazy-singleton behavior."""
+    main._agent_efficiency_service_instance = None
     with patch.object(main.dashboard_data, "db", MagicMock()):
         svc1 = main.get_agent_efficiency_service()
         assert isinstance(svc1, AgentEfficiencyService)
@@ -313,7 +313,7 @@ def test_singleton_getter_and_setter():
         assert svc1 is svc2
 
     # Test re-binding db if initially None
-    main.set_agent_efficiency_service(None)
+    main._agent_efficiency_service_instance = None
     with patch.object(main.dashboard_data, "db", None):
         svc3 = main.get_agent_efficiency_service()
         assert svc3._db is None
@@ -324,4 +324,4 @@ def test_singleton_getter_and_setter():
         assert svc4 is svc3
         assert svc4._db is fake_db
 
-    main.set_agent_efficiency_service(None)
+    main._agent_efficiency_service_instance = None

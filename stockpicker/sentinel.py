@@ -697,14 +697,6 @@ def _hydrate_active_positions(db) -> List[Dict[str, Any]]:
     return positions
 
 
-def _persist_telemetry(db, pos_result: Dict[str, Any]):
-    """Persist telemetry for a single position (back-compat wrapper).
-
-    Real callers use the split helpers so the `stock_picks/current` write is
-    batched once per audit instead of once per position.
-    """
-    _persist_bot_telemetry(db, pos_result)
-    _persist_current_telemetry(db, [pos_result])
 
 
 def _persist_bot_telemetry(db, pos_result: Dict[str, Any]):

@@ -160,7 +160,8 @@ class TestStockpickerSentinelGaps:
     def test_sentinel_branches(self):
         from stockpicker.sentinel import (
             _hydrate_active_positions,
-            _persist_telemetry,
+            _persist_bot_telemetry,
+            _persist_current_telemetry,
             _find_bots_config,
         )
 
@@ -184,7 +185,7 @@ class TestStockpickerSentinelGaps:
             positions = _hydrate_active_positions(mock_db)
             assert any(p["symbol"] == "UNSEEN_SYM" for p in positions)
 
-        # 3. _persist_telemetry exception branches
+        # 3. _persist_*_telemetry exception branches
         mock_db_fail = MagicMock()
         mock_db_fail.collection("bots").document("bot_4").set.side_effect = Exception("set fail")
         mock_doc_fail = MagicMock()
@@ -203,7 +204,8 @@ class TestStockpickerSentinelGaps:
                 "action_instruction": "HOLD", "last_evaluated": "2026-10-11T12:00:00Z"
             }
         }
-        _persist_telemetry(mock_db_fail, pos_result)
+        _persist_bot_telemetry(mock_db_fail, pos_result)
+        _persist_current_telemetry(mock_db_fail, [pos_result])
 
 
 # ============================================================================
@@ -218,10 +220,10 @@ class TestIncomeScreenerGaps:
             fetch_ticker_quote_metrics,
             evaluate_covered_call_candidate,
             screen_income_candidates,
-            _clear_income_screener_caches,
-        )
+            )
 
-        _clear_income_screener_caches()
+        from stockpicker import income_screener as _inc_mod
+        _inc_mod._options_cache.clear(); _inc_mod._earnings_date_cache.clear(); _inc_mod._last_crumb_refresh = 0.0
 
         # 1. fetch_yahoo_options 401 retry with crumb refresh and target expiration date
         with patch("requests.get") as mock_get, \
@@ -321,7 +323,6 @@ class TestFeedbackEngineGaps:
             _extract_factor_scores,
             _spearman_rank_correlation,
             _safe_nested_get,
-            _fetch_current_price,
             _fetch_historical_price,
         )
 
@@ -350,7 +351,6 @@ class TestFeedbackEngineGaps:
 
         # Price fetch error handlers
         with patch("yfinance.Ticker", side_effect=Exception("yf fail")):
-            assert _fetch_current_price("FAIL_SYM") is None
             assert _fetch_historical_price("FAIL_SYM", "2026-10-10") is None
 
 

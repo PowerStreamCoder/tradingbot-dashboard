@@ -137,10 +137,6 @@ _statement_cache: Dict[str, Dict[str, Any]] = {}
 _statement_cache_lock = Lock()
 
 
-def clear_statement_cache():
-    """Clear statement cache (useful in tests)."""
-    with _statement_cache_lock:
-        _statement_cache.clear()
 
 
 # ---------------------------------------------------------------------------

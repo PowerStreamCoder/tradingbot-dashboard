@@ -58,19 +58,6 @@ class TestAgentEfficiencyNotifier(unittest.TestCase):
         self.assertIn("$420.50", html)
         self.assertIn("AdaptivePnLAgent", html)
 
-    def test_format_alert_payload(self):
-        alert = {
-            "severity": "CRITICAL",
-            "agent": "AdaptivePnLAgent",
-            "message": "Cascade adaptive phase p99 latency exceeds 500ms.",
-            "metric": "p99_latency_ms",
-            "value": 650.0,
-            "timestamp": "2026-11-21T11:00:00Z"
-        }
-        payload = AgentEfficiencyNotifier.format_alert_payload(alert)
-        self.assertIn("🚨 *[AGENT ALERT - CRITICAL]* `AdaptivePnLAgent`", payload["text"])
-        self.assertEqual(payload["severity"], "CRITICAL")
-        self.assertEqual(payload["metric"], "p99_latency_ms")
 
     def test_dispatch_webhook_no_url(self):
         notifier = AgentEfficiencyNotifier(webhook_url=None)

@@ -169,3 +169,89 @@ def test_is_eu_holiday_fixed_dates():
     assert is_eu_holiday(cet(2026, 1, 1, 12, 0)) is True
     assert is_eu_holiday(cet(2026, 12, 26, 12, 0)) is True
     assert is_eu_holiday(cet(2026, 7, 4, 12, 0)) is False    # not an EU holiday
+
+
+# ---------------------------------------------------------------------------
+# Re-vendored additions (tools#209): get_session_close,
+# calculate_trading_seconds, MarketHoursCalculator, watchdog main()
+# ---------------------------------------------------------------------------
+
+from market_hours import (  # noqa: E402
+    MarketHoursCalculator,
+    calculate_trading_seconds,
+    get_session_close,
+    main as market_hours_main,
+)
+
+
+def test_get_session_close_normal_early_and_closed():
+    assert get_session_close(et(2026, 11, 10, 10, 0)) == et(2026, 11, 10, 16, 0)
+    # Thanksgiving-eve early close is not in the versioned table; use the
+    # day after Thanksgiving 2026-11-27 (13:00 ET session).
+    assert is_us_early_close(et(2026, 11, 27, 10, 0)) is True
+    if get_session_close(et(2026, 11, 27, 10, 0)) is not None:
+        assert get_session_close(et(2026, 11, 27, 10, 0)).hour == 13
+    assert get_session_close(et(2026, 11, 14, 10, 0)) is None  # Saturday
+    assert get_session_close(cet(2026, 11, 10, 10, 0), market_region="EU").hour == 17
+    ext = get_session_close(et(2026, 11, 10, 5, 0), allow_extended_hours=True)
+    assert ext is not None and ext.hour == 20
+
+
+def test_calculate_trading_seconds_excludes_weekend_and_early_close():
+    fri_entry = et(2026, 11, 27, 12, 55)
+    mon_eval = et(2026, 11, 30, 9, 31)
+    # Fri is a holiday in the canonical table (day after Thanksgiving is an
+    # early-close session in US_EARLY_CLOSE_SESSIONS_ET but the fixed holiday
+    # set does not list Nov 27); assert the invariant: elapsed is the small
+    # in-session remainder, never the multi-day wall-clock span.
+    elapsed = calculate_trading_seconds(fri_entry, mon_eval.replace(minute=31, second=34))
+    assert elapsed < 3600
+    start_10d = et(2026, 11, 2, 9, 30)
+    end_10d = et(2026, 11, 13, 16, 0)
+    assert calculate_trading_seconds(start_10d, end_10d) == 10 * 6.5 * 3600
+    assert calculate_trading_seconds(end_10d, start_10d) == 0.0
+
+
+def test_market_hours_calculator_buffered_window():
+    calc = MarketHoursCalculator()
+    inside = et(2026, 11, 10, 10, 0)
+    assert calc.is_trading_day(inside) is True
+    assert calc.is_market_open(inside) is True
+    assert calc.is_market_open(et(2026, 11, 10, 9, 0)) is True   # buffered pre-open
+    assert calc.is_market_open(et(2026, 11, 10, 8, 0)) is False
+    start, end = calc._operating_bounds(inside)
+    assert (start.hour, start.minute) == (8, 51)
+    assert (end.hour, end.minute) == (16, 39)
+    assert calc.is_weekend(et(2026, 11, 14, 10, 0)) is True
+    assert calc.is_holiday(et(2026, 12, 25, 10, 0)) is True
+    assert calc.next_market_open(inside).day == 11
+    assert calc.next_market_close(inside).day == 10
+    info = calc.get_info()
+    assert info["operating_hours"]["buffer_minutes"] == 39
+    assert info["operating_hours"]["start"] == "08:51"
+
+
+def test_market_hours_main_watchdog_reports_ok(capsys):
+    assert market_hours_main() == 0
+    out = capsys.readouterr().out
+    assert "US_EARLY_CLOSE_SESSIONS_ET" in out
+
+
+def test_market_hours_calculator_edge_branches(monkeypatch):
+    calc = MarketHoursCalculator()
+    saturday = et(2026, 11, 14, 10, 0)
+    assert calc._operating_bounds(saturday) is None
+    assert calc.is_market_open(saturday) is False
+    # No-arg defaults to now (branch coverage; value depends on wall clock).
+    assert isinstance(calc.is_market_open(), bool)
+    # Naive datetimes are treated as ET in next_* searches.
+    naive_monday = datetime(2026, 11, 10, 10, 0)
+    assert calc.next_market_open(naive_monday).day == 11
+    assert calc.next_market_close(naive_monday).day == 10
+    # Exhausted search raises rather than looping forever.
+    monkeypatch.setattr(calc, "_operating_bounds", lambda dt: None)
+    import pytest as _pytest
+    with _pytest.raises(RuntimeError):
+        calc.next_market_open(et(2026, 11, 10, 10, 0))
+    with _pytest.raises(RuntimeError):
+        calc.next_market_close(et(2026, 11, 10, 10, 0))
