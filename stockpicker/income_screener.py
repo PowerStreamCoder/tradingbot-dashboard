@@ -128,7 +128,7 @@ def fetch_earnings_date(ticker: str) -> Optional[datetime]:
         if now - cached_time < 43200:  # 12 hr TTL
             return cached_dt
 
-    from stockpicker.core import _yf_crumb, _yf_cookies, get_yahoo_crumb_and_cookies
+    from stockpicker.core import _yf_crumb, _yf_cookies
     url = f"{YF_QUOTE_SUMMARY_URL.format(ticker=ticker)}?modules=calendarEvents"
     headers = DEFAULT_HEADERS
     params = {"modules": "calendarEvents"}
