@@ -158,35 +158,6 @@ def load_review_state(db: firestore.Client) -> Dict[str, Any]:
     return state
 
 
-def write_empty_result(db: firestore.Client, message: str, status: str = 'no_news'):
-    """
-    Write empty result to Firestore (no picks generated).
-
-    Args:
-        db: Firestore client
-        message: Human-readable status message
-        status: Machine-readable status code
-
-    Note:
-        This is not an error - it's a valid result when no explosive news found.
-        Previously recorded review decisions are carried over.
-    """
-    try:
-        review_state = load_review_state(db)
-        db.collection('stock_picks').document('current').set({
-            'picks': review_state.get('picks', []),
-            'already_accepted': review_state.get('already_accepted', []),
-            'rejected_cooldown': review_state.get('rejected_cooldown', []),
-            'run_timestamp': firestore.SERVER_TIMESTAMP,
-            'pick_count': 0,
-            'avg_explosiveness': 0.0,
-            'sources_used': detect_active_sources(),
-            'message': message,
-            'status': status
-        })
-        logger.info(f"Wrote empty result to Firestore: {message}")
-    except Exception as e:
-        logger.error(f"Failed to write empty result to Firestore: {e}")
 
 
 def write_error_result(db: firestore.Client, error: Exception):

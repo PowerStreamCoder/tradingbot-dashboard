@@ -44,12 +44,6 @@ _earnings_date_cache: Dict[str, Any] = {}
 _last_crumb_refresh: float = 0.0
 
 
-def _clear_income_screener_caches():
-    """Clear options and earnings caches for testing."""
-    global _last_crumb_refresh
-    _options_cache.clear()
-    _earnings_date_cache.clear()
-    _last_crumb_refresh = 0.0
 
 
 def fetch_yahoo_options(ticker: str) -> Optional[Dict[str, Any]]:

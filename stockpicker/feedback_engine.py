@@ -1188,22 +1188,6 @@ def _safe_nested_get(d: Dict, *keys) -> Any:
     return current
 
 
-def _fetch_current_price(ticker: str) -> Optional[float]:
-    """
-    Fetch the current market price for a ticker via Yahoo Finance.
-
-    Uses the same Yahoo Finance approach as core.py to avoid adding
-    new dependencies.
-    """
-    try:
-        import yfinance as yf
-        stock = yf.Ticker(ticker)
-        hist = stock.history(period="1d")
-        if not hist.empty:
-            return float(hist["Close"].iloc[-1])
-    except Exception as e:
-        logger.debug(f"Could not fetch current price for {ticker}: {e}")
-    return None
 
 
 def _fetch_historical_price(ticker: str, date_str: str) -> Optional[float]:

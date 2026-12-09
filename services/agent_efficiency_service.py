@@ -151,10 +151,6 @@ class AgentEfficiencyService:
                 raise
         return self._db
 
-    def clear_cache(self):
-        """Clears in-memory cached responses."""
-        with self._lock:
-            self._cache.clear()
 
     def _get_from_cache(self, key: str) -> Optional[Any]:
         with self._lock:

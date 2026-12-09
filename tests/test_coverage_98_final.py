@@ -101,7 +101,7 @@ def test_pnl_engine_remaining_branches():
 # ============================================================================
 
 def test_sentinel_remaining_exceptions():
-    from stockpicker.sentinel import _hydrate_active_positions, _persist_telemetry
+    from stockpicker.sentinel import _hydrate_active_positions, _persist_bot_telemetry, _persist_current_telemetry
 
     mock_db = MagicMock()
     # Line 240-241: Exception reading stock_picks/current
@@ -118,7 +118,8 @@ def test_sentinel_remaining_exceptions():
         "client_id": 4,
         "thesis_telemetry": {"thesis_state": "HEALTHY", "action_instruction": "HOLD"}
     }
-    _persist_telemetry(mock_db2, pos_res)
+    _persist_bot_telemetry(mock_db2, pos_res)
+    _persist_current_telemetry(mock_db2, [pos_res])
 
 
 # ============================================================================
@@ -167,11 +168,11 @@ def test_income_screener_remaining_branches():
         fetch_ticker_quote_metrics,
         evaluate_covered_call_candidate,
         screen_income_candidates,
-        _clear_income_screener_caches,
     )
     import requests
 
-    _clear_income_screener_caches()
+    from stockpicker import income_screener as _inc_mod
+    _inc_mod._options_cache.clear(); _inc_mod._earnings_date_cache.clear(); _inc_mod._last_crumb_refresh = 0.0
 
     # Lines 141-145: Yahoo 429/401 retry with crumb refresh
     with patch("requests.get") as mock_get, \
@@ -266,9 +267,7 @@ def test_feedback_engine_remaining_branches():
         doc_missing_entry, doc_bad_date, doc_price_err, doc_price_none
     ]
 
-    with patch("stockpicker.feedback_engine._fetch_current_price") as mock_cur, \
-         patch("stockpicker.feedback_engine._fetch_historical_price", return_value=100.0):
-        mock_cur.side_effect = [Exception("price fetch err"), None, 110.0]
+    with patch("stockpicker.feedback_engine._fetch_historical_price", return_value=100.0):
         res = compute_forward_alpha(mock_db)
         assert "picks_evaluated" in res
 
@@ -426,8 +425,9 @@ def test_core_remaining_branches():
         assert len(res_ranked) == 1
 
     # Lines 1104-1107, 1183-1185, 1235-1238, 1286-1288: Helpers exceptions
-    from stockpicker.core import _clear_core_caches
-    _clear_core_caches()
+    from stockpicker import core as _core_mod
+    _core_mod._fundamental_cache.clear(); _core_mod._fundamental_scores_cache.clear()
+    _core_mod._av_earnings_cache.clear(); _core_mod._finnhub_earnings_cache.clear()
     with patch("stockpicker.core.rate_limited_get", side_effect=Exception("sec err")):
         assert get_sec_ticker_map() == {}
         assert get_companyfacts_quarterly("AAPL") == {}

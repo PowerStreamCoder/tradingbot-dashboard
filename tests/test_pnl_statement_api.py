@@ -7,13 +7,13 @@ from unittest.mock import patch, MagicMock
 from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 from main import app, authenticated_sessions
-from services.pnl_statement_engine import clear_statement_cache
+from services import pnl_statement_engine
 
 
 class TestPnLStatementAPI(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
-        clear_statement_cache()
+        pnl_statement_engine._statement_cache.clear()
         # Set up authenticated session (naive datetime to match main.py)
         self.session_id = "test-pnl-session-789"
         authenticated_sessions[self.session_id] = datetime.now() + timedelta(hours=2)

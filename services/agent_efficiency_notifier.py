@@ -122,23 +122,6 @@ class AgentEfficiencyNotifier:
         </div>
         """
 
-    @staticmethod
-    def format_alert_payload(alert: Dict[str, Any]) -> Dict[str, Any]:
-        """Formats a single alert for webhook posting (Slack/Telegram compatible)."""
-        severity = alert.get("severity", "WARNING")
-        agent = alert.get("agent", "Unknown")
-        message = alert.get("message", "")
-        metric = alert.get("metric", "")
-        val = alert.get("value", "")
-
-        return {
-            "text": f"🚨 *[AGENT ALERT - {severity}]* `{agent}`\n{message}\n*Metric:* `{metric} = {val}`",
-            "severity": severity,
-            "agent": agent,
-            "metric": metric,
-            "value": val,
-            "timestamp": alert.get("timestamp"),
-        }
 
     def dispatch_webhook(self, payload: Dict[str, Any], webhook_url: Optional[str] = None) -> bool:
         """Sends JSON payload to the configured webhook URL."""

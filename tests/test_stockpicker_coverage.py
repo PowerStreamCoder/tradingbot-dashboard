@@ -37,7 +37,6 @@ from stockpicker.core import (
 from stockpicker.runner import (
     setup_logging,
     detect_active_sources,
-    write_empty_result,
     write_error_result,
     load_registered_bots,
     hydrate_history_state,
@@ -288,14 +287,11 @@ def test_detect_active_sources_all_envs(monkeypatch):
     assert "alphavantage" in sources
 
 
-def test_write_empty_and_error_result_coverage():
-    """Verify write_empty_result and write_error_result execution & failure handling."""
+def test_write_error_result_coverage():
+    """Verify write_error_result execution & failure handling."""
     mock_db = MagicMock()
 
-    # Success paths
-    write_empty_result(mock_db, "No news today", status="no_news")
-    mock_db.collection.return_value.document.return_value.set.assert_called()
-
+    # Success path
     write_error_result(mock_db, ValueError("Simulated DB failure"))
     mock_db.collection.return_value.document.return_value.set.assert_called()
 
@@ -303,7 +299,6 @@ def test_write_empty_and_error_result_coverage():
     failing_db = MagicMock()
     failing_db.collection.side_effect = RuntimeError("Firestore down")
     # Should not raise uncaught exception
-    write_empty_result(failing_db, "No news")
     write_error_result(failing_db, RuntimeError("Fatal"))
 
 

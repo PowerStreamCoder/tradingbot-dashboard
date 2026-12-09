@@ -162,15 +162,6 @@ class TestDashboardConfigAndData:
         dd.bot_data_ref.document.return_value.get.side_effect = Exception("db error")
         assert dd._load_bot_data() == {}
 
-        # _save_bot_data
-        dd.bot_data = {"msft": {"shares": 5}}
-        dd.bot_data_ref.document.return_value.set.side_effect = None
-        dd._save_bot_data()
-        dd.bot_data_ref.document.return_value.set.assert_called()
-
-        dd.bot_data_ref.document.return_value.set.side_effect = Exception("save error")
-        dd._save_bot_data()
-
         # _load_trades
         doc1 = MagicMock()
         doc1.to_dict.return_value = {"symbol": "NVDA", "timestamp": "2026-10-01T12:00:00Z", "sequence_display": "MM0001"}
@@ -2064,7 +2055,7 @@ class TestStockpickerSentinelCoverage:
         assert path is not None or path is None
 
     def test_hydrate_active_positions_and_persist_telemetry(self):
-        from stockpicker.sentinel import _hydrate_active_positions, _persist_telemetry
+        from stockpicker.sentinel import _hydrate_active_positions, _persist_bot_telemetry, _persist_current_telemetry
 
         mock_db = MagicMock()
         mock_doc = MagicMock()
@@ -2085,7 +2076,8 @@ class TestStockpickerSentinelCoverage:
                 "action_instruction": "HOLD", "last_evaluated": "2026-10-11T12:00:00Z"
             }
         }
-        _persist_telemetry(mock_db, pos_result)
+        _persist_bot_telemetry(mock_db, pos_result)
+        _persist_current_telemetry(mock_db, [pos_result])
         mock_db.collection("bots").document("bot_4").set.assert_called()
 
 
@@ -2110,7 +2102,7 @@ class TestStockpickerIncomeAndFeedbackCoverage:
         assert fetch_earnings_date("SPY") is None
 
     def test_feedback_engine_cleanup_and_price_fetching(self):
-        from stockpicker.feedback_engine import cleanup_stale_archives, _fetch_current_price, _fetch_historical_price
+        from stockpicker.feedback_engine import cleanup_stale_archives, _fetch_historical_price
 
         mock_db = MagicMock()
         doc_cur = MagicMock()
@@ -2134,9 +2126,6 @@ class TestStockpickerIncomeAndFeedbackCoverage:
             df = pd.DataFrame({"Close": [150.25]}, index=[pd.Timestamp("2026-10-10")])
             mock_stock.history.return_value = df
             mock_yf.return_value = mock_stock
-
-            price_cur = _fetch_current_price("NVDA")
-            assert price_cur == 150.25
 
             price_hist = _fetch_historical_price("NVDA", "2026-10-10")
             assert price_hist == 150.25

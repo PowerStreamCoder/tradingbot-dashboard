@@ -13,28 +13,32 @@ import pytest
 from unittest.mock import patch, MagicMock
 from datetime import datetime, timezone, timedelta
 
+from stockpicker import core as _core_mod
+from stockpicker import income_screener as _inc_mod
 from stockpicker.income_screener import (
     evaluate_covered_call_candidate,
     fetch_earnings_date,
     fetch_yahoo_options,
-    _clear_income_screener_caches,
     KNOWN_ETFS
 )
 from stockpicker.core import (
     get_alpha_earnings,
     get_finnhub_earnings_surprise,
     compute_fundamental_score,
-    _clear_core_caches
 )
+
+
+def _clear_all_caches():
+    _inc_mod._options_cache.clear(); _inc_mod._earnings_date_cache.clear(); _inc_mod._last_crumb_refresh = 0.0
+    _core_mod._fundamental_cache.clear(); _core_mod._fundamental_scores_cache.clear()
+    _core_mod._av_earnings_cache.clear(); _core_mod._finnhub_earnings_cache.clear()
 
 
 @pytest.fixture(autouse=True)
 def clean_caches():
-    _clear_income_screener_caches()
-    _clear_core_caches()
+    _clear_all_caches()
     yield
-    _clear_income_screener_caches()
-    _clear_core_caches()
+    _clear_all_caches()
 
 
 def test_etf_exempt_from_earnings_calendar():
