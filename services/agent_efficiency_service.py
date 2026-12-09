@@ -896,6 +896,9 @@ class AgentEfficiencyService:
         lowered = str(decision.get("reason") or "").lower()
         if "portfolio" in lowered or "cluster_exposure" in lowered:
             return "portfolio_budget"
+        if "rvol" in lowered:
+            # Live relative-volume floor gate (RVolFloorFilter).
+            return "rvol_too_low"
         if "insufficient" in lowered:
             return "insufficient_15min_data"
         if "displacement" in lowered:
