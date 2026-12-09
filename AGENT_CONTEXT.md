@@ -140,7 +140,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - Changelog: `../tradingbot-documentation/CHANGELOG.md`
 
 ## Code Knowledge Graph
-_Auto-updated 2026-12-08. Full graph: `tradingbot-tools/knowledge-graph/output/`_
+_Auto-updated 2026-12-09. Full graph: `tradingbot-tools/knowledge-graph/output/`_
 
 ### Key Classes
 | Class | File | Role |
@@ -148,8 +148,8 @@ _Auto-updated 2026-12-08. Full graph: `tradingbot-tools/knowledge-graph/output/`
 | `ActionRecord` | `adaptive_feedback_engine.py` | In-memory mirror of a single Firestore adaptive_action_log d |
 | `AdaptiveCoveredCallAgent` | `adaptive_covered_call_agent.py` | Adaptive Covered Call Agent. |
 | `AdaptiveCoveredCallConfig` | `config.py` | Legacy adaptive CC config container. |
-| `AdaptiveEntryAgent` | `adaptive_entry_agent.py` | Adaptive Entry Agent. |
-| `AdaptiveEntryConfig` | `config.py` | Configuration for Adaptive Entry Agent. |
+| `AdaptiveEntryAgent` | `adaptive_entry_agent.py` | Regime/volatility/macro adaptivity for the opportunity entry |
+| `AdaptiveEntryConfig` | `config.py` | Adaptive entry-quality tuning for the #528 Opportunity Engin |
 | `AdaptiveFeedbackEngine` | `adaptive_feedback_engine.py` | Records adaptive agent decisions, links outcomes on position |
 | `AdaptivePnLAgent` | `adaptive_pnl_agent.py` | Adaptive Profit Loss Agent. |
 | `AdaptivePnLConfig` | `config.py` | Configuration for Adaptive Profit Loss Agent. |
@@ -162,7 +162,7 @@ _Auto-updated 2026-12-08. Full graph: `tradingbot-tools/knowledge-graph/output/`
 | `AllocationDecision` | `opportunity_allocator.py` | The allocator's verdict. Contains no execution instruction. |
 
 ### Trade Entry Lifecycle
-Legacy SMA crossover path: 1-hour SMA5/SMA20 signal → RegimeFilter (if enabled) → tick confirmation → UnifiedEntryHandler.execute_entry() → ExecutionManager.execute() → BasePaperTrader.on_entry_fill(). The 15-minute close feed is retained as Opportunity Engine `mtf_alignment` context, not a veto. The shadow Opportunity Engine separately generates candidates; AdaptiveEntryAgent tunes entry-quality thresholds and OpportunityAllocator owns risk/sizing.
+SMACrossoverTrader detects SMA5/SMA20 crossover on 1-hour bar → EntryFilterChain validates: RegimeFilter, MultiTimeframeFilter, volatility guards → UnifiedEntryHandler.execute_entry() → ExecutionManager.execute() → BasePaperTrader.on_entry_fill()
 
 ### Trade Exit Lifecycle
 UnifiedExitHandler monitors per price tick: ATR profit target (2.0x ATR), trailing stop (0.5x ATR from peak), hard stop (-5%) → Exit condition met → ExecutionManager.execute() → BasePaperTrader.on_exit_fill() → DashboardClient.log_trade()
