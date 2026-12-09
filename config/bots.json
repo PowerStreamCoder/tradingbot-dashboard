@@ -31,7 +31,7 @@
       "enabled": true,
       "profile": "paper",
       "strategy_track": "TOTAL_RETURN",
-      "description": "MSFT total-return: SMA 5/20 long + covered-call overlay; tuned ATR-20 + min-edge entry gate (2y 1h eval, Sharpe 1.4, DD 8.6% vs B&H 35.5%)"
+      "description": "MSFT total-return: SMA 5/20 long + covered-call overlay; Opportunity Engine remains shadow-only pending label validation."
     },
     {
       "name": "cat_sma",

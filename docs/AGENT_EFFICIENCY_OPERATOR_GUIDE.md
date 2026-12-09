@@ -64,7 +64,7 @@ Each of the 7 autonomous agents displays an operational status pill (`HEALTHY`, 
 
 ### 🚪 AdaptiveEntryAgent
 * **Headline Metric:** `Filter Selectivity` (%)
-* **Meaning:** Percentage of pre-entry technical signals rejected by dynamic MTF and ATR expansion filters ($\frac{\text{Rejected}}{\text{Total Signals}}$).
+* **Meaning:** Historical MTF/ATR filter rejection rate from archived `entry_decisions`. The current `AdaptiveEntryAgent` tunes Opportunity Engine entry-quality thresholds; inspect `opportunity_candidates.features.entry_quality_*` and shadow-label outcomes instead. Do not tune a retired MTF veto.
 * **Admitted Win Rate:** Realized win rate of signals that passed through the admission gate.
 
 ### 🛡️ AdaptivePnLAgent

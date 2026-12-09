@@ -2285,7 +2285,7 @@ def calculate_engine_performance(
                     f"{len(idle_symbols)} configured bot(s) generated no trades in {period}: "
                     f"{', '.join(idle_symbols[:6])}{'...' if len(idle_symbols) > 6 else ''}."
                 ),
-                recommended_action="Calibrate confirmation floor / MTF filters using tune_bot_params.py to avoid over-filtering valid setups.",
+                recommended_action="Review Opportunity Engine candidate flow and shadow-label quality; change adaptive entry bands only when outcome evidence supports it.",
                 guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#1-slippage--order-routing-optimization-highest-immediate-impact",
             )
         )
