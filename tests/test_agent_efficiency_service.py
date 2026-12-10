@@ -270,6 +270,96 @@ class TestAgentEfficiencyService(unittest.TestCase):
         cached_summary = service.get_summary()
         self.assertEqual(summary["timestamp"], cached_summary["timestamp"])
 
+    def test_card_parity_verification_metrics(self):
+        """Every fleet card exposes verification-grade metrics (ML parity).
+
+        PnL/CC/Learning/Auditor previously exposed only 2-4 metric keys while
+        MLExitArbitrator exposed 9; the extra keys below are derived from the
+        same already-fetched docs (no new collections) so each headline can
+        be reconciled from its own card.
+        """
+        db_data = {
+            "adaptive_action_log": [
+                {
+                    "symbol": "NVDA", "action_type": "break_even_lock",
+                    "resolved": True, "final_pnl": 250.0, "realized_r": 1.2,
+                    "context": {"peak_unrealized_pnl": 400.0},
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+                {
+                    "symbol": "NVDA", "action_type": "scale_out",
+                    "resolved": True, "final_pnl": -50.0, "realized_r": -0.5,
+                    "context": {"peak_unrealized_pnl": 100.0},
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+                {
+                    "symbol": "QQQ", "action_type": "covered_call_harvest",
+                    "context": {"premium_harvested": 180.0, "equity_upside_capped": 50.0, "assigned": False},
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+                {
+                    "symbol": "QQQ", "action_type": "covered_call_harvest",
+                    "context": {"premium_harvested": 20.0, "equity_upside_capped": 80.0, "assigned": True},
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+            ],
+            "learning_candidates": [
+                {"candidate_id": "c1", "status": "approved"},
+                {"candidate_id": "c2", "status": "modified"},
+                {"candidate_id": "c3", "status": "rejected"},
+                {"candidate_id": "c4", "status": "pending_review"},
+            ],
+            "audit_findings": [
+                {"finding_id": "f1", "severity": "CRITICAL"},
+                {"finding_id": "f2", "severity": "HIGH"},
+                {"finding_id": "f3", "severity": "LOW"},
+                {"finding_id": "f4"},
+            ],
+            "bot_overview": [
+                {"symbol": "NVDA", "regime_status": "BULL", "strategy_intent": "TREND_MOMENTUM_GROWTH"},
+                {"symbol": "IWM", "regime_status": "BEAR", "strategy_intent": "TREND_MOMENTUM_GROWTH"},
+            ],
+        }
+        summary = AgentEfficiencyService(db=_FakeDb(db_data)).get_summary()
+        self.assertEqual(summary["agent_count"], 8)
+        self.assertEqual(len(summary["agent_scores"]), 8)
+
+        orch = summary["agent_scores"]["AgentOrchestrator"]["metrics"]
+        self.assertEqual(orch["total_regime_checks"], 2)
+        self.assertEqual(orch["intent_matches"], 1)
+
+        pnl = summary["agent_scores"]["AdaptivePnLAgent"]["metrics"]
+        self.assertEqual(pnl["r_sample_count"], 2)
+        self.assertEqual(pnl["positive_r_count"], 1)
+        self.assertEqual(pnl["positive_r_rate"], 0.5)
+        self.assertEqual(pnl["breakeven_green_closes"], 1)
+        self.assertEqual(pnl["giveback_events_count"], 2)
+        self.assertAlmostEqual(pnl["total_peak_unrealized_pnl"], 500.0)
+        self.assertAlmostEqual(pnl["max_single_giveback_saved"], 150.0)
+
+        cc = summary["agent_scores"]["AdaptiveCoveredCallAgent"]["metrics"]
+        self.assertEqual(cc["covered_call_events_count"], 2)
+        self.assertEqual(cc["assignments_avoided"], 1)
+        self.assertEqual(cc["assigned_count"], 1)
+        self.assertAlmostEqual(cc["equity_upside_capped_total"], 130.0)
+        self.assertAlmostEqual(cc["mean_premium_per_event"], 100.0)
+
+        learning = summary["agent_scores"]["LearningEngine"]["metrics"]
+        self.assertEqual(learning["candidates_generated"], 4)
+        self.assertEqual(learning["pending_review_count"], 1)
+        self.assertEqual(learning["rejected_count"], 1)
+        self.assertEqual(learning["modified_count"], 1)
+        self.assertEqual(learning["candidates_by_status"]["approved"], 1)
+
+        auditor = summary["agent_scores"]["TradeLogAuditor"]["metrics"]
+        self.assertEqual(auditor["critical_severity_count"], 1)
+        self.assertEqual(auditor["high_severity_count"], 1)
+        self.assertEqual(auditor["non_critical_findings"], 2)
+        self.assertEqual(auditor["severity_counts"]["LOW"], 1)
+        self.assertEqual(auditor["severity_counts"]["UNKNOWN"], 1)
+        # Combined count stays name-compatible for existing consumers.
+        self.assertEqual(auditor["critical_findings"], 2)
+
     def test_ml_exit_status_aggregation_stub_and_approved(self):
         """#646: fleet ML status/policy aggregate from bot_overview docs."""
         stub_docs = [

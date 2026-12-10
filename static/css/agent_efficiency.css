@@ -104,18 +104,14 @@
     gap: 16px;
 }
 
-/* Balanced 4 + 3 full-width layout for the 7-agent fleet on wide desktop */
+/* Balanced 4 + 4 full-width layout for the 8-agent fleet on wide desktop */
 @media (min-width: 1280px) {
-    .agent-fleet-grid.fleet-count-7 {
+    .agent-fleet-grid.fleet-count-8 {
         grid-template-columns: repeat(12, minmax(0, 1fr));
     }
 
-    .agent-fleet-grid.fleet-count-7 .agent-mini-card:nth-child(-n+4) {
+    .agent-fleet-grid.fleet-count-8 .agent-mini-card {
         grid-column: span 3;
-    }
-
-    .agent-fleet-grid.fleet-count-7 .agent-mini-card:nth-child(n+5) {
-        grid-column: span 4;
     }
 }
 

@@ -20,7 +20,7 @@ The `TradingBots` ecosystem utilizes a multi-tiered autonomous agent architectur
 
 ### Objective:
 Build an end-to-end **Agent Efficiency Measurement and Regular Monitoring Subsystem** within `tradingbot-dashboard`, providing:
-- Real-time quantitative efficiency metrics for all 7 agents across all active symbols (`NVDA`, `IWM`, `MSFT`, `CAT`, `QQQ`, `AFRM`).
+- Real-time quantitative efficiency metrics for all 8 agents across all active symbols (`NVDA`, `IWM`, `MSFT`, `CAT`, `QQQ`, `AFRM`).
 - Dedicated Dashboard View (`/agent-efficiency`) and REST APIs.
 - Regular automated health and efficiency digests (daily post-close digest + weekly governance review).
 - SLA and latency threshold monitoring with proactive degradation alerts.
@@ -135,7 +135,7 @@ flowchart TD
 ### A. New UI View: `/agent-efficiency`
 A new first-class navigation tab in `tradingbot-dashboard` with:
 1. **Fleet Agent Health Overview**:
-   - Status cards for all 7 agents showing operational health (Healthy, Degraded, Stalled, Paused).
+   - Status cards for all 8 agents showing operational health (Healthy, Degraded, Stalled, Paused).
    - Aggregate Alpha Impact: Net R-multiples contributed, premium harvested, giveback saved.
 2. **Interactive Agent Deep-Dive Selector**:
    - Filter by Symbol (`NVDA`, `IWM`, `MSFT`, `CAT`, `QQQ`, `AFRM`, or `All Bots`).
@@ -149,7 +149,7 @@ A new first-class navigation tab in `tradingbot-dashboard` with:
 
 ### B. REST API Endpoints (`main.py`):
 - `GET /api/agent-efficiency/summary`  
-  Returns high-level scorecard, health status, and key performance metrics across all 7 agents.
+  Returns high-level scorecard, health status, and key performance metrics across all 8 agents.
 - `GET /api/agent-efficiency/bot/{symbol}`  
   Returns granular breakdown of agent actions, parameter states, and scores for a specific symbol.
 - `GET /api/agent-efficiency/history?agent={agent}&window={days}`  
