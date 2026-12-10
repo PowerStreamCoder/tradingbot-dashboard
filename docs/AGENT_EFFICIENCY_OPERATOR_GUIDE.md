@@ -61,6 +61,7 @@ Each of the 7 autonomous agents displays an operational status pill (`HEALTHY`, 
 * **Headline Metric:** `Intent Match Rate` (%)
 * **Meaning:** Proportion of trading sessions where the derived `strategy_intent` aligned correctly with the macro regime (`BULL` $\rightarrow$ `TREND_MOMENTUM_GROWTH`, `NEUTRAL` $\rightarrow$ `NEUTRAL_RANGE_HARVEST`, `BEAR` $\rightarrow$ `VOLATILITY_DEFENSIVE`).
 * **Degradation Trigger:** Intent match rate falls below 80%.
+* **MC Simulation (bots#544):** Pre-trade Monte Carlo status — `Shadow (recording)` (default-on in paper: evaluations recorded, decisions unchanged), `Gate (TOTAL_RETURN)` (deferrals live), or `Off`. `MC Evaluations` / `MC Gate Defers` are fleet sums; `Max P(Assignment)` / `Max P(Stop Hit)` are the highest latest per-bot estimates. Promotion from shadow to gate is governed by the bots-side calibration report (`scripts/mc_calibration_report.py`), not by this card.
 
 ### 🚪 AdaptiveEntryAgent
 * **Headline Metric:** `Filter Selectivity` (%)

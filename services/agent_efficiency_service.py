@@ -1324,6 +1324,45 @@ class AgentEfficiencyService:
             ),
         }
 
+        # #544: fleet pre-trade Monte Carlo status (bots#544). Counts sum
+        # across bots; last-probabilities are per-symbol snapshots, so the
+        # fleet card shows the max (labelled "Max ..."), never a pretend
+        # average. Gate-active wins over shadow, mirroring the strongest-
+        # policy rule above: one TOTAL_RETURN bot in gate mode must not be
+        # hidden behind other bots still shadowing.
+        def _mc_num(value):
+            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+        _mc_gate_active = any(
+            bool(b.get("mc_enabled", False)) and b.get("mc_shadow_mode", True) is False
+            for b in overview_docs
+        )
+        _mc_p_assign = [
+            _v for _v in (_mc_num(b.get("mc_last_p_assignment")) for b in overview_docs)
+            if _v is not None
+        ]
+        _mc_p_stop = [
+            _v for _v in (_mc_num(b.get("mc_last_p_stop_hit")) for b in overview_docs)
+            if _v is not None
+        ]
+        _mc_metrics = {
+            "mc_enabled": any(b.get("mc_enabled", False) for b in overview_docs),
+            "mc_shadow_mode": not _mc_gate_active,
+            "mc_gate_active": _mc_gate_active,
+            "mc_evaluations": sum(
+                int(b.get("mc_evaluations") or 0)
+                if isinstance(b.get("mc_evaluations"), (int, float)) else 0
+                for b in overview_docs
+            ),
+            "mc_gate_defers": sum(
+                int(b.get("mc_gate_defers") or 0)
+                if isinstance(b.get("mc_gate_defers"), (int, float)) else 0
+                for b in overview_docs
+            ),
+            "mc_last_p_assignment": max(_mc_p_assign) if _mc_p_assign else None,
+            "mc_last_p_stop_hit": max(_mc_p_stop) if _mc_p_stop else None,
+        }
+
         orchestrator_score = AgentScoreCard(
             agent_name="AgentOrchestrator",
             status="HEALTHY" if orchestrator_match_rate >= 0.8 else "DEGRADED",
@@ -1334,9 +1373,12 @@ class AgentEfficiencyService:
                 "conflict_arbitration_count": conflict_arbitrations,
                 "shadowed_rule_ratio": 0.0,
                 **_ml_metrics,
+                **_mc_metrics,
             },
             summary="Arbitrates high-level regime posture and resolves exit conflicts. "
-                    "ML exit arbitration metrics reflect Pillar 1 dynamic learned precedence."
+                    "ML exit arbitration metrics reflect Pillar 1 dynamic learned precedence; "
+                    "MC metrics reflect #544 pre-trade Monte Carlo simulation (shadow recording "
+                    "vs TOTAL_RETURN gate)."
         )
 
         # #646 visualization: dedicated MLExitArbitrator scorecard. Dormant-
