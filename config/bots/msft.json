@@ -66,13 +66,9 @@
   },
   "adaptive_pnl": {
     "enable_adaptive_pnl": true,
-    "streak_dampener_enabled": true,
-    "max_consecutive_losses": 3,
-    "streak_reduction_factor": 0.5,
     "break_even_lock_r_multiple": 1.0,
     "time_decay_enabled": true,
     "time_decay_max_days": 10.0,
-    "time_decay_tighten_pct": 0.5,
     "scale_out_enabled": true,
     "scale_out_target_r": 1.5,
     "scale_out_pct": 0.5,

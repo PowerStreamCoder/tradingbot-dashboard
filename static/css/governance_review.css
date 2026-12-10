@@ -97,7 +97,7 @@
     color: #2ecc71;
 }
 
-.chip-reverted, .chip-rollback, .chip-rejected {
+.chip-reverted, .chip-rollback, .chip-rejected, .chip-blocked {
     background: rgba(231, 76, 60, 0.15);
     color: #e74c3c;
 }

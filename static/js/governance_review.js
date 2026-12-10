@@ -539,6 +539,15 @@ function formatDecisionBadge(decision, engine, status) {
     if (d === 'rejected') {
         return `<span class="chip chip-rejected" title="Rejected by operator">✕ Rejected</span>`;
     }
+    if (d === 'persist_refused') {
+        return `<span class="chip chip-blocked" title="Threshold persist to adaptive config was refused — live config unchanged (bots#679 H1)">⛔ Persist Refused</span>`;
+    }
+    if (d === 'revert_persist_unpersisted') {
+        return `<span class="chip chip-blocked" title="Pull-back revert applied live but could not be persisted — disk still holds the nudged value (bots#688)">⛔ Revert Unpersisted</span>`;
+    }
+    if (d === 'gate_rejected') {
+        return `<span class="chip chip-blocked" title="Blocked by the learned-write governance gate — nothing applied">⛔ Gate Rejected</span>`;
+    }
 
     // When decision is empty or unreviewed:
     const eng = String(engine || '').toLowerCase().trim();
@@ -564,6 +573,9 @@ function formatStatusBadge(status) {
     }
     if (s === 'reverted' || s === 'rollback') {
         return `<span class="dash-status-pill danger"><span class="status-pulse red"></span>Reverted</span>`;
+    }
+    if (s === 'blocked') {
+        return `<span class="dash-status-pill danger"><span class="status-pulse red"></span>Blocked</span>`;
     }
     if (s === 'pending' || s === 'pending_review') {
         return `<span class="dash-status-pill pending"><span class="status-pulse amber"></span>Pending</span>`;
