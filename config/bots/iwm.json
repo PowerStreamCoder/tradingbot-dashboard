@@ -110,7 +110,7 @@
     "max_cluster_concurrent_positions": 2,
     "_portfolio_risk_note": "Issue #573: cluster assignment + cap are per-symbol; fleet-wide caps live in profiles/{paper,live}.json.",
     "strategy_intent": "SURFACE_ALL",
-    "_comment_cc_min_hold": "Churn-exit deferral floor. 96h, NOT 24h: measured, a 24h floor lets churn exits back in almost immediately and 30/37 calls close in under 6h, which destroys the overlay. At 96h the median call hold is 24h with only 8/36 under 6h. Defers profit_target / trailing_stop / intraday_peak_giveback_shield / break_even_lock_exit / partial_scale_out while a call is open. Hard risk controls (emergency, stop_loss, atr_stop, overnight_gap, regime_flip, sma_slope) and the terminal time exits are never deferred. Effect: PF 0.96 -> 1.07, max drawdown 18.85% -> 8.65%.",
+    "_comment_cc_min_hold": "RETIRED: cc_income_mode_min_hold_hours was removed (runtime CC refactor; setting it fails validation). _income_mode_min_hold_seconds() returns 0.0 and churn-exit deferral is disabled — INCOME has no fixed hold floor or minimum holding period (bots#502; measured median stock hold ~21-22h, core-capped at 144h). Do not re-add the key. Historical (when the 96h deferral floor was active): measured PF 0.96 -> 1.07, max drawdown 18.85% -> 8.65%.",
     "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) — COVERED_CALL_INCOME is no longer a valid strategy_intent."
   },
   "macro_signals": {
