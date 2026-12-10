@@ -279,9 +279,20 @@ function getAgentSubmetrics(agentName, metrics) {
             } else {
                 mlValue = m.ml_exit_arbitration_enabled ? "Enabled" : "Static";
             }
+            // #544: never show a bare simulation "Enabled" either — surface
+            // the resolved mode. Shadow = recording only (decisions
+            // unchanged); Gate = TOTAL_RETURN deferrals live.
+            const mcValue = !m.mc_enabled
+                ? "Off"
+                : (m.mc_gate_active ? "Gate (TOTAL_RETURN)" : "Shadow (recording)");
             return [
                 { label: "ML Arbitration", value: mlValue },
-                { label: "ML Invocations", value: String(m.ml_arbitration_invocations ?? 0) }
+                { label: "ML Invocations", value: String(m.ml_arbitration_invocations ?? 0) },
+                { label: "MC Simulation", value: mcValue },
+                { label: "MC Evaluations", value: String(m.mc_evaluations ?? 0) },
+                { label: "MC Gate Defers", value: String(m.mc_gate_defers ?? 0) },
+                { label: "Max P(Assignment)", value: formatPct(m.mc_last_p_assignment) },
+                { label: "Max P(Stop Hit)", value: formatPct(m.mc_last_p_stop_hit) }
             ];
         }
         case "MLExitArbitrator": {

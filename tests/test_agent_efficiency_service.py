@@ -328,6 +328,62 @@ class TestAgentEfficiencyService(unittest.TestCase):
         self.assertEqual(metrics["ml_exit_model_trained_at"], 1_800_000_000.0)
         self.assertTrue(metrics["ml_exit_model_validation_approved"])
 
+    def test_mc_metrics_aggregation_shadow_gate_and_legacy(self):
+        """bots#544: fleet MC status aggregates from bot_overview mc_* docs.
+
+        Shadow counts sum and last-probabilities surface as fleet max;
+        one gate-active bot wins over shadow peers; legacy docs without
+        mc_* fields read as disabled/zero/None, never crash.
+        """
+        def docs(**overrides_by_symbol):
+            base = [
+                {"symbol": "NVDA", "regime_status": "BULL",
+                 "strategy_intent": "TREND_MOMENTUM_GROWTH"},
+                {"symbol": "IWM", "regime_status": "NEUTRAL",
+                 "strategy_intent": "NEUTRAL_RANGE_HARVEST"},
+            ]
+            for d in base:
+                d.update(overrides_by_symbol.get(d["symbol"], {}))
+            return base
+
+        def metrics_for(overview):
+            svc = AgentEfficiencyService(db=_FakeDb({"bot_overview": overview}))
+            return svc.get_summary()["agent_scores"]["AgentOrchestrator"]["metrics"]
+
+        # Shadow fleet: evaluations sum, probabilities max.
+        m = metrics_for(docs(
+            NVDA={"mc_enabled": True, "mc_shadow_mode": True, "mc_evaluations": 10,
+                  "mc_gate_defers": 0, "mc_last_p_assignment": 0.3, "mc_last_p_stop_hit": 0.2},
+            IWM={"mc_enabled": True, "mc_shadow_mode": True, "mc_evaluations": 5,
+                 "mc_gate_defers": 0, "mc_last_p_assignment": 0.7, "mc_last_p_stop_hit": 0.1},
+        ))
+        self.assertTrue(m["mc_enabled"])
+        self.assertTrue(m["mc_shadow_mode"])
+        self.assertFalse(m["mc_gate_active"])
+        self.assertEqual(m["mc_evaluations"], 15)
+        self.assertEqual(m["mc_gate_defers"], 0)
+        self.assertEqual(m["mc_last_p_assignment"], 0.7)
+        self.assertEqual(m["mc_last_p_stop_hit"], 0.2)
+
+        # One gate-active bot wins over a shadowing peer.
+        m = metrics_for(docs(
+            NVDA={"mc_enabled": True, "mc_shadow_mode": False, "mc_evaluations": 3,
+                  "mc_gate_defers": 2, "mc_last_p_assignment": 0.9, "mc_last_p_stop_hit": 0.4},
+            IWM={"mc_enabled": True, "mc_shadow_mode": True, "mc_evaluations": 5,
+                 "mc_gate_defers": 0, "mc_last_p_assignment": 0.7, "mc_last_p_stop_hit": 0.1},
+        ))
+        self.assertTrue(m["mc_gate_active"])
+        self.assertFalse(m["mc_shadow_mode"])
+        self.assertEqual(m["mc_gate_defers"], 2)
+
+        # Legacy docs (pre-#544 bots): disabled, zeroed, None probabilities.
+        m = metrics_for(docs())
+        self.assertFalse(m["mc_enabled"])
+        self.assertFalse(m["mc_gate_active"])
+        self.assertEqual(m["mc_evaluations"], 0)
+        self.assertIsNone(m["mc_last_p_assignment"])
+        self.assertIsNone(m["mc_last_p_stop_hit"])
+
     def test_ml_exit_card_status_mapping_and_fleet_health(self):
         """#646 viz: dedicated MLExitArbitrator card; stub=PAUSED (fleet stays
         HEALTHY), revoked=DEGRADED (fleet DEGRADED), approved=HEALTHY."""
