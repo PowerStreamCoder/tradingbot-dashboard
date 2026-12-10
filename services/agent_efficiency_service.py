@@ -1370,6 +1370,8 @@ class AgentEfficiencyService:
             headline_metric_value=f"{round(orchestrator_match_rate * 100, 1)}%",
             metrics={
                 "intent_match_rate": orchestrator_match_rate,
+                "intent_matches": intent_matches,
+                "total_regime_checks": total_regime_checks,
                 "conflict_arbitration_count": conflict_arbitrations,
                 "shadowed_rule_ratio": 0.0,
                 **_ml_metrics,
@@ -1420,18 +1422,31 @@ class AgentEfficiencyService:
         giveback_saved_total = 0.0
         breakeven_locks_activated = 0
         breakeven_green_closes = 0
+        # Card-parity verification fields (same fetched actions, no new queries):
+        # how many R samples back the mean, how many actually gave back peak
+        # profit, and the largest single save — so the headline R and the
+        # giveback total can be sanity-checked at a glance.
+        giveback_events_count = 0
+        total_peak_unrealized_pnl = 0.0
+        max_single_giveback_saved = 0.0
 
         for a in actions:
             a_type = a.get("action_type", "")
             outcome = a.get("outcome") or {}
             r = a.get("realized_r") if a.get("realized_r") is not None else outcome.get("realized_r")
-            if r is not None:
+            if isinstance(r, (int, float)) and not isinstance(r, bool):
                 r_multiples.append(float(r))
 
-            peak_unrealized = a.get("context", {}).get("peak_unrealized_pnl", 0.0)
+            peak_unrealized = (a.get("context") or {}).get("peak_unrealized_pnl", 0.0)
             final_pnl = a.get("final_pnl") if a.get("final_pnl") is not None else outcome.get("final_pnl", 0.0)
-            if peak_unrealized > 0 and final_pnl is not None:
-                giveback_saved_total += max(0.0, float(peak_unrealized) - float(final_pnl))
+            if isinstance(peak_unrealized, (int, float)) and not isinstance(peak_unrealized, bool):
+                total_peak_unrealized_pnl += max(0.0, float(peak_unrealized))
+                if peak_unrealized > 0 and final_pnl is not None:
+                    saved = max(0.0, float(peak_unrealized) - float(final_pnl))
+                    giveback_saved_total += saved
+                    max_single_giveback_saved = max(max_single_giveback_saved, saved)
+                    if saved > 0:
+                        giveback_events_count += 1
 
             if "break_even" in a_type:
                 breakeven_locks_activated += 1
@@ -1440,6 +1455,10 @@ class AgentEfficiencyService:
 
         mean_r = round(sum(r_multiples) / len(r_multiples), 2) if r_multiples else 0.0
         be_conversion = round(breakeven_green_closes / breakeven_locks_activated, 3) if breakeven_locks_activated else None
+        positive_r_rate = (
+            round(sum(1 for v in r_multiples if v > 0) / len(r_multiples), 3)
+            if r_multiples else None
+        )
 
         pnl_agent_score = AgentScoreCard(
             agent_name="AdaptivePnLAgent",
@@ -1448,9 +1467,16 @@ class AgentEfficiencyService:
             headline_metric_value=f"{mean_r}R",
             metrics={
                 "realized_r_mean": mean_r,
+                "r_sample_count": len(r_multiples),
+                "positive_r_count": sum(1 for v in r_multiples if v > 0),
+                "positive_r_rate": positive_r_rate,
                 "giveback_saved_total": round(giveback_saved_total, 2),
+                "giveback_events_count": giveback_events_count,
+                "total_peak_unrealized_pnl": round(total_peak_unrealized_pnl, 2),
+                "max_single_giveback_saved": round(max_single_giveback_saved, 2),
                 "breakeven_conversion_rate": be_conversion,
                 "breakeven_locks_count": breakeven_locks_activated,
+                "breakeven_green_closes": breakeven_green_closes,
             },
             summary="Manages in-flight risk, locks break-even stops, and guards peak unrealized profits."
         )
@@ -1461,16 +1487,26 @@ class AgentEfficiencyService:
         opportunity_cost_delta = 0.0
         assignments_avoided = 0
         assignments_total = 0
+        # Card-parity verification fields: the capped-upside total behind the
+        # opportunity-cost delta, explicit assigned count, and mean premium
+        # per event so the harvested total can be reconciled at a glance.
+        equity_upside_capped_total = 0.0
+        assigned_count = 0
 
         for a in actions:
             if "covered_call" in a.get("action_type", "") or "option" in a.get("action_type", ""):
-                ctx = a.get("context", {})
+                ctx = a.get("context") or {}
                 prem = ctx.get("premium_harvested", 0.0)
                 capped_gain = ctx.get("equity_upside_capped", 0.0)
-                option_premium_harvested += float(prem)
-                opportunity_cost_delta += (float(prem) - float(capped_gain))
+                prem_val = float(prem) if isinstance(prem, (int, float)) and not isinstance(prem, bool) else 0.0
+                capped_val = float(capped_gain) if isinstance(capped_gain, (int, float)) and not isinstance(capped_gain, bool) else 0.0
+                option_premium_harvested += prem_val
+                equity_upside_capped_total += capped_val
+                opportunity_cost_delta += (prem_val - capped_val)
                 if ctx.get("assigned") is False:
                     assignments_avoided += 1
+                elif ctx.get("assigned") is True:
+                    assigned_count += 1
                 assignments_total += 1
 
         cc_avoidance_rate = round(assignments_avoided / assignments_total, 3) if assignments_total else 1.0
@@ -1484,6 +1520,15 @@ class AgentEfficiencyService:
                 "premium_harvested_total": round(option_premium_harvested, 2),
                 "opportunity_cost_delta": round(opportunity_cost_delta, 2),
                 "assignment_avoidance_rate": cc_avoidance_rate,
+                "covered_call_events_count": assignments_total,
+                "assignments_total": assignments_total,
+                "assignments_avoided": assignments_avoided,
+                "assigned_count": assigned_count,
+                "equity_upside_capped_total": round(equity_upside_capped_total, 2),
+                "mean_premium_per_event": (
+                    round(option_premium_harvested / assignments_total, 2)
+                    if assignments_total else None
+                ),
             },
             summary="Harvests options premium in neutral regimes and protects downside basis."
         )
@@ -1583,6 +1628,13 @@ class AgentEfficiencyService:
             if c.get("status") in ("approved", "accepted", "applied", "modified")
         )
         adoption_rate = round(accepted_candidates / total_candidates, 3) if total_candidates else None
+        # Card-parity verification fields: full status mix over the same
+        # (archived/expired/suppressed-filtered) population used above, so
+        # pending/rejected/modified queues are visible, not just adoption.
+        candidates_by_status: Dict[str, int] = {}
+        for c in learning_cands:
+            status_key = str(c.get("status") or "pending_review")
+            candidates_by_status[status_key] = candidates_by_status.get(status_key, 0) + 1
 
         learning_score = AgentScoreCard(
             agent_name="LearningEngine",
@@ -1593,16 +1645,27 @@ class AgentEfficiencyService:
                 "candidates_generated": total_candidates,
                 "candidates_accepted": accepted_candidates,
                 "adoption_rate": adoption_rate,
+                "candidates_by_status": candidates_by_status,
+                "pending_review_count": candidates_by_status.get("pending_review", 0),
+                "rejected_count": candidates_by_status.get("rejected", 0),
+                "modified_count": candidates_by_status.get("modified", 0),
             },
             summary="Generates offline optimization proposals and parameter recommendations."
         )
 
-        # 8. Agent 7: TradeLogAuditor
+        # 8. Agent 8: TradeLogAuditor
         # Pass rate over the registered check set (registry v1.1.0 = 25 checks),
         # anomaly severity. (Was hardcoded /14.0 when the registry had 14 checks.)
         total_findings = len(audit_findings)
         critical_anomalies = sum(1 for f in audit_findings if f.get("severity") in ("CRITICAL", "HIGH"))
         auditor_pass_rate = round(max(0.0, 1.0 - (critical_anomalies / float(REGISTERED_AUDITOR_CHECKS))), 2)
+        # Card-parity verification fields: severity mix behind the combined
+        # critical_findings count (kept name-compatible), so CRITICAL vs HIGH
+        # vs lower severities can be verified without opening the audit tab.
+        severity_counts: Dict[str, int] = {}
+        for f in audit_findings:
+            sev_key = str(f.get("severity") or "UNKNOWN").strip().upper() or "UNKNOWN"
+            severity_counts[sev_key] = severity_counts.get(sev_key, 0) + 1
 
         auditor_score = AgentScoreCard(
             agent_name="TradeLogAuditor",
@@ -1614,6 +1677,10 @@ class AgentEfficiencyService:
                 "registered_checks": REGISTERED_AUDITOR_CHECKS,
                 "total_findings": total_findings,
                 "critical_findings": critical_anomalies,
+                "severity_counts": severity_counts,
+                "critical_severity_count": severity_counts.get("CRITICAL", 0),
+                "high_severity_count": severity_counts.get("HIGH", 0),
+                "non_critical_findings": max(0, total_findings - critical_anomalies),
             },
             summary=f"Reconciles broker fills with internal logs across {REGISTERED_AUDITOR_CHECKS} registered deterministic checks."
         )
@@ -1635,6 +1702,7 @@ class AgentEfficiencyService:
         result = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "active_bots": ACTIVE_SYMBOLS,
+            "agent_count": 8,
             "fleet_health": fleet_health,
             "aggregate_alpha": {
                 "rolling_effectiveness": rolling_s,

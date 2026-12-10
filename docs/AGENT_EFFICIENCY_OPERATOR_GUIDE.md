@@ -38,7 +38,7 @@ The dashboard is accessible from the top navigation bar via the **`🤖 Agent Ef
 ├────────────────────────────────────────────────────────────────────────┤
 │ 3. Aggregate Alpha Strip (Rolling S, Giveback Saved, Harvested Yield)  │
 ├────────────────────────────────────────────────────────────────────────┤
-│ 4. 7-Agent Fleet Scorecard Grid (Status pills, Headline metrics)       │
+│ 4. 8-Agent Fleet Scorecard Grid (Status pills, Headline metrics)       │
 ├────────────────────────────────────────────────────────────────────────┤
 │ 5. Filter Toolbar: Symbol [All/NVDA/IWM/...] | Agent Focus | Window    │
 ├────────────────────────────────────────────────────────────────────────┤
@@ -55,7 +55,7 @@ The dashboard is accessible from the top navigation bar via the **`🤖 Agent Ef
 
 ## 3. Interpreting Agent Scorecards & KPIs
 
-Each of the 7 autonomous agents displays an operational status pill (`HEALTHY`, `DEGRADED`, `STALLED`, `PAUSED`) and key efficiency indicators:
+Each of the 8 autonomous agents displays an operational status pill (`HEALTHY`, `DEGRADED`, `STALLED`, `PAUSED`) and key efficiency indicators:
 
 ### 🎯 AgentOrchestrator
 * **Headline Metric:** `Intent Match Rate` (%)

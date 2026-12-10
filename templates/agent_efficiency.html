@@ -11,7 +11,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
     <!-- Stylesheets -->
     <link rel="stylesheet" href="/static/css/bot_focus.css?v=2.9.1">
-    <link rel="stylesheet" href="/static/css/agent_efficiency.css?v=1.1.0">
+    <link rel="stylesheet" href="/static/css/agent_efficiency.css?v=1.2.0">
     <!-- Chart.js -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 </head>
@@ -23,7 +23,7 @@
                 <h1>
                     <span class="bot-icon">🤖</span>
                     Agent Efficiency &amp; Monitoring
-                    <span class="statement-account-pill">7-Agent Autonomous Fleet</span>
+                    <span class="statement-account-pill">8-Agent Autonomous Fleet</span>
                 </h1>
                 <div class="bot-metadata">
                     <div class="metadata-pill-badge" title="Overall fleet health status">
@@ -35,7 +35,7 @@
                     <div class="metadata-pill-badge" title="Active autonomous agents in loop">
                         <span class="badge-icon">⚙️</span>
                         <span class="label">Agents:</span>
-                        <span class="value font-mono">7 Active</span>
+                        <span class="value font-mono" id="agentCountVal">8 Active</span>
                     </div>
                     <span class="metadata-separator">|</span>
                     <div class="metadata-pill-badge" title="Timestamp of latest efficiency telemetry aggregation">
@@ -120,7 +120,7 @@
             </div>
         </div>
 
-        <!-- 7-Agent Fleet Overview Grid -->
+        <!-- 8-Agent Fleet Overview Grid -->
         <section class="fleet-section" aria-label="Autonomous Agent Fleet Scorecard">
             <div class="section-header-bar">
                 <div class="section-title-group">
@@ -245,6 +245,6 @@
     </div>
 
     <!-- Script -->
-    <script src="/static/js/agent_efficiency.js?v=1.1.0"></script>
+    <script src="/static/js/agent_efficiency.js?v=1.2.0"></script>
 </body>
 </html>

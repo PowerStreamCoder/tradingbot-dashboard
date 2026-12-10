@@ -116,7 +116,11 @@ def test_agent_efficiency_page_authenticated(client):
     assert response.status_code == 200
     assert "text/html" in response.headers.get("content-type", "")
     assert "Agent Efficiency" in response.text
+    # Fleet is 8 agents (incl. MLExitArbitrator), not the stale 7.
+    assert "8-Agent Autonomous Fleet" in response.text
+    assert "7-Agent" not in response.text
     for expected_id in (
+        "agentCountVal",
         "agentFleetGrid",
         "clearAgentFocusBtn",
         "effectivenessScopePill",

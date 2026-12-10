@@ -164,6 +164,14 @@ function updateFocusControls() {
 }
 
 function renderSummary(summary) {
+    const agentCountEl = document.getElementById("agentCountVal");
+    if (agentCountEl) {
+        const count = Number(summary.agent_count)
+            || Object.keys(summary.agent_scores || {}).length
+            || 8;
+        agentCountEl.textContent = `${count} Active`;
+    }
+
     const healthBadge = document.getElementById("fleetHealthBadge");
     if (healthBadge) {
         healthBadge.textContent = summary.fleet_health || "UNKNOWN";
@@ -264,6 +272,39 @@ function formatPct(ratio) {
     return `${(Number(ratio) * 100).toFixed(1)}%`;
 }
 
+function formatCount(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
+    return String(Number(value).toLocaleString("en-US"));
+}
+
+function formatMoneyOrDash(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
+    return formatCurrency(Number(value));
+}
+
+// Compact "top entries" rendering for dict breakdowns (block reasons,
+// quality bands, statuses, severities): "rvol_too_low ×3 · portfolio ×2".
+// Returns "—" for empty/missing dicts so stale payloads degrade gracefully.
+function formatBreakdown(dict, maxEntries = 2) {
+    if (!dict || typeof dict !== "object") return "—";
+    const entries = Object.entries(dict)
+        .filter(([, v]) => Number.isFinite(Number(v)) && Number(v) > 0)
+        .sort((a, b) => Number(b[1]) - Number(a[1]));
+    if (entries.length === 0) return "—";
+    const shown = entries.slice(0, maxEntries)
+        .map(([k, v]) => `${k} ×${Number(v)}`)
+        .join(" · ");
+    return entries.length > maxEntries ? `${shown} · +${entries.length - maxEntries}` : shown;
+}
+
+function topBreakdownKey(dict) {
+    if (!dict || typeof dict !== "object") return "—";
+    const entries = Object.entries(dict)
+        .filter(([, v]) => Number.isFinite(Number(v)) && Number(v) > 0)
+        .sort((a, b) => Number(b[1]) - Number(a[1]));
+    return entries.length ? `${entries[0][0]} ×${Number(entries[0][1])}` : "—";
+}
+
 function getAgentSubmetrics(agentName, metrics) {
     const m = metrics || {};
     switch (agentName) {
@@ -286,6 +327,7 @@ function getAgentSubmetrics(agentName, metrics) {
                 ? "Off"
                 : (m.mc_gate_active ? "Gate (TOTAL_RETURN)" : "Shadow (recording)");
             return [
+                { label: "Intent Checks", value: (m.total_regime_checks === undefined ? "—" : `${m.intent_matches ?? 0} / ${m.total_regime_checks}`) },
                 { label: "ML Arbitration", value: mlValue },
                 { label: "ML Invocations", value: String(m.ml_arbitration_invocations ?? 0) },
                 { label: "MC Simulation", value: mcValue },
@@ -313,34 +355,69 @@ function getAgentSubmetrics(agentName, metrics) {
             ];
         }
         case "AdaptiveEntryAgent":
+            // Parity with the ML/Orchestrator cards (~7 rows): funnel counts,
+            // win quality, opportunity-engine confidence, and the dominant
+            // block/band so selectivity can be verified, not just asserted.
             return [
-                { label: "Signals Eval", value: String(m.total_signals_evaluated ?? 0) },
-                { label: "Admitted Win", value: formatPct(m.admitted_win_rate) }
+                { label: "Signals Eval", value: formatCount(m.total_signals_evaluated) },
+                { label: "Admitted", value: formatCount(m.admitted_candidates) },
+                { label: "Rejected", value: formatCount(m.rejected_candidates) },
+                { label: "Admitted Win", value: formatPct(m.admitted_win_rate) },
+                { label: "Opp. Candidates", value: formatCount(m.opportunity_candidate_count) },
+                { label: "Mean Confidence", value: m.mean_opportunity_confidence === null || m.mean_opportunity_confidence === undefined ? "—" : Number(m.mean_opportunity_confidence).toFixed(2) },
+                { label: "Top Block / Band", value: (m.pre_queue_blocks && Object.keys(m.pre_queue_blocks).length ? topBreakdownKey(m.pre_queue_blocks) : topBreakdownKey(m.opportunity_quality_bands)) }
             ];
         case "AdaptivePnLAgent":
             return [
-                { label: "Giveback Saved", value: formatCurrency(m.giveback_saved_total) },
-                { label: "BE Locks", value: String(m.breakeven_locks_count ?? 0) }
+                { label: "Giveback Saved", value: formatMoneyOrDash(m.giveback_saved_total) },
+                { label: "BE Locks", value: formatCount(m.breakeven_locks_count) },
+                { label: "BE Green Closes", value: formatCount(m.breakeven_green_closes) },
+                { label: "BE Conversion", value: formatPct(m.breakeven_conversion_rate) },
+                { label: "R Samples", value: formatCount(m.r_sample_count) },
+                { label: "Positive R", value: m.positive_r_rate === null || m.positive_r_rate === undefined ? "—" : `${formatCount(m.positive_r_count)} (${formatPct(m.positive_r_rate)})` },
+                { label: "Max Giveback Saved", value: formatMoneyOrDash(m.max_single_giveback_saved) }
             ];
         case "AdaptiveCoveredCallAgent":
             return [
-                { label: "Opp. Cost Δ", value: formatCurrency(m.opportunity_cost_delta) },
-                { label: "Assign. Avoid", value: formatPct(m.assignment_avoidance_rate) }
+                { label: "Opp. Cost Δ", value: formatMoneyOrDash(m.opportunity_cost_delta) },
+                { label: "Assign. Avoid", value: formatPct(m.assignment_avoidance_rate) },
+                { label: "CC Events", value: formatCount(m.covered_call_events_count ?? m.assignments_total) },
+                { label: "Avoided / Total", value: (m.assignments_avoided === undefined && m.assignments_total === undefined) ? "—" : `${m.assignments_avoided ?? 0} / ${m.assignments_total ?? 0}` },
+                { label: "Assigned", value: formatCount(m.assigned_count) },
+                { label: "Capped Upside", value: formatMoneyOrDash(m.equity_upside_capped_total) },
+                { label: "Mean Premium / Event", value: formatMoneyOrDash(m.mean_premium_per_event) }
             ];
         case "AdaptiveFeedbackEngine":
+            // Backend already computes CF provenance + governance; surface
+            // them here (previously only Helped/Hurt + CB trips rendered).
             return [
                 { label: "Helped / Hurt", value: `${m.helped_actions_count ?? 0} / ${m.hurt_actions_count ?? 0}` },
-                { label: "CB Trips", value: String(m.circuit_breaker_trips ?? 0) }
+                { label: "CF Coverage", value: formatPct(m.cf_coverage) },
+                { label: "CF Exact / Model", value: (m.cf_exact_count === undefined && m.cf_model_based_count === undefined) ? "—" : `${m.cf_exact_count ?? 0} / ${m.cf_model_based_count ?? 0}` },
+                { label: "Unattributed", value: formatCount(m.unattributed_count) },
+                { label: "CF Confidence Avg", value: m.cf_confidence_avg === null || m.cf_confidence_avg === undefined ? "—" : Number(m.cf_confidence_avg).toFixed(2) },
+                { label: "Applied / Reverted", value: `${m.applied_changes_count ?? 0} / ${m.reverted_changes_count ?? m.circuit_breaker_trips ?? 0}` },
+                { label: "Unresolved Rate", value: formatPct((m.governance || {}).unresolved_action_rate) }
             ];
         case "LearningEngine":
             return [
-                { label: "Candidates", value: String(m.candidates_generated ?? 0) },
-                { label: "Accepted", value: String(m.candidates_accepted ?? 0) }
+                { label: "Candidates", value: formatCount(m.candidates_generated) },
+                { label: "Accepted", value: formatCount(m.candidates_accepted) },
+                { label: "Pending Review", value: formatCount(m.pending_review_count) },
+                { label: "Rejected", value: formatCount(m.rejected_count) },
+                { label: "Modified", value: formatCount(m.modified_count) },
+                { label: "Adoption", value: formatPct(m.adoption_rate) },
+                { label: "Status Mix", value: formatBreakdown(m.candidates_by_status) }
             ];
         case "TradeLogAuditor":
             return [
-                { label: "Total Findings", value: String(m.total_findings ?? 0) },
-                { label: "Critical / High", value: String(m.critical_findings ?? 0) }
+                { label: "Total Findings", value: formatCount(m.total_findings) },
+                { label: "Critical", value: formatCount(m.critical_severity_count) },
+                { label: "High", value: formatCount(m.high_severity_count) },
+                { label: "Critical / High", value: formatCount(m.critical_findings) },
+                { label: "Non-Critical", value: formatCount(m.non_critical_findings) },
+                { label: "Registered Checks", value: formatCount(m.registered_checks) },
+                { label: "Severity Mix", value: formatBreakdown(m.severity_counts) }
             ];
         default:
             return [];
@@ -352,7 +429,7 @@ function renderAgentGrid(agentScores) {
     if (!grid) return;
 
     const entries = Object.entries(agentScores || {});
-    grid.classList.toggle("fleet-count-7", entries.length === 7);
+    grid.classList.toggle("fleet-count-8", entries.length === 8);
 
     if (entries.length === 0) {
         grid.innerHTML = `<div class="agent-fleet-empty">No agent telemetry available.</div>`;
@@ -370,7 +447,7 @@ function renderAgentGrid(agentScores) {
                 ${submetrics.map(item => `
                     <div class="agent-submetric">
                         <span class="agent-submetric-label">${escapeHtml(item.label)}</span>
-                        <span class="agent-submetric-val">${escapeHtml(item.value)}</span>
+                        <span class="agent-submetric-val" title="${escapeHtml(item.value)}">${escapeHtml(item.value)}</span>
                     </div>
                 `).join("")}
             </div>
