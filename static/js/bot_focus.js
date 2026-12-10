@@ -1429,16 +1429,15 @@ function renderBotParameters(params) {
             category: 'adaptive',
             icon: '⚡',
             title: 'Adaptive PnL & Scaling',
-            desc: 'Dynamic profit locking, giveback protection, streak dampeners, and scaling',
+            desc: 'Dynamic profit locking, giveback protection, and scaling',
             rows: [
                 { key: 'Adaptive PnL Engine', val: fmtParamPill(params.adaptive_pnl?.enable_adaptive_pnl) },
-                { key: 'Streak Loss Dampener', val: fmtParamPill(params.adaptive_pnl?.streak_dampener_enabled, `MAX ${params.adaptive_pnl?.max_consecutive_losses ?? 3} (${(1 - (params.adaptive_pnl?.streak_reduction_factor ?? 0.5)) * 100}% CUT)`, 'DISABLED') },
                 { key: 'Break-Even Stop Lock', val: `<span class="param-val number highlight-blue">${params.adaptive_pnl?.break_even_lock_r_multiple ?? 1.0}R Multiple</span>` },
                 { key: 'Scale-Out Target', val: `<span class="param-val number">${params.adaptive_pnl?.scale_out_target_r ?? 1.5}R (Take ${fmtParamPercent(params.adaptive_pnl?.scale_out_pct ?? 0.5)})</span>` },
                 { key: 'Pyramiding on Trend', val: fmtParamPill(params.adaptive_pnl?.enable_pyramiding, `TRIG ${params.adaptive_pnl?.pyramid_trigger_r_multiple ?? 1.2}R (+${fmtParamPercent(params.adaptive_pnl?.pyramid_add_pct ?? 0.5)})`, 'DISABLED') },
                 { key: 'Peak Giveback Shield', val: fmtParamPill(params.adaptive_pnl?.peak_giveback_shield_enabled, `@ ${params.adaptive_pnl?.peak_giveback_min_r ?? 2.0}R (LOCK ${fmtParamPercent(params.adaptive_pnl?.peak_giveback_protect_pct ?? 0.75)})`, 'DISABLED') },
                 { key: 'Re-Entry Suppression', val: fmtParamPill(params.adaptive_pnl?.re_entry_suppression_enabled, `${params.adaptive_pnl?.re_entry_cooldown_bars ?? 4} BARS COOLDOWN`, 'DISABLED') },
-                { key: 'Time Decay Stop', val: fmtParamPill(params.adaptive_pnl?.time_decay_enabled, `${params.adaptive_pnl?.time_decay_max_days ?? 10}d (TIGHTEN ${fmtParamPercent(params.adaptive_pnl?.time_decay_tighten_pct ?? 0.5)})`, 'DISABLED') },
+                { key: 'Time Decay Stop', val: fmtParamPill(params.adaptive_pnl?.time_decay_enabled, `${params.adaptive_pnl?.time_decay_max_days ?? 10}d`, 'DISABLED') },
                 { key: 'Learned Regimes (Effective)', val: (() => {
                     const eff = params.adaptive_pnl?.effective_thresholds;
                     if (!eff || typeof eff !== 'object' || Object.keys(eff).length === 0) {
@@ -5014,6 +5013,7 @@ function formatExitReason(reason) {
         'break_even_lock_exit': '🔒 Break-Even Lock Exit',
         'time_decay_stagnation': '⌛ Time Decay Stagnation',
         'scale_out_target': '💰 Tier 1 Scale-Out',
+        'scale_out': '💰 Tier 1 Scale-Out',
         'pyramid_add': '📈 Pyramid Scale-In Add',
         'regime_flip_to_bear_loss_cut': '🐻 Regime Flip Loss Cut',
         'regime_flip': '🔄 Regime Flip Exit',

@@ -415,6 +415,12 @@ class AgentEfficiencyService:
             rb["status"] = "reverted"
             rb["pending"] = False
             rb["reverted"] = True
+        elif decision_str in ("persist_refused", "gate_rejected", "revert_persist_unpersisted"):
+            # #688: a blocked write was never applied — do not present it as
+            # pending PF verification.
+            rb["status"] = "blocked"
+            rb["pending"] = False
+            rb["reverted"] = False
         for k in ("baseline_pf", "floor_pf", "measured_pf"):
             if pf_ev.get(k) is not None and rb.get(k) is None:
                 rb[k] = pf_ev[k]
