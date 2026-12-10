@@ -140,14 +140,14 @@ duties — not guaranteed returns. Current status: not achieved.
 - Changelog: `../tradingbot-documentation/CHANGELOG.md`
 
 ## Code Knowledge Graph
-_Auto-updated 2026-12-09. Full graph: `tradingbot-tools/knowledge-graph/output/`_
+_Auto-updated 2026-12-10. Full graph: `tradingbot-tools/knowledge-graph/output/`_
 
 ### Key Classes
 | Class | File | Role |
 |---|---|---|
 | `ActionRecord` | `adaptive_feedback_engine.py` | In-memory mirror of a single Firestore adaptive_action_log d |
 | `AdaptiveCoveredCallAgent` | `adaptive_covered_call_agent.py` | Adaptive Covered Call Agent. |
-| `AdaptiveCoveredCallConfig` | `config.py` | Legacy adaptive CC config container. |
+| `AdaptiveCoveredCallConfig` | `config.py` | AdaptiveCoveredCallAgent config (#645 Option B: live agent). |
 | `AdaptiveEntryAgent` | `adaptive_entry_agent.py` | Regime/volatility/macro adaptivity for the opportunity entry |
 | `AdaptiveEntryConfig` | `config.py` | Adaptive entry-quality tuning for the #528 Opportunity Engin |
 | `AdaptiveFeedbackEngine` | `adaptive_feedback_engine.py` | Records adaptive agent decisions, links outcomes on position |
