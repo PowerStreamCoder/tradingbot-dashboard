@@ -16,8 +16,6 @@
     "max_atr_ratio_for_trailing": 2.0,
     "trailing_stop_pct": 0.04,
     "activation_floor_pct": 0.01,
-    "position_risk_per_trade_pct": 0.01,
-    "position_stop_loss_atr_multiplier": 1.5,
     "position_min_shares": 100,
     "position_max_capital": 60000.0
   },
