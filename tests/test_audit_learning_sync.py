@@ -257,3 +257,38 @@ def test_agent_efficiency_suppression_live_join_and_gate():
     # Non-auditor rows are never suppressed by auditor state.
     non_auditor = {"finding_id": "REGIME_X", "evidence": {"status": "resolved"}}
     assert AgentEfficiencyService._is_suppressed_learning_candidate(non_auditor, {"k1": "resolved"}) is False
+
+
+def test_learning_list_sorts_by_priority_score_desc(auth_client):
+    """Phase 2: severity score is the primary sort (label breaks ties)."""
+    db = _DB(candidates={
+        "low_score_critical": {
+            "finding_id": "low_score_critical", "status": "pending_review",
+            "priority": "critical", "priority_score": 0.0,
+            "created_at": "2026-12-01T00:00:00+00:00",
+        },
+        "high_score_obs": {
+            "finding_id": "high_score_obs", "status": "pending_review",
+            "priority": "high", "priority_score": 95.0,
+            "created_at": "2026-12-10T00:00:00+00:00",
+        },
+        "mid_score": {
+            "finding_id": "mid_score", "status": "pending_review",
+            "priority": "medium", "priority_score": 50.0,
+            "created_at": "2026-12-05T00:00:00+00:00",
+        },
+        "no_score_high": {
+            "finding_id": "no_score_high", "status": "pending_review",
+            "priority": "high",
+            "created_at": "2026-12-02T00:00:00+00:00",
+        },
+    })
+    with patch("main.firestore.Client", return_value=db):
+        res = auth_client.get("/api/learning-candidates")
+
+    assert res.status_code == 200, res.text
+    # Score dominates (95/high first, 50/medium second); at score 0 the
+    # priority label breaks the tie (critical before high).
+    assert [f["finding_id"] for f in res.json()["findings"]] == [
+        "high_score_obs", "mid_score", "low_score_critical", "no_score_high",
+    ]
