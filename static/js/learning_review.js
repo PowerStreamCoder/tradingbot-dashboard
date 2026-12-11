@@ -326,9 +326,15 @@ function renderFindings(findings) {
         return;
     }
 
-    // Sort by priority (high -> medium -> low)
-    const priorityOrder = { high: 0, medium: 1, low: 2 };
-    filtered.sort((a, b) => priorityOrder[a.priority] - priorityOrder[b.priority]);
+    // Sort by severity score (desc), then priority label. The map must cover
+    // every writer priority: a missing key made the comparator return NaN
+    // for critical/opportunity rows (order unspecified).
+    const priorityOrder = { critical: 0, high: 1, medium: 2, low: 3, opportunity: 4 };
+    const scoreOf = (f) => { const s = parseFloat(f.priority_score); return Number.isFinite(s) ? s : 0; };
+    filtered.sort((a, b) =>
+        (scoreOf(b) - scoreOf(a)) ||
+        ((priorityOrder[a.priority] ?? 3) - (priorityOrder[b.priority] ?? 3)) ||
+        String(a.created_at || '').localeCompare(String(b.created_at || '')));
 
     container.innerHTML = filtered.map(finding => {
         const tierBt = renderTierAndBacktest(finding);
@@ -340,9 +346,9 @@ function renderFindings(findings) {
                     <div class="finding-id">${escapeHtml(finding.finding_id)}</div>
                 </div>
                 <div class="badges">
-                    <span class="dash-status-pill ${escapeHtml(finding.priority)}">
-                        <span class="status-pulse ${finding.priority === 'high' ? 'red' : (finding.priority === 'medium' ? 'amber' : 'green')}"></span>
-                        ${escapeHtml(finding.priority.toUpperCase())}
+                    <span class="dash-status-pill ${escapeHtml(finding.priority || 'low')}">
+                        <span class="status-pulse ${(finding.priority === 'critical' || finding.priority === 'high') ? 'red' : (finding.priority === 'medium' ? 'amber' : 'green')}"></span>
+                        ${escapeHtml((finding.priority || 'low').toUpperCase())}
                     </span>
                     <span class="dash-status-pill neutral">${escapeHtml(String(finding.type || '').replace(/_/g, ' ').toUpperCase())}</span>
                     ${finding.status && finding.status !== 'pending_review' ? `<span class="dash-status-pill neutral">${escapeHtml(String(finding.status).toUpperCase())}</span>` : ''}

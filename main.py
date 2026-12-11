@@ -3857,11 +3857,22 @@ async def get_learning_candidates(status: Optional[str] = None,
                 continue
             findings.append(data)
 
-        # Sort by priority (critical -> high -> medium -> low -> opportunity),
-        # then by created date. All values emitted by the writers are ranked.
+        # Sort by severity score (desc), then priority label
+        # (critical -> high -> medium -> low -> opportunity), then created
+        # date. priority_score is the writers' severity signal; sorting on
+        # the label alone buried score-0 criticals under score-95
+        # observations. Missing/non-numeric scores count as 0.
         priority_order = {"critical": 0, "high": 1, "medium": 2, "low": 3,
                           "opportunity": 4}
+
+        def _neg_score(finding):
+            try:
+                return -float(finding.get("priority_score") or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
         findings.sort(key=lambda x: (
+            _neg_score(x),
             priority_order.get(x.get("priority", "low"), 3),
             str(x.get("created_at") or "")
         ), reverse=False)
