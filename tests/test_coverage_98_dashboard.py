@@ -679,15 +679,26 @@ class TestPostApiRequiresAuthentication:
         assert res.status_code != 401
 
     def test_readonly_learning_listing_exemptions_still_open(self):
-        # The listing + stats GETs stay public so the review page can render;
-        # only the POST decision is authenticated.
+        # Phase 4: the unauthenticated listing/stats exemptions were removed.
+        # Unauthenticated reads are 401; with a browser session they stay open
+        # (the review page fetch sends credentials and handles 401).
         client = TestClient(app)
-        with patch("google.cloud.firestore.Client") as mock_fs:
-            mock_db = MagicMock()
-            mock_fs.return_value = mock_db
-            mock_db.collection("learning_candidates").stream.return_value = []
-            assert client.get("/api/learning-candidates").status_code != 401
-        assert client.get("/api/learning-candidates/stats").status_code != 401
+        assert client.get("/api/learning-candidates").status_code == 401
+        assert client.get("/api/learning-candidates/stats").status_code == 401
+
+        session_id = "learning-listing-session"
+        authenticated_sessions[session_id] = datetime.now() + timedelta(hours=2)
+        client.cookies.set("dashboard_session", session_id)
+        try:
+            with patch("google.cloud.firestore.Client") as mock_fs:
+                mock_db = MagicMock()
+                mock_fs.return_value = mock_db
+                mock_db.collection("learning_candidates").stream.return_value = []
+                mock_db.collection("audit_findings").stream.return_value = []
+                assert client.get("/api/learning-candidates").status_code == 200
+                assert client.get("/api/learning-candidates/stats").status_code == 200
+        finally:
+            authenticated_sessions.pop(session_id, None)
 
     def test_options_preflight_is_exempt(self):
         # CORS preflight carries no cookie and must not be 401'd.
