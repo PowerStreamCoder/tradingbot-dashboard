@@ -2028,7 +2028,9 @@ async def get_bot_status(symbol: str, response: Response = None):
             "sma_spread_pct": status_data.get('sma_spread_pct'),  # Bot calculates and writes this
 
             # SMA Crossover Status (new in v2.3.0)
-            "crossover_confirmation": status_data.get('crossover_confirmation'),  # "CONFIRMED", "PENDING (n/m ticks)", or None
+            "crossover_confirmation": status_data.get('crossover_confirmation'),  # "QUEUED", "AWAITING TICK…", "PENDING (n/m ticks)", or None (#706 Item 4)
+            "tick_age_seconds": status_data.get('tick_age_seconds'),  # Age of last tick stream update, or None
+            "last_tick_time": status_data.get('last_tick_time'),  # ISO timestamp of last tick, or None
             "last_crossover": status_data.get('last_crossover'),  # ISO timestamp of last crossover
             "entry_funnel": status_data.get('entry_funnel')  # Confirm-to-fill entry funnel telemetry
         }
