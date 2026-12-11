@@ -294,6 +294,51 @@ def test_learning_list_sorts_by_priority_score_desc(auth_client):
     ]
 
 
+def test_stats_potential_savings_counts_only_authoritative_completed(auth_client):
+    """Phase 3 gate: formulas and advisory deltas never count as savings."""
+    db = _DB(candidates={
+        "auth_ok": {
+            "status": "pending_review", "priority": "high",
+            "backtest_status": "completed",
+            "backtest_results": {
+                "engine": "quick_backtest_eval", "advisory": False,
+                "deltas": {"delta_pnl": 120.0},
+            },
+        },
+        "auth_neg": {
+            "status": "pending_review", "priority": "high",
+            "backtest_status": "completed",
+            "backtest_results": {
+                "engine": "quick_backtest_eval", "advisory": False,
+                "deltas": {"delta_pnl": -50.0},
+            },
+        },
+        "auth_no_deltas": {
+            "status": "pending_review", "priority": "high",
+            "backtest_status": "completed",
+            "backtest_results": {"engine": "quick_backtest_eval", "advisory": False},
+        },
+        "heuristic_advisory": {
+            "status": "pending_review", "priority": "high",
+            "backtest_status": "completed",
+            "backtest_results": {
+                "engine": "heuristic_estimate", "advisory": True,
+                "deltas": {"delta_pnl": 999.0},
+            },
+        },
+        "formula_savings": {
+            "status": "pending_review", "priority": "high",
+            "backtest_status": "not_applicable",
+            "backtest_results": {"potential_savings": 5000.0},
+        },
+    })
+    with patch("main.firestore.Client", return_value=db):
+        res = auth_client.get("/api/learning-candidates/stats")
+
+    assert res.status_code == 200, res.text
+    assert res.json()["potential_savings"] == 120.0
+
+
 def test_learning_list_tolerates_non_numeric_priority_score(auth_client):
     """A malformed priority_score sorts as 0 instead of failing the list."""
     db = _DB(candidates={

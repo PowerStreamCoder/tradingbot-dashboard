@@ -4172,24 +4172,22 @@ async def get_learning_stats(response: Response = None):
             if finding_type in stats["by_type"]:
                 stats["by_type"][finding_type] += 1
 
-            # Calculate potential savings from backtest results.
-            # Supports both shapes: the #269 async backtest worker writes
-            # backtest_results.deltas.delta_pnl; fleet observations write
-            # backtest_results.potential_savings directly. The legacy
-            # pnl_improvement key is still honored for pre-#269 documents.
-            # Only positive contributions count as "potential savings".
-            if status == "pending_review":
+            # Potential savings counts ONLY completed authoritative
+            # simulations (quick_backtest_eval, non-advisory delta_pnl).
+            # Analyzer-authored potential_savings/pnl_improvement are
+            # unvalidated formulas (50%/30%/100% of losses) and heuristic
+            # deltas are advisory estimates — summing either fabricated
+            # money the fleet never validated (Phase 3 gate).
+            if status == "pending_review" and data.get("backtest_status") == "completed":
                 backtest = data.get("backtest_results", {}) or {}
                 deltas = backtest.get("deltas", {}) or {}
-                improvement = 0.0
-                if isinstance(deltas.get("delta_pnl"), (int, float)):
-                    improvement = deltas["delta_pnl"]
-                elif isinstance(backtest.get("potential_savings"), (int, float)):
-                    improvement = backtest["potential_savings"]
-                elif isinstance(backtest.get("pnl_improvement"), (int, float)):
-                    improvement = backtest["pnl_improvement"]
-                if improvement > 0:
-                    stats["potential_savings"] += improvement
+                if (
+                    backtest.get("engine") == "quick_backtest_eval"
+                    and backtest.get("advisory") is not True
+                    and isinstance(deltas.get("delta_pnl"), (int, float))
+                    and deltas["delta_pnl"] > 0
+                ):
+                    stats["potential_savings"] += deltas["delta_pnl"]
 
         if response:
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
