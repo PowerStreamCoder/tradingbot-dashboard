@@ -339,6 +339,31 @@ def test_stats_potential_savings_counts_only_authoritative_completed(auth_client
     assert res.json()["potential_savings"] == 120.0
 
 
+def test_learning_endpoints_require_browser_session(monkeypatch):
+    """Phase 4: no unauthenticated reads; machine key alone cannot decide."""
+    monkeypatch.setattr(main, "BOT_CONTROL_API_KEY", "test-machine-key")
+    client = TestClient(main.app)
+
+    assert client.get("/api/learning-candidates").status_code == 401
+    assert client.get("/api/learning-candidates/stats").status_code == 401
+    # Machine-key-only reads are rejected by the handler session guard.
+    assert client.get(
+        "/api/learning-candidates",
+        headers={"X-API-Key": "test-machine-key"},
+    ).status_code == 401
+    assert client.get(
+        "/api/learning-candidates/stats",
+        headers={"X-API-Key": "test-machine-key"},
+    ).status_code == 401
+    # Machine-key-only decisions are rejected even though middleware admits the key.
+    res = client.post(
+        "/api/learning-candidates/decision",
+        json={"finding_id": "F1", "decision": "approved", "user_notes": "x"},
+        headers={"X-API-Key": "test-machine-key"},
+    )
+    assert res.status_code == 401
+
+
 def test_learning_list_tolerates_non_numeric_priority_score(auth_client):
     """A malformed priority_score sorts as 0 instead of failing the list."""
     db = _DB(candidates={

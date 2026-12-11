@@ -898,8 +898,6 @@ async def check_access_code(request: Request, call_next):
         request.url.path.startswith("/api/bot-params") or  # Allow bot parameter inspection
         request.url.path.startswith("/api/historical-bars/") or  # Allow historical bars for charts
         request.url.path == "/api/logs" or  # Allow logs API for frontend
-        (request.method == "GET" and request.url.path == "/api/learning-candidates") or  # LISTING only; decisions POST require auth
-        (request.method == "GET" and request.url.path == "/api/learning-candidates/stats") or  # read-only stats
         request.url.path.startswith("/api/option-events/") or  # Allow option events API for modal
         request.url.path == "/api/bot-control/current-profile" or  # Allow read-only profile inspection
         request.url.path.startswith("/api/bot-control/verify-flatness/") or  # Allow read-only flatness inspection
@@ -907,7 +905,8 @@ async def check_access_code(request: Request, call_next):
         request.url.path in MACHINE_WRITE_PATHS or  # Allow bot-internal writes (see MACHINE_WRITE_PATHS)
         request.url.path in SENTINEL_INTERNAL_PATHS or  # Token-checked in the handler (bots#214)
         (request.method in ("OPTIONS",))):  # Allow CORS preflight
-        # Allow bot POST requests, health checks, logs, learning endpoints, option events, and bot control without authentication
+        # Allow bot POST requests, health checks, logs, option events, and bot control without authentication.
+        # Learning-candidates endpoints are NOT bypassed (Phase 4): they require a browser session.
         return await call_next(request)
 
     # Machine / API client authorization via BOT_CONTROL_API_KEY
@@ -3805,7 +3804,8 @@ async def learning_review_page():
 
 @app.get("/api/learning-candidates")
 async def get_learning_candidates(status: Optional[str] = None,
-                                  response: Response = None):
+                                  response: Response = None,
+                                  request: Request = None):
     """
     Get learning candidates from Firestore, excluding auditor findings that are
     already resolved in ``audit_findings`` (review them at ``/audit-review``).
@@ -3833,6 +3833,11 @@ async def get_learning_candidates(status: Optional[str] = None,
             ]
         }
     """
+    # Phase 4: browser session required (no unauthenticated reads, no
+    # machine-key reads) — mirrors the audit-status endpoint guard.
+    if not is_valid_session(
+            request.cookies.get("dashboard_session") if request else None):
+        raise HTTPException(status_code=401, detail="Unauthorized")
     try:
         db = firestore.Client()
         findings_ref = db.collection("learning_candidates")
@@ -4007,7 +4012,8 @@ class LearningDecision(BaseModel):
 
 
 @app.post("/api/learning-candidates/decision")
-async def handle_learning_decision(decision: LearningDecision):
+async def handle_learning_decision(decision: LearningDecision,
+                                   request: Request = None):
     """
     Handle user's decision on a learning candidate.
 
@@ -4017,6 +4023,13 @@ async def handle_learning_decision(decision: LearningDecision):
     Returns:
         {"status": "success", "message": "Finding approved"}
     """
+    # Phase 4: browser session required — the X-API-Key machine credential
+    # that passes middleware is deliberately not enough to approve learning
+    # candidates (mirrors the audit-status endpoint guard).
+    if not is_valid_session(
+            request.cookies.get("dashboard_session") if request else None):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
     if decision.decision not in LEARNING_DECISIONS:
         raise HTTPException(
             status_code=400,
@@ -4100,7 +4113,7 @@ async def handle_learning_decision(decision: LearningDecision):
 
 
 @app.get("/api/learning-candidates/stats")
-async def get_learning_stats(response: Response = None):
+async def get_learning_stats(response: Response = None, request: Request = None):
     """
     Get statistics about learning candidates.
 
@@ -4117,6 +4130,9 @@ async def get_learning_stats(response: Response = None):
             "potential_savings": 450.50
         }
     """
+    if not is_valid_session(
+            request.cookies.get("dashboard_session") if request else None):
+        raise HTTPException(status_code=401, detail="Unauthorized")
     try:
         db = firestore.Client()
         findings_ref = db.collection("learning_candidates")
