@@ -12,27 +12,20 @@ function escapeHtml(value) {
 }
 
 /**
- * Extract the estimated potential savings/P&L impact of a finding.
+ * Extract validated potential savings for the tile.
  *
- * Handles both shapes written to Firestore:
- *  - Backtested candidates: backtest_results.deltas.delta_pnl (the #269 async
- *    backtest worker). A positive delta_pnl is an estimated gain.
- *  - Fleet observations: backtest_results.potential_savings (written directly
- *    by _analyze_fleet_portfolio_exposure).
- * The legacy pnl_improvement key is still honored for any pre-#269 documents.
- * Only positive contributions count toward the "potential savings" tile.
+ * Only completed authoritative simulations count: backtest_status=completed
+ * + engine=quick_backtest_eval + non-advisory delta_pnl. Analyzer
+ * potential_savings/pnl_improvement formulas (50%/30%/100% of losses) and
+ * advisory heuristic deltas are deliberately excluded (Phase 3 gate) —
+ * they are display context on the card, not validated money.
  */
 function extractPotentialSavings(finding) {
     const bt = finding && finding.backtest_results;
     if (!bt || typeof bt !== 'object') return 0;
-    let v = 0;
-    if (bt.deltas && typeof bt.deltas.delta_pnl === 'number') {
-        v = bt.deltas.delta_pnl;
-    } else if (typeof bt.potential_savings === 'number') {
-        v = bt.potential_savings;
-    } else if (typeof bt.pnl_improvement === 'number') {
-        v = bt.pnl_improvement;
-    }
+    if (finding.backtest_status !== 'completed') return 0;
+    if (bt.engine !== 'quick_backtest_eval' || bt.advisory === true) return 0;
+    const v = (bt.deltas && typeof bt.deltas.delta_pnl === 'number') ? bt.deltas.delta_pnl : 0;
     return v > 0 ? v : 0;
 }
 

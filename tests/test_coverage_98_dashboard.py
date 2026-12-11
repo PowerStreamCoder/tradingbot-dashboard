@@ -1354,12 +1354,17 @@ class TestLearningAndGovernanceEndpoints:
             res = client.post("/api/learning-candidates/decision", json=decision_payload)
             assert res.status_code == 404
 
-            # GET stats (#269 delta_pnl, potential_savings, and legacy pnl_improvement)
+            # GET stats. Phase 3 gate: only completed authoritative deltas
+            # count as potential savings (formula shapes below contribute 0).
             doc1 = MagicMock()
             doc1.to_dict.return_value = {
                 "status": "pending_review",
                 "priority": "high",
-                "backtest_results": {"deltas": {"delta_pnl": 50.0}}
+                "backtest_status": "completed",
+                "backtest_results": {
+                    "engine": "quick_backtest_eval", "advisory": False,
+                    "deltas": {"delta_pnl": 50.0},
+                },
             }
             doc2 = MagicMock()
             doc2.to_dict.return_value = {
@@ -1381,7 +1386,9 @@ class TestLearningAndGovernanceEndpoints:
             assert res_stats.status_code == 200
             assert res_stats.json()["total_pending"] == 3
             assert res_stats.json()["total_approved"] == 1
-            assert res_stats.json()["potential_savings"] == 100.0
+            # Only doc1's authoritative completed delta counts (Phase 3 gate);
+            # doc2/doc3 formula shapes contribute 0.
+            assert res_stats.json()["potential_savings"] == 50.0
 
             # Exceptions
             mock_db.collection.side_effect = Exception("fs fail")
@@ -1452,7 +1459,11 @@ class TestLearningAndGovernanceEndpoints:
                     "finding_id": finding_id,
                     "status": status,
                     "priority": "high",
-                    "backtest_results": {"potential_savings": 10.0},
+                    "backtest_status": "completed",
+                    "backtest_results": {
+                        "engine": "quick_backtest_eval", "advisory": False,
+                        "deltas": {"delta_pnl": 10.0},
+                    },
                 }
                 return doc
 
