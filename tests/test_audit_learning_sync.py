@@ -292,3 +292,49 @@ def test_learning_list_sorts_by_priority_score_desc(auth_client):
     assert [f["finding_id"] for f in res.json()["findings"]] == [
         "high_score_obs", "mid_score", "low_score_critical", "no_score_high",
     ]
+
+
+def test_learning_list_tolerates_non_numeric_priority_score(auth_client):
+    """A malformed priority_score sorts as 0 instead of failing the list."""
+    db = _DB(candidates={
+        "bad_score": {
+            "finding_id": "bad_score", "status": "pending_review",
+            "priority": "high", "priority_score": "not-a-number",
+            "created_at": "2026-12-01T00:00:00+00:00",
+        },
+        "good_score": {
+            "finding_id": "good_score", "status": "pending_review",
+            "priority": "low", "priority_score": 10,
+            "created_at": "2026-12-02T00:00:00+00:00",
+        },
+    })
+    with patch("main.firestore.Client", return_value=db):
+        res = auth_client.get("/api/learning-candidates")
+
+    assert res.status_code == 200, res.text
+    assert [f["finding_id"] for f in res.json()["findings"]] == [
+        "good_score", "bad_score",
+    ]
+
+
+def test_learning_list_falls_back_when_audit_map_unavailable(auth_client):
+    """audit_findings stream failure -> snapshot logic, list still served."""
+    db = _DB(candidates={"audit_k1": {
+        "finding_id": "audit_k1",
+        "status": "pending_review",
+        "priority": "high",
+        "title": "[RESOLVED] stale snapshot",
+        "evidence": {"source": "trade_log_auditor", "dedup_key": "k1", "status": "resolved"},
+    }})
+
+    def _boom():
+        raise RuntimeError("audit_findings unavailable")
+
+    db._collections["audit_findings"].stream = _boom
+    with patch("main.firestore.Client", return_value=db):
+        res = auth_client.get("/api/learning-candidates")
+
+    assert res.status_code == 200, res.text
+    # Snapshot fallback: evidence.status=resolved hides the row.
+    assert res.json()["findings"] == []
+    assert res.json()["suppressed_resolved_auditor_observations"] == 1
