@@ -4182,6 +4182,10 @@ async function updateBotStatus() {
         // Update crossover confirmation status (NEW)
         if (data.crossover_confirmation !== undefined && data.crossover_confirmation !== null) {
             updateElement('tickConfirmation', data.crossover_confirmation);
+        } else if (data.tick_age_seconds !== undefined && data.tick_age_seconds !== null && data.tick_age_seconds > 60) {
+            // #706 Item 4: no active crossover but the tick stream is stale —
+            // distinguish a dead stream from a quiet market.
+            updateElement('tickConfirmation', `NO TICK — stale ${Math.round(data.tick_age_seconds)}s`);
         } else {
             updateElement('tickConfirmation', 'N/A');
         }
@@ -4227,7 +4231,10 @@ async function updateBotStatus() {
             const ef = data.entry_funnel;
             const queued = ef.queued || 0;
             const filled = ef.filled || 0;
-            const dropped = ef.dropped !== undefined ? ef.dropped : (queued - filled);
+            // #706 Item 4: snapshot() emits drops/drops_total (legacy dropped kept as fallback)
+            const dropped = ef.drops_total !== undefined ? ef.drops_total : (ef.dropped !== undefined ? ef.dropped : (queued - filled));
+            const preQueueDrops = ef.pre_queue_drops || {};
+            const preQueueTotal = ef.pre_queue_drops_total !== undefined ? ef.pre_queue_drops_total : Object.values(preQueueDrops).reduce((a, b) => a + b, 0);
             const fillRate = ef.fill_rate_pct !== undefined ? ef.fill_rate_pct : (queued > 0 ? ((filled / queued) * 100).toFixed(1) : 0);
 
             if (entryFunnelEl) {
@@ -4248,7 +4255,7 @@ async function updateBotStatus() {
 
             if (entryFunnelSubtextEl) {
                 if (dropped > 0) {
-                    const dropReasons = ef.drop_reasons || {};
+                    const dropReasons = ef.drops || ef.drop_reasons || {};
                     let topReason = '';
                     let topCount = 0;
                     for (const [r, count] of Object.entries(dropReasons)) {
@@ -4259,24 +4266,46 @@ async function updateBotStatus() {
                     }
                     const formattedReason = topReason ? topReason.replace(/_/g, ' ') : 'other';
                     entryFunnelSubtextEl.textContent = `${dropped} drop${dropped !== 1 ? 's' : ''} (${formattedReason}: ${topCount})`;
+                } else if (preQueueTotal > 0) {
+                    // #706 Item 4: signals died pre-queue (e.g. crossover_expired
+                    // unconfirmed during a tick outage) — previously rendered as
+                    // an indistinguishable "0 drops" quiet day.
+                    let topReason = '';
+                    let topCount = 0;
+                    for (const [r, count] of Object.entries(preQueueDrops)) {
+                        if (count > topCount) {
+                            topCount = count;
+                            topReason = r;
+                        }
+                    }
+                    const formattedReason = topReason ? topReason.replace(/_/g, ' ') : 'other';
+                    entryFunnelSubtextEl.textContent = `${preQueueTotal} pre-queue blocked (${formattedReason}: ${topCount})`;
                 } else {
                     entryFunnelSubtextEl.textContent = '0 drops';
                 }
             }
 
             if (entryFunnelItem) {
-                const dropReasons = ef.drop_reasons || {};
+                const dropReasons = ef.drops || ef.drop_reasons || {};
                 const reasonBreakdown = Object.entries(dropReasons)
+                    .filter(([_, c]) => c > 0)
+                    .map(([r, c]) => `${r.replace(/_/g, ' ')}: ${c}`)
+                    .join('\n• ');
+                const preQueueBreakdown = Object.entries(preQueueDrops)
                     .filter(([_, c]) => c > 0)
                     .map(([r, c]) => `${r.replace(/_/g, ' ')}: ${c}`)
                     .join('\n• ');
 
                 const tooltip = `Confirm-to-Fill Funnel:\n` +
+                    `• Candidates: ${ef.candidates !== undefined ? ef.candidates : '?'}\n` +
                     `• Queued: ${queued}\n` +
                     `• Filled: ${filled} (${fillRate}%)\n` +
                     `• Dropped: ${dropped}\n` +
                     (reasonBreakdown ? `Drop breakdown:\n• ${reasonBreakdown}\n` : '') +
-                    `Invariant: ${ef.invariant_holds !== false ? 'Valid (queued == filled + drops)' : 'VIOLATION'}`;
+                    (preQueueTotal > 0 ? `• Pre-queue blocked: ${preQueueTotal}\n` : '') +
+                    (preQueueBreakdown ? `Pre-queue breakdown:\n• ${preQueueBreakdown}\n` : '') +
+                    (ef.still_open !== undefined ? `• Still open: ${ef.still_open}\n` : '') +
+                    `Invariant: ${(ef.is_balanced !== undefined ? ef.is_balanced : ef.invariant_holds !== false) ? 'Valid (queued == filled + drops)' : 'VIOLATION'}`;
                 entryFunnelItem.title = tooltip;
             }
         } else {

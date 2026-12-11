@@ -245,15 +245,23 @@ class TestDashboardAPI(unittest.TestCase):
             'sma200': 110.0,
             'sma_signal': 'LONG',
             'sma_spread_pct': 1.69,
-            'crossover_confirmation': 'CONFIRMED',
+            'crossover_confirmation': 'AWAITING TICK (stale 300s)',
+            'tick_age_seconds': 300.0,
+            'last_tick_time': '2026-09-28T13:55:00+00:00',
             'last_crossover': '2026-09-28T14:00:00Z',
+            # Keys exactly as EntryFunnelTelemetry.snapshot() emits them (#706 Item 4:
+            # the JS previously read legacy dropped/drop_reasons/invariant_holds keys
+            # that no longer exist, so reason breakdowns never rendered).
             'entry_funnel': {
+                'candidates': 12,
+                'pre_queue_drops': {'crossover_expired': 1},
+                'pre_queue_drops_total': 1,
+                'still_open': 1,
                 'queued': 10,
                 'filled': 8,
-                'dropped': 2,
-                'drop_reasons': {'signal_expired': 1, 're_entry_suppression': 1},
-                'fill_rate_pct': 80.0,
-                'invariant_holds': True
+                'drops': {'signal_expired': 1, 're_entry_suppression': 1},
+                'drops_total': 2,
+                'is_balanced': True,
             }
         }
 
@@ -264,8 +272,11 @@ class TestDashboardAPI(unittest.TestCase):
         self.assertIn('entry_funnel', result)
         self.assertEqual(result['entry_funnel']['queued'], 10)
         self.assertEqual(result['entry_funnel']['filled'], 8)
-        self.assertEqual(result['entry_funnel']['dropped'], 2)
-        self.assertTrue(result['entry_funnel']['invariant_holds'])
+        self.assertEqual(result['entry_funnel']['drops_total'], 2)
+        self.assertTrue(result['entry_funnel']['is_balanced'])
+        self.assertEqual(result['crossover_confirmation'], 'AWAITING TICK (stale 300s)')
+        self.assertEqual(result['tick_age_seconds'], 300.0)
+        self.assertEqual(result['last_tick_time'], '2026-09-28T13:55:00+00:00')
 
 
 if __name__ == '__main__':
