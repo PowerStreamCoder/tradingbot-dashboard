@@ -187,15 +187,37 @@ class AgentEfficiencyService:
     # -----------------------------------------------------------------------
 
     @staticmethod
-    def _is_suppressed_learning_candidate(candidate: Dict[str, Any]) -> bool:
-        """Mirror the review queue's auditor suppression without importing main."""
+    def _is_suppressed_learning_candidate(
+        candidate: Dict[str, Any],
+        audit_status_by_key: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """Mirror the review queue's auditor suppression without importing main.
+
+        With ``audit_status_by_key`` (live audit_findings status by dedup
+        key), the live source status wins over snapshot markers — the same
+        rule as main._is_resolved_auditor_observation.
+        """
+        evidence = candidate.get("evidence") or {}
+        if not isinstance(evidence, dict):
+            evidence = {}
+        from_auditor = (
+            str(evidence.get("source") or "").lower() == "trade_log_auditor"
+            or str(candidate.get("source_agent") or "").lower() == "trade_log_auditor"
+            or str(candidate.get("finding_id") or "").startswith("audit_")
+        )
+        if not from_auditor:
+            return False
+        if audit_status_by_key:
+            dedup_key = evidence.get("dedup_key")
+            live = audit_status_by_key.get(str(dedup_key)) if dedup_key else None
+            if live is not None:
+                return live in ("resolved", "dismissed")
         if candidate.get("suppressed_by_audit"):
             suppressed_at = str(candidate.get("suppressed_at") or "")
             restored_at = str(candidate.get("restored_at") or "")
             if restored_at <= suppressed_at:
                 return True
-        evidence = candidate.get("evidence") or {}
-        if isinstance(evidence, dict) and str(evidence.get("status") or "").lower() in (
+        if str(evidence.get("status") or "").lower() in (
             "resolved", "dismissed"
         ):
             return True
@@ -1212,12 +1234,20 @@ class AgentEfficiencyService:
         )
         trades = self._fetch_collection_docs("trades", limit=500, order_by_field="timestamp")
         learning_cands = self._fetch_collection_docs("learning_candidates", limit=100, order_by_field="created_at")
+        # Live audit status wins over fold-time snapshots (same rule as the
+        # /api/learning-candidates list): closures that bypass /audit-review
+        # (aged_out etc.) otherwise leave closed rows in the population.
+        audit_status_by_key = {
+            str(d.get("key")): str(d.get("status") or "").lower()
+            for d in self._fetch_collection_docs("audit_findings", limit=500)
+            if d.get("key")
+        }
         # Use the same population as /api/learning-candidates: suppressed auditor
         # rows and retained archived/expired history are not pending proposals.
         learning_cands = [
             c for c in learning_cands
             if str(c.get("status") or "pending_review") not in ("archived", "expired")
-            and not self._is_suppressed_learning_candidate(c)
+            and not self._is_suppressed_learning_candidate(c, audit_status_by_key)
         ]
         audit_findings = self._fetch_collection_docs("audit_findings", limit=100, order_by_field="created_at")
         overview_docs = self._fetch_collection_docs("bot_overview", limit=50)

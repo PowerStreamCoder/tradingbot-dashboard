@@ -3651,7 +3651,31 @@ async def proxy_fleet_status():
 #  Learning Candidates API Routes (Adaptive Learning System)
 # ============================================================================
 
-def _is_resolved_auditor_observation(finding: Dict[str, Any]) -> bool:
+def _fetch_audit_status_map(db) -> Dict[str, str]:
+    """Live ``audit_findings`` status by dedup key (source of truth).
+
+    Learning rows carry a snapshot of the auditor status from fold time;
+    closures that bypass /audit-review (aged_out, auditor-side resolutions)
+    never updated that snapshot. Joining live status at read time makes the
+    queue agree with /audit-review regardless of closure path. Best-effort:
+    any failure returns {} and callers fall back to snapshot logic.
+    """
+    try:
+        out: Dict[str, str] = {}
+        for doc in db.collection("audit_findings").stream():
+            rec = doc.to_dict() or {}
+            key = rec.get("key") or getattr(doc, "id", None)
+            if key:
+                out[str(key)] = str(rec.get("status") or "").lower()
+        return out
+    except Exception:
+        return {}
+
+
+def _is_resolved_auditor_observation(
+    finding: Dict[str, Any],
+    audit_status_by_key: Optional[Dict[str, str]] = None,
+) -> bool:
     """True for auditor findings that are already closed in the ops queue.
 
     The Trade Log Auditor keeps every finding — including resolved ones — in
@@ -3661,6 +3685,12 @@ def _is_resolved_auditor_observation(finding: Dict[str, Any]) -> bool:
     ``learning_candidates``; detect those legacy rows by the auditor evidence
     status or the ``[RESOLVED]`` title prefix and hide them here rather than
     deleting them, so the audit trail stays intact.
+
+    When ``audit_status_by_key`` (live audit_findings status by dedup key) is
+    supplied and contains this row's dedup key, the live source status wins
+    over every snapshot marker: resolved/dismissed hides, open/recurring
+    shows. Reopening happens in /audit-review (source flips to recurring),
+    which is the only correct way back into the queue.
     """
     evidence = finding.get("evidence") or {}
     if not isinstance(evidence, dict):
@@ -3674,6 +3704,11 @@ def _is_resolved_auditor_observation(finding: Dict[str, Any]) -> bool:
     )
     if not from_auditor:
         return False
+    if audit_status_by_key:
+        dedup_key = evidence.get("dedup_key")
+        live = audit_status_by_key.get(str(dedup_key)) if dedup_key else None
+        if live is not None:
+            return live in ("resolved", "dismissed")
     # /audit-review mirrors resolve/dismiss/reopen onto derived learning rows as
     # explicit markers. A newer operator restore wins over an older suppression.
     suppressed_at = str(finding.get("suppressed_at") or "")
@@ -3804,13 +3839,14 @@ async def get_learning_candidates(status: Optional[str] = None,
 
         # Get all documents
         docs = findings_ref.stream()
+        audit_status_by_key = _fetch_audit_status_map(db)
         findings = []
         suppressed_resolved = 0
         status_filter = (status or "").strip().lower()
 
         for doc in docs:
             data = doc.to_dict() or {}
-            if _is_resolved_auditor_observation(data):
+            if _is_resolved_auditor_observation(data, audit_status_by_key):
                 suppressed_resolved += 1
                 continue
             doc_status = str(data.get("status") or "pending_review")
@@ -4006,9 +4042,26 @@ async def handle_learning_decision(decision: LearningDecision):
             # Restore: keep the original decision timestamps as audit history, but
             # clear an audit-side suppression so the row is actually visible again.
             update_data["restored_at"] = now
-            if doc.to_dict().get("suppressed_by_audit"):
+            existing = doc.to_dict() or {}
+            if existing.get("suppressed_by_audit"):
                 update_data["suppressed_by_audit"] = False
                 update_data["suppressed_reason"] = ""
+            # Auditor rows also carry closure stamps inside evidence/title
+            # (written by the audit sync/mirror). Clearing only the top-level
+            # suppression flag left the read-time resolved filter hiding the
+            # restored row forever; clear those too (mirrors _sync reopen).
+            evidence = existing.get("evidence")
+            if isinstance(evidence, dict) and str(
+                evidence.get("status") or ""
+            ).lower() in ("resolved", "dismissed"):
+                merged_evidence = dict(evidence)
+                merged_evidence["status"] = "recurring"
+                update_data["evidence"] = merged_evidence
+            title = str(existing.get("title") or "")
+            for prefix in ("[RESOLVED] ", "[DISMISSED] "):
+                if title.startswith(prefix):
+                    update_data["title"] = title[len(prefix):]
+                    break
 
         doc_ref.update(update_data)
 
@@ -4057,6 +4110,7 @@ async def get_learning_stats(response: Response = None):
         db = firestore.Client()
         findings_ref = db.collection("learning_candidates")
         docs = findings_ref.stream()
+        audit_status_by_key = _fetch_audit_status_map(db)
 
         stats = {
             "total_pending": 0,
@@ -4079,7 +4133,7 @@ async def get_learning_stats(response: Response = None):
 
         for doc in docs:
             data = doc.to_dict() or {}
-            if _is_resolved_auditor_observation(data):
+            if _is_resolved_auditor_observation(data, audit_status_by_key):
                 # Closed auditor findings belong to /audit-review, not to the
                 # learning queue (#269 stats must match the /learning-review list).
                 continue
