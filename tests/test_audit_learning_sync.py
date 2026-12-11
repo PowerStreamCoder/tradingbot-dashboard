@@ -155,3 +155,105 @@ def test_learning_decision_timestamp_is_offset_aware_utc(auth_client):
     assert res.status_code == 200, res.text
     decided_at = db.candidates()["F1"]["decided_at"]
     assert decided_at.endswith("+00:00")
+
+
+def test_is_resolved_live_join_source_truth_wins():
+    row_open_snapshot = {
+        "finding_id": "audit_k1",
+        "title": "Broker execution not recorded",
+        "evidence": {"source": "trade_log_auditor", "dedup_key": "k1", "status": "open"},
+    }
+    row_resolved_snapshot = {
+        "finding_id": "audit_k1",
+        "title": "[RESOLVED] stale",
+        "evidence": {"source": "trade_log_auditor", "dedup_key": "k1", "status": "resolved"},
+    }
+    # Live resolved hides even when the fold-time snapshot says open.
+    assert main._is_resolved_auditor_observation(row_open_snapshot, {"k1": "resolved"}) is True
+    # Live recurring (reopened at source) shows even when snapshot says resolved.
+    assert main._is_resolved_auditor_observation(row_resolved_snapshot, {"k1": "recurring"}) is False
+    # Without a live map, snapshot behaviour is unchanged.
+    assert main._is_resolved_auditor_observation(row_open_snapshot) is False
+    assert main._is_resolved_auditor_observation(row_resolved_snapshot) is True
+    # Dedup key absent from the live map -> snapshot behaviour.
+    assert main._is_resolved_auditor_observation(row_resolved_snapshot, {"other": "open"}) is True
+
+
+def test_learning_list_live_join_hides_aged_out_mirror(auth_client):
+    db = _DB(
+        findings={"k1": {"key": "k1", "status": "resolved", "resolution_reason": "aged_out"}},
+        candidates={"audit_k1": {
+            "finding_id": "audit_k1",
+            "status": "pending_review",
+            "priority": "high",
+            "title": "Broker execution not recorded",
+            "evidence": {"source": "trade_log_auditor", "dedup_key": "k1", "status": "open"},
+        }},
+    )
+    with patch("main.firestore.Client", return_value=db):
+        res = auth_client.get("/api/learning-candidates")
+
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["findings"] == []
+    assert body["suppressed_resolved_auditor_observations"] == 1
+
+
+def test_learning_list_live_join_shows_reopened_source(auth_client):
+    db = _DB(
+        findings={"k1": {"key": "k1", "status": "recurring"}},
+        candidates={"audit_k1": {
+            "finding_id": "audit_k1",
+            "status": "pending_review",
+            "priority": "high",
+            "title": "[RESOLVED] stale snapshot",
+            "evidence": {"source": "trade_log_auditor", "dedup_key": "k1", "status": "resolved"},
+        }},
+    )
+    with patch("main.firestore.Client", return_value=db):
+        res = auth_client.get("/api/learning-candidates")
+
+    assert res.status_code == 200, res.text
+    assert [f["finding_id"] for f in res.json()["findings"]] == ["audit_k1"]
+
+
+def test_restore_clears_auditor_closure_stamps(auth_client):
+    db = _DB(candidates={"audit_k1": {
+        "finding_id": "audit_k1",
+        "status": "pending_review",
+        "title": "[RESOLVED] stale auditor observation",
+        "suppressed_by_audit": True,
+        "suppressed_reason": "aged_out",
+        "suppressed_at": "2026-12-08T14:34:14+00:00",
+        "evidence": {"source": "trade_log_auditor", "dedup_key": "k1", "status": "resolved"},
+    }})
+    with patch("main.firestore.Client", return_value=db):
+        res = auth_client.post(
+            "/api/learning-candidates/decision",
+            json={"finding_id": "audit_k1", "decision": "pending_review",
+                  "user_notes": "recheck please"},
+        )
+
+    assert res.status_code == 200, res.text
+    row = db.candidates()["audit_k1"]
+    assert row["status"] == "pending_review"
+    assert row["suppressed_by_audit"] is False
+    assert row["suppressed_reason"] == ""
+    assert row["restored_at"]
+    assert row["evidence"]["status"] == "recurring"
+    assert row["title"] == "stale auditor observation"
+    assert main._is_resolved_auditor_observation(row) is False
+
+
+def test_agent_efficiency_suppression_live_join_and_gate():
+    from services.agent_efficiency_service import AgentEfficiencyService
+
+    cand = {
+        "finding_id": "audit_k1",
+        "evidence": {"source": "trade_log_auditor", "dedup_key": "k1", "status": "open"},
+    }
+    assert AgentEfficiencyService._is_suppressed_learning_candidate(cand, {"k1": "resolved"}) is True
+    assert AgentEfficiencyService._is_suppressed_learning_candidate(cand, {"k1": "recurring"}) is False
+    # Non-auditor rows are never suppressed by auditor state.
+    non_auditor = {"finding_id": "REGIME_X", "evidence": {"status": "resolved"}}
+    assert AgentEfficiencyService._is_suppressed_learning_candidate(non_auditor, {"k1": "resolved"}) is False
