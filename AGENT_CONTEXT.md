@@ -148,7 +148,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - Changelog: `../tradingbot-documentation/CHANGELOG.md`
 
 ## Code Knowledge Graph
-_Auto-updated 2026-12-10. Full graph: `tradingbot-tools/knowledge-graph/output/`_
+_Auto-updated 2026-12-11. Full graph: `tradingbot-tools/knowledge-graph/output/`_
 
 ### Key Classes
 | Class | File | Role |
