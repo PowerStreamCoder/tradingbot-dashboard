@@ -717,6 +717,44 @@ class AgentEfficiencyService:
         return bool(_LEGACY_TIMESTAMPED_DOC_ID_RE.match(doc_id))
 
     @classmethod
+    def _expand_overview_docs(
+        cls, overview_docs: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Normalize bot_overview docs to one payload per bot for aggregation.
+
+        Production shape is a single ``current`` doc:
+        ``{"data": {"bot1": {symbol, bucket*, mc_*, ml_*, ...}, ...}}``.
+        Flat per-symbol docs (tests/legacy) pass through unchanged. Pre-fix
+        publishers wrote shared ``data.mc_*``/``data.ml_*`` scalars
+        (last-writer-wins); those surface once as a pseudo-doc only when no
+        per-bot payload carries mc_/ml_ keys, so stale flat keys left in
+        the doc can never double-count after bots move to per-bot writes.
+        """
+        expanded: List[Dict[str, Any]] = []
+        legacy: Dict[str, Any] = {}
+        for doc in overview_docs or []:
+            if not isinstance(doc, dict):
+                continue
+            data = doc.get("data")
+            if isinstance(data, list):
+                expanded.extend(item for item in data if isinstance(item, dict))
+            elif isinstance(data, dict) and data.get("symbol"):
+                expanded.append(dict(data))
+            elif isinstance(data, dict):
+                for key, val in data.items():
+                    if isinstance(val, dict):
+                        expanded.append(dict(val))
+                    elif isinstance(key, str) and key.startswith(("mc_", "ml_")):
+                        legacy[key] = val
+            else:
+                expanded.append(doc)
+        if legacy and not any(
+            any(k.startswith(("mc_", "ml_")) for k in item) for item in expanded
+        ):
+            expanded.append(legacy)
+        return expanded
+
+    @classmethod
     def _extract_open_position_buckets(
         cls,
         overview_docs: List[Dict[str, Any]],
@@ -1251,6 +1289,10 @@ class AgentEfficiencyService:
         ]
         audit_findings = self._fetch_collection_docs("audit_findings", limit=100, order_by_field="created_at")
         overview_docs = self._fetch_collection_docs("bot_overview", limit=50)
+        # Production bot_overview is one `current` doc with per-bot payloads
+        # nested under data.botN; expand once so intent/ML/MC aggregation
+        # below reads per-bot fields instead of the wrapper doc.
+        overview_docs = self._expand_overview_docs(overview_docs)
 
         # 1. Runtime & Latency Metrics
         adaptive_latencies_ms = []
