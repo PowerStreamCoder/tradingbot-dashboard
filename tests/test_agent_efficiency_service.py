@@ -474,6 +474,57 @@ class TestAgentEfficiencyService(unittest.TestCase):
         self.assertIsNone(m["mc_last_p_assignment"])
         self.assertIsNone(m["mc_last_p_stop_hit"])
 
+    def test_mc_ml_metrics_from_production_current_doc_shape(self):
+        """Production bot_overview is ONE `current` doc with per-bot payloads
+        nested under data.botN (+ stale flat data.mc_*/ml_* left by pre-fix
+        publishers). Aggregation must read the per-bot payloads and ignore
+        the stale flat scalars (no double-count) — regression for the
+        bots#544 follow-up where the card always read Off/0."""
+        overview = [{
+            "doc_id": "current",
+            "data": {
+                "bot1": {"symbol": "NVDA", "mc_enabled": True, "mc_shadow_mode": True,
+                         "mc_evaluations": 10, "mc_gate_defers": 0,
+                         "mc_last_p_assignment": 0.3, "mc_last_p_stop_hit": 0.2,
+                         "ml_exit_arbitration_enabled": True,
+                         "ml_arbitration_invocations": 4},
+                "bot2": {"symbol": "IWM", "mc_enabled": True, "mc_shadow_mode": True,
+                         "mc_evaluations": 5, "mc_gate_defers": 1,
+                         "mc_last_p_assignment": 0.7, "mc_last_p_stop_hit": 0.1,
+                         "ml_exit_arbitration_enabled": True,
+                         "ml_arbitration_invocations": 2},
+                "mc_evaluations": 999,
+                "ml_arbitration_invocations": 999,
+            },
+        }]
+        svc = AgentEfficiencyService(db=_FakeDb({"bot_overview": overview}))
+        m = svc.get_summary()["agent_scores"]["AgentOrchestrator"]["metrics"]
+        self.assertTrue(m["mc_enabled"])
+        self.assertEqual(m["mc_evaluations"], 15)
+        self.assertEqual(m["mc_gate_defers"], 1)
+        self.assertEqual(m["mc_last_p_assignment"], 0.7)
+        self.assertEqual(m["ml_arbitration_invocations"], 6)
+
+    def test_mc_ml_metrics_legacy_flat_data_fallback(self):
+        """Pre-fix publishers wrote shared flat data.mc_*/ml_* scalars.
+        With no per-bot payloads present they surface exactly once."""
+        overview = [{
+            "doc_id": "current",
+            "data": {
+                "mc_enabled": True, "mc_shadow_mode": True, "mc_evaluations": 7,
+                "mc_gate_defers": 1, "mc_last_p_assignment": 0.55,
+                "mc_last_p_stop_hit": None,
+                "ml_exit_arbitration_enabled": True, "ml_arbitration_invocations": 9,
+            },
+        }]
+        svc = AgentEfficiencyService(db=_FakeDb({"bot_overview": overview}))
+        m = svc.get_summary()["agent_scores"]["AgentOrchestrator"]["metrics"]
+        self.assertTrue(m["mc_enabled"])
+        self.assertEqual(m["mc_evaluations"], 7)
+        self.assertEqual(m["mc_gate_defers"], 1)
+        self.assertEqual(m["mc_last_p_assignment"], 0.55)
+        self.assertEqual(m["ml_arbitration_invocations"], 9)
+
     def test_ml_exit_card_status_mapping_and_fleet_health(self):
         """#646 viz: dedicated MLExitArbitrator card; stub=PAUSED (fleet stays
         HEALTHY), revoked=DEGRADED (fleet DEGRADED), approved=HEALTHY."""
