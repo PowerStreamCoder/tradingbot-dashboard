@@ -419,6 +419,40 @@ def test_data_source_degradation_informational_output(mock_finn, mock_av, mock_y
     assert len(fund_degraded["degradation_warnings"]) >= 2
 
 
+@patch("stockpicker.core.get_finnhub_earnings_surprise", return_value=None)
+@patch("stockpicker.alternative_data_client.compute_congressional_trading_score",
+       return_value={"congress_score": 0.0, "trade_count": 0, "reason": "no congress trades"})
+@patch("stockpicker.core.get_finnhub_insider_trades",
+       return_value={"insider_score": 0, "reason": "no insider data"})
+@patch("stockpicker.core.get_companyfacts_quarterly")
+@patch("stockpicker.core.get_yahoo_financial_snapshot")
+@patch("stockpicker.core.get_alpha_earnings", return_value={})
+def test_fundamental_score_negative_income_branches(mock_av, mock_yf, mock_sec, mock_insider, mock_congress, mock_fh_surprise):
+    """Negative net/operating income take the -8/-6 scoring branches.
+
+    Regression (#231 / run 49548280256): these branches lost their only
+    exercising test and dropped total coverage below the 98% gate. SEC
+    companyfacts entries carry a ``val`` field (see
+    get_companyfacts_quarterly), which latest_val() reads.
+    """
+    from stockpicker import core as core_module
+
+    core_module._fundamental_scores_cache.pop(("NEGSEC", ()), None)
+    mock_sec.return_value = {
+        "net_income": [{"val": -5000000}],
+        "operating_income": [{"val": -1000000}],
+    }
+    mock_yf.return_value = {}
+
+    result = compute_fundamental_score("NEGSEC")
+
+    assert result["net_income"] == -5000000
+    assert result["operating_income"] == -1000000
+    assert "net_income_negative (-8)" in result["fundamental_reasons"]
+    assert "operating_income_negative (-6)" in result["fundamental_reasons"]
+    assert result["score"] < 50
+
+
 def test_parameter_advisor_handles_degraded_inputs():
     """Verify that the Quant Parameter Advisor flags degraded inputs to protect capital."""
     advice = generate_expert_parameter_advice(
