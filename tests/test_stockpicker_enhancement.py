@@ -465,8 +465,10 @@ def test_stockpicker_auto_fallback_and_informational_messages(
         }]
     ]
 
+    # SCHD (not SPY): SPY joined the fleet registry as the #730 shadow bot,
+    # so the runner now correctly filters it out as already-registered.
     mock_screen_income.return_value = [{
-        "ticker": "SPY", "symbol": "SPY", "strategy_track": "INCOME",
+        "ticker": "SCHD", "symbol": "SCHD", "strategy_track": "INCOME",
         "income_score": 90.0, "used_synthetic_options": True,
         "missing_sources": ["Live Options Chain (Yahoo HTTP 429)"],
         "degradation_warnings": ["Yahoo options endpoint rate-limited (HTTP 429). Synthetic options yield estimated from price volatility model."]
