@@ -145,7 +145,7 @@ Open [http://localhost:8000](http://localhost:8000) in your browser.
 ## 🔗 Related Ecosystem Repositories
 
 - [tradingbot-bots](file:///Users/i030983/Library/CloudStorage/GoogleDrive-sudhirmakam@gmail.com/My%20Drive/TradingBots/tradingbot-bots/README.md): Trading bot runtime publishing Firestore telemetry.
-- [tradingbot-config](file:///Users/i030983/Library/CloudStorage/GoogleDrive-sudhirmakam@gmail.com/My%20Drive/TradingBots/tradingbot-config/README.md): Bot configurations and threshold definitions.
+- [tradingbot-config](https://github.com/PowerStreamCoder/tradingbot-config) (retired under #594 — canonical config now lives in `tradingbot-bots/config/`, bundled copies in `config/` here): Bot configurations and threshold definitions.
 - [tradingbot-documentation](file:///Users/i030983/Library/CloudStorage/GoogleDrive-sudhirmakam@gmail.com/My%20Drive/TradingBots/tradingbot-documentation/README.md): Documentation, runbooks, and governance guides.
 - [tradingbot-tools](file:///Users/i030983/Library/CloudStorage/GoogleDrive-sudhirmakam@gmail.com/My%20Drive/TradingBots/tradingbot-tools/README.md): Tooling, backtesting framework, and analysis scripts.
 - [tradingbot-services](file:///Users/i030983/Library/CloudStorage/GoogleDrive-sudhirmakam@gmail.com/My%20Drive/TradingBots/tradingbot-services/README.md): Systemd service definitions and API daemon units.
