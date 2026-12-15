@@ -21,13 +21,18 @@
   },
   "covered_calls": {
     "use_covered_calls": true,
-    "cc_mode": "TOTAL_RETURN"
+    "cc_mode": "TOTAL_RETURN",
+    "enable_protective_collars": true,
+    "enable_pmcc": true,
+    "_comment_collars_pmcc": "bots#659 paper-evidence enablement (#532/#534): both overlays stay paper-only by code guard in live mode (inert + startup warning) until a recorded go/no-go promotion decision on bots#659. PMCC gate-rejects >=100-share buckets by design (share_collateral_path_required); its traces prove the fail-closed path."
   },
   "exit_logic": {
     "use_atr_targets": false,
     "sma_slope_threshold": -0.001,
     "use_atr_stop": true,
     "atr_stop_multiplier": 2.0,
+    "atr_stop_min_pct": 0.015,
+    "atr_stop_use_hourly_atr": true,
     "atr_stop_replaces_hard_stop": true
   },
   "regime": {
@@ -76,7 +81,7 @@
     "peak_giveback_protect_pct": 0.75,
     "peak_giveback_min_r": 2.0,
     "re_entry_suppression_enabled": true,
-    "re_entry_cooldown_bars": 2,
+    "re_entry_cooldown_bars": 4,
     "gap_fade_shield_regime_gated": true,
     "_comment_gap_fade_shield_regime_gated": "Shipped 2026-10-15 (v2 rule, tier1 exit-lever validation section 9). A blanket gap_fade_shield_enabled=false is pro-cyclical - it lifts bull return but costs return AND adds drawdown in bear/sideways. This regime-gated form relaxes the ORB/gap-fade shields only in non-downtrends (macro BULL/NEUTRAL and technical regime != BEAR) and stays armed in a downturn. Validated: it dominates the blanket flag on all 5 names x 3 windows, with a clear win on MSFT/QQQ/NVDA; CAT is excluded (max DD 10.2% -> 17.4%, walk-forward OOS P&L down). IWM keeps the blanket flag instead.",
     "cascade_throttle_enabled": true

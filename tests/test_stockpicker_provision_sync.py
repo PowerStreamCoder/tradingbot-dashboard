@@ -631,15 +631,23 @@ def test_load_bot_parameters_firestore_cache_stays_outside_repo(tmp_path):
     repo_insw = os.path.join(
         os.path.dirname(__file__), "..", "config", "bots", "insw.json"
     )
-    assert not os.path.exists(repo_insw)
+    # #594 Phase 2: bundled config/bots/insw.json now exists (synced from the
+    # canonical tradingbot-bots/config/); hide both must-not-read locations
+    # below so the Firestore fallback path is what gets exercised.
     canonical_insw = os.path.join(
+        os.path.dirname(main_module.__file__), "..", "tradingbot-bots", "config",
+        "bots", "insw.json",
+    )
+    legacy_insw = os.path.join(
         os.path.dirname(main_module.__file__), "..", "tradingbot-config",
         "bots", "insw.json",
     )
     real_exists = os.path.exists
 
+    _hidden = {os.path.normpath(p) for p in (repo_insw, canonical_insw, legacy_insw)}
+
     def exists_without_repository_configs(path):
-        if os.fspath(path) in {repo_insw, canonical_insw}:
+        if os.path.normpath(os.fspath(path)) in _hidden:
             return False
         return real_exists(path)
 

@@ -784,8 +784,9 @@ def _persist_current_telemetry(db, pos_results: List[Dict[str, Any]]):
 def _find_bots_config() -> Optional[str]:
     """Find bots.json in known paths."""
     candidates = [
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tradingbot-config", "bots.json"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "tradingbot-bots", "config", "bots.json"),
         os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "bots.json"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tradingbot-config", "bots.json"),  # legacy
     ]
     for p in candidates:
         if os.path.exists(p):

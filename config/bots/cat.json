@@ -28,6 +28,8 @@
     "sma_slope_threshold": -0.001,
     "use_atr_stop": true,
     "atr_stop_multiplier": 2.0,
+    "atr_stop_min_pct": 0.015,
+    "atr_stop_use_hourly_atr": true,
     "atr_stop_replaces_hard_stop": true
   },
   "regime": {
@@ -76,7 +78,7 @@
     "peak_giveback_protect_pct": 0.75,
     "peak_giveback_min_r": 2.0,
     "re_entry_suppression_enabled": true,
-    "re_entry_cooldown_bars": 2,
+    "re_entry_cooldown_bars": 4,
     "cascade_throttle_enabled": true
   },
   "adaptive_entry": {},

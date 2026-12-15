@@ -197,8 +197,9 @@ def load_registered_bots() -> Dict[str, Dict]:
     Load all registered bots from bots.json to check active portfolio symbols.
     """
     config_paths = [
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "tradingbot-config", "bots.json"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "tradingbot-bots", "config", "bots.json"),
         os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "bots.json"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..", "tradingbot-config", "bots.json"),  # legacy
         os.path.join(os.getcwd(), "tradingbot-config", "bots.json"),
     ]
     for p in config_paths:
