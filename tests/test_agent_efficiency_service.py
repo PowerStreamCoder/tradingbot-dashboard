@@ -793,12 +793,13 @@ class TestAgentEfficiencyService(unittest.TestCase):
         """TradeLogAuditor pass rate must use the 25-check registry denominator.
 
         Regression: the denominator was hardcoded /14.0 from when the auditor
-        registry had 14 checks (registry v1.1.0 now registers 25), overstating
+        registry had 14 checks (registry v1.1.0 now registers 27 enabled,
+        tools#225 added the last two), overstating
         degradation for any given critical/high finding count.
         """
         from services.agent_efficiency_service import REGISTERED_AUDITOR_CHECKS
 
-        self.assertEqual(REGISTERED_AUDITOR_CHECKS, 25)
+        self.assertEqual(REGISTERED_AUDITOR_CHECKS, 27)
         db_data = {
             "audit_findings": [
                 {"finding_id": f"f{i}", "severity": "HIGH"} for i in range(5)
@@ -806,11 +807,11 @@ class TestAgentEfficiencyService(unittest.TestCase):
         }
         service = AgentEfficiencyService(db=_FakeDb(db_data))
         auditor = service.get_summary()["agent_scores"]["TradeLogAuditor"]
-        self.assertEqual(auditor["headline_metric_name"], "25-Check Pass Rate")
-        self.assertEqual(auditor["metrics"]["registered_checks"], 25)
+        self.assertEqual(auditor["headline_metric_name"], "27-Check Pass Rate")
+        self.assertEqual(auditor["metrics"]["registered_checks"], 27)
         self.assertEqual(auditor["metrics"]["critical_findings"], 5)
-        # 1 - 5/25 = 0.8 (the old /14 denominator would give 0.64)
-        self.assertEqual(auditor["metrics"]["pass_rate"], 0.8)
+        # 1 - 5/27 = 0.81 (the old /14 denominator would give 0.64)
+        self.assertEqual(auditor["metrics"]["pass_rate"], 0.81)
         self.assertEqual(auditor["status"], "DEGRADED")
 
     def test_active_symbols_cover_enabled_fleet(self):
