@@ -105,6 +105,25 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 BOT_CONTROL_API_URL = os.environ.get("BOT_CONTROL_API_URL", "http://34.46.214.78:8080")
 BOT_CONTROL_API_KEY = os.environ.get("BOT_CONTROL_API_KEY", "")
 
+# Registered strategy names (bots#730 registry in tradingbot-bots
+# `trading/strategy_registry.py` is the source of truth; keep in sync there.
+# Provisioning must never write an unregistered name — bots fail closed.)
+REGISTERED_STRATEGIES = {"sma_crossover", "daily_swing"}
+
+
+def _validate_registered_strategy(value) -> str:
+    """Normalize/validate a user-supplied strategy name against the registry set."""
+    name = str(value or "sma_crossover").strip().lower()
+    if name not in REGISTERED_STRATEGIES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unknown strategy '{value}'; registered strategies: "
+                f"{', '.join(sorted(REGISTERED_STRATEGIES))}"
+            ),
+        )
+    return name
+
 # Shared secret for the VM systemd timer that triggers the pre-market sentinel
 # audit (bots#214). Deliberately separate from BOT_CONTROL_API_KEY so the timer
 # cannot drive the general bot-control surface. Fail closed when unset.
@@ -758,6 +777,33 @@ def _require_market_open(target: dict, refusal: str,
             f"(trading session {session}). Nothing was queued — re-send during market hours."
         ),
     )
+
+def _strategy_mismatch_detail(db, symbol: str):
+    """Refusal detail when the bot is in strategy-switch manage-only mode (#228).
+
+    Reads `bot_status/{symbol}` (written by the bots heartbeat, #730):
+    `strategy_mismatch_block` true means persisted state belongs to a
+    different strategy/version and all new entries (including manual
+    creates) are refused bot-side. Returns None when not blocked (or when
+    the status doc is unreadable — fail-open to the bot's own guard, which
+    remains authoritative)."""
+    try:
+        doc = db.collection('bot_status').document(str(symbol).lower()).get()
+        if not doc.exists:
+            return None
+        data = doc.to_dict()
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get('strategy_mismatch_block') is not True:
+        return None
+    stamp = data.get('strategy_mismatch_stamp') or {}
+    return (
+        f"entries blocked — strategy switch pending "
+        f"(state written by {stamp.get('strategy_name')} v{stamp.get('strategy_version')}, "
+        f"selected {data.get('strategy_name')} v{data.get('strategy_version')}). "
+        f"Resolve the switch (flatten/ack) and restart off-hours."
+    )
+
 
 def get_valid_access_code():
     """Get today's access code.
@@ -2032,7 +2078,14 @@ async def get_bot_status(symbol: str, response: Response = None):
             "tick_age_seconds": status_data.get('tick_age_seconds'),  # Age of last tick stream update, or None
             "last_tick_time": status_data.get('last_tick_time'),  # ISO timestamp of last tick, or None
             "last_crossover": status_data.get('last_crossover'),  # ISO timestamp of last crossover
-            "entry_funnel": status_data.get('entry_funnel')  # Confirm-to-fill entry funnel telemetry
+            "entry_funnel": status_data.get('entry_funnel'),  # Confirm-to-fill entry funnel telemetry
+
+            # Strategy identity / switch state (#730/#228, bots heartbeat)
+            "strategy_name": status_data.get('strategy_name'),
+            "strategy_version": status_data.get('strategy_version'),
+            "strategy_mismatch_block": bool(status_data.get('strategy_mismatch_block', False)),
+            "strategy_mismatch_stamp": status_data.get('strategy_mismatch_stamp'),
+            "strategy_shadow_only": bool(status_data.get('strategy_shadow_only', False)),
         }
 
         # Add cache header - browser can cache for 5 seconds
@@ -2983,8 +3036,19 @@ async def create_position(request: Request):
         # will refuse (or silently hold until the open).
         _require_market_open(target, "Cannot create position")
 
-        # Update Firestore to trigger bot to create position
         db = firestore.Client()
+
+        # #228: refuse manual creates while the bot is in strategy-switch
+        # manage-only mode (bot-side enter_bucket guard) — before any write,
+        # so the response never claims success for a command that will refuse.
+        _mismatch = _strategy_mismatch_detail(db, symbol)
+        if _mismatch:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot create position: {_mismatch} Nothing was queued.",
+            )
+
+        # Update Firestore to trigger bot to create position
         bot_ref = db.collection('bots').document(f'bot_{client_id}')
 
         # Check if bot document exists, create if not
@@ -5523,7 +5587,8 @@ async def provision_bot_from_pick(request: Request):
 
     strategy_track = (body.get("strategy_track") or "TOTAL_RETURN").upper()
     capital_allocation = float(body.get("capital_allocation") or 10000.0)
-    strategy = body.get("strategy", "sma_crossover")
+    # #228: only registry-known strategy names may be provisioned (bots fail closed).
+    strategy = _validate_registered_strategy(body.get("strategy") or "sma_crossover")
     custom_params = body.get("custom_params") or {}
 
     config_paths = [

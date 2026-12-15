@@ -4027,6 +4027,25 @@ async function updateBotStatus() {
             updateElement('lastSignal', '--');
         }
 
+        // #228: strategy-switch manage-only + shadow banners (bots heartbeat fields)
+        const mismatchBanner = document.getElementById('strategyMismatchBanner');
+        if (mismatchBanner) {
+            if (data.strategy_mismatch_block) {
+                const stamp = data.strategy_mismatch_stamp || {};
+                const detailEl = document.getElementById('strategyMismatchDetail');
+                if (detailEl) {
+                    detailEl.textContent = `State written by ${stamp.strategy_name || '?'} v${stamp.strategy_version ?? '?'}; selected ${data.strategy_name || '?'} v${data.strategy_version ?? '?'}. Resolve the switch (flatten/ack) and restart off-hours — exits keep running, new entries (incl. manual) are refused.`;
+                }
+                mismatchBanner.style.display = '';
+            } else {
+                mismatchBanner.style.display = 'none';
+            }
+        }
+        const shadowBanner = document.getElementById('strategyShadowBanner');
+        if (shadowBanner) {
+            shadowBanner.style.display = data.strategy_shadow_only ? '' : 'none';
+        }
+
         // Update Risk Controls in top bar
         // Fetch capital from bot-overview (cached with 60s TTL)
         const capitalPerBucket = await fetchCapitalConfig();
