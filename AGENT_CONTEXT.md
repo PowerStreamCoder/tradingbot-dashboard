@@ -150,7 +150,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - Changelog: `../tradingbot-documentation/CHANGELOG.md`
 
 ## Code Knowledge Graph
-_Auto-updated 2026-12-12. Full graph: `tradingbot-tools/knowledge-graph/output/`_
+_Auto-updated 2026-12-15. Full graph: `tradingbot-tools/knowledge-graph/output/`_
 
 ### Key Classes
 | Class | File | Role |
@@ -163,13 +163,13 @@ _Auto-updated 2026-12-12. Full graph: `tradingbot-tools/knowledge-graph/output/`
 | `AdaptiveFeedbackEngine` | `adaptive_feedback_engine.py` | Records adaptive agent decisions, links outcomes on position |
 | `AdaptivePnLAgent` | `adaptive_pnl_agent.py` | Adaptive Profit Loss Agent. |
 | `AdaptivePnLConfig` | `config.py` | Configuration for Adaptive Profit Loss Agent. |
+| `AddVerdict` | `exit_policy_engine.py` | Pyramid/scale-in verdict (ADR D4 rule 3: partial actions are |
 | `AgentEfficiencyNotifier` | `services/agent_efficiency_notifier.py` | Handles formatting and webhook/email dispatch for agent effi |
 | `AgentEfficiencyService` | `services/agent_efficiency_service.py` | Core aggregator service for evaluating agent performance, al |
 | `AgentOrchestrator` | `agent_orchestrator.py` | Agent Orchestrator. |
 | `AgentScoreCard` | `services/agent_efficiency_service.py` |  |
 | `AlertRateLimiter` | `services/alert_rate_limiter.py` | Thread-safe rate limiter enforcing cooldowns, backoff, and h |
 | `AllocationContext` | `opportunity_allocator.py` | Point-in-time portfolio state supplied by the live strategy  |
-| `AllocationDecision` | `opportunity_allocator.py` | The allocator's verdict. Contains no execution instruction. |
 
 ### Trade Entry Lifecycle
 SMACrossoverTrader detects SMA5/SMA20 crossover on 1-hour bar → EntryFilterChain validates: RegimeFilter, RVolFloorFilter (15-min closes feed Opportunity features only) → UnifiedEntryHandler.execute_entry() → ExecutionManager.execute() → BasePaperTrader.on_entry_fill()
