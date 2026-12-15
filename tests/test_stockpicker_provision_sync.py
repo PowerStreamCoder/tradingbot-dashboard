@@ -703,3 +703,75 @@ def test_load_bot_parameters_firestore_in_memory_cache_hit():
             _bot_params_cache["mtimes"].pop(sym, None)
 
 
+def test_load_bot_parameters_merges_adaptive_overrides(tmp_path, monkeypatch):
+    """Bundled <symbol>.adaptive.json deep-merges over the base params.
+
+    Regression (#231 / run 49548280256): #594 Phase 2 deleted the bundled
+    nvda.adaptive.json, leaving this branch with no exercising test in CI
+    and dropping total coverage below the 98% gate. Point main.__file__ at
+    a tmp tree so the bundled config/bots/ candidate (Cloud Run layout,
+    no sibling repos) is the one resolved.
+    """
+    import main as main_module
+    from main import load_bot_parameters, _bot_params_cache
+
+    sym = "zzadaptcov"
+    bots_dir = tmp_path / "config" / "bots"
+    bots_dir.mkdir(parents=True)
+    (bots_dir / f"{sym}.json").write_text(json.dumps({
+        "symbol": sym.upper(),
+        "strategy": "sma_crossover",
+        "capital": {"long": 1000, "short": 500},
+    }))
+    (bots_dir / f"{sym}.adaptive.json").write_text(json.dumps({
+        "capital": {"short": 700, "adaptive_only": True},
+        "adaptive_flag": True,
+    }))
+    monkeypatch.setattr(main_module, "__file__", str(tmp_path / "main.py"))
+
+    with _bot_params_cache["lock"]:
+        _bot_params_cache["params"].pop(sym, None)
+        _bot_params_cache["mtimes"].pop(sym, None)
+    try:
+        params = load_bot_parameters(sym.upper())
+        assert params == {
+            "symbol": sym.upper(),
+            "strategy": "sma_crossover",
+            "capital": {"long": 1000, "short": 700, "adaptive_only": True},
+            "adaptive_flag": True,
+        }
+        # Second call is served from the in-memory cache (unchanged mtimes).
+        assert load_bot_parameters(sym.upper()) == params
+    finally:
+        with _bot_params_cache["lock"]:
+            _bot_params_cache["params"].pop(sym, None)
+            _bot_params_cache["mtimes"].pop(sym, None)
+
+
+def test_load_bot_parameters_ignores_malformed_adaptive_overrides(tmp_path, monkeypatch):
+    """A corrupt <symbol>.adaptive.json must not break base param loading."""
+    import main as main_module
+    from main import load_bot_parameters, _bot_params_cache
+
+    sym = "zzadaptbad"
+    bots_dir = tmp_path / "config" / "bots"
+    bots_dir.mkdir(parents=True)
+    (bots_dir / f"{sym}.json").write_text(json.dumps({
+        "symbol": sym.upper(),
+        "strategy": "sma_crossover",
+    }))
+    (bots_dir / f"{sym}.adaptive.json").write_text("{not valid json")
+    monkeypatch.setattr(main_module, "__file__", str(tmp_path / "main.py"))
+
+    with _bot_params_cache["lock"]:
+        _bot_params_cache["params"].pop(sym, None)
+        _bot_params_cache["mtimes"].pop(sym, None)
+    try:
+        params = load_bot_parameters(sym.upper())
+        assert params == {"symbol": sym.upper(), "strategy": "sma_crossover"}
+    finally:
+        with _bot_params_cache["lock"]:
+            _bot_params_cache["params"].pop(sym, None)
+            _bot_params_cache["mtimes"].pop(sym, None)
+
+
