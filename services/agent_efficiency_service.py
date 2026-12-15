@@ -41,10 +41,11 @@ from typing import Dict, List, Optional, Any, Union, Tuple
 from pydantic import BaseModel, Field
 
 # Registered Trade Log Auditor checks (tradingbot-tools/auditor/check_registry.json
-# v1.1.0: 11 INTEGRITY + 9 ANOMALY + 4 TRADE_LOGIC + 1 GOOD_PRACTICE). The
-# TradeLogAuditor pass-rate denominator MUST track the registry — a unit test
+# v1.1.0: 11 INTEGRITY + 9 ANOMALY + 5 TRADE_LOGIC + 2 GOOD_PRACTICE = 27 enabled;
+# tools#225 added missed_flat_trend_episode + entry_snapshot_completeness).
+# The TradeLogAuditor pass-rate denominator MUST track the registry — a unit test
 # pins this constant against the sibling registry when that checkout is present.
-REGISTERED_AUDITOR_CHECKS = 25
+REGISTERED_AUDITOR_CHECKS = 27
 
 logger = logging.getLogger(__name__)
 
