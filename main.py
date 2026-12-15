@@ -362,9 +362,12 @@ def load_bot_configs():
     # Note: _bot_config_cache is a module-level dict, no 'global' needed for dict modification
 
     # Try multiple config paths (canonical config repo first, then production bundled copy)
+    # #594 Phase 2: canonical registry is tradingbot-bots/config/bots.json;
+    # bundled copy serves Cloud Run (sibling repos absent in image).
     config_paths = [
-        os.path.join(os.path.dirname(__file__), "..", "tradingbot-config", "bots.json"),  # Canonical: sibling config repo
-        os.path.join(os.path.dirname(__file__), "config", "bots.json"),  # Production fallback: bundled copy in Cloud Run image
+        os.path.join(os.path.dirname(__file__), "..", "tradingbot-bots", "config", "bots.json"),
+        os.path.join(os.path.dirname(__file__), "config", "bots.json"),
+        os.path.join(os.path.dirname(__file__), "..", "tradingbot-config", "bots.json"),  # legacy checkout fallback
     ]
 
     bots_config_path = None
@@ -481,8 +484,9 @@ def load_bot_parameters(symbol: str) -> Optional[dict]:
         tempfile.gettempdir(), "tradingbot_dashboard_bots", f"{symbol_clean}.json"
     )
     config_paths = [
-        os.path.join(os.path.dirname(__file__), "..", "tradingbot-config", "bots", f"{symbol_clean}.json"),
+        os.path.join(os.path.dirname(__file__), "..", "tradingbot-bots", "config", "bots", f"{symbol_clean}.json"),
         os.path.join(os.path.dirname(__file__), "config", "bots", f"{symbol_clean}.json"),
+        os.path.join(os.path.dirname(__file__), "..", "tradingbot-config", "bots", f"{symbol_clean}.json"),  # legacy
         runtime_cache_path,
     ]
 
@@ -5592,8 +5596,9 @@ async def provision_bot_from_pick(request: Request):
     custom_params = body.get("custom_params") or {}
 
     config_paths = [
-        os.path.join(os.path.dirname(__file__), "..", "tradingbot-config", "bots.json"),
+        os.path.join(os.path.dirname(__file__), "..", "tradingbot-bots", "config", "bots.json"),
         os.path.join(os.path.dirname(__file__), "config", "bots.json"),
+        os.path.join(os.path.dirname(__file__), "..", "tradingbot-config", "bots.json"),  # legacy fallback
     ]
     bots_config_path = None
     for p in config_paths:

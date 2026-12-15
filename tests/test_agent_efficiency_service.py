@@ -829,12 +829,19 @@ class TestAgentEfficiencyService(unittest.TestCase):
         import json
         from pathlib import Path
 
+        # Canonical registry post-#594 Phase 2: tradingbot-bots/config/bots.json
+        # (sibling tradingbot-config kept as legacy fallback for old checkouts).
         registry = (
             Path(__file__).resolve().parents[2]
-            / "tradingbot-config" / "bots.json"
+            / "tradingbot-bots" / "config" / "bots.json"
         )
         if not registry.exists():
-            self.skipTest("sibling tradingbot-config registry not present")
+            registry = (
+                Path(__file__).resolve().parents[2]
+                / "tradingbot-config" / "bots.json"
+            )
+        if not registry.exists():
+            self.skipTest("canonical bots registry not present")
         bots = json.loads(registry.read_text(encoding="utf-8"))["bots"]
         enabled = {b["symbol"] for b in bots if b.get("enabled")}
         self.assertLessEqual(enabled, set(ACTIVE_SYMBOLS))

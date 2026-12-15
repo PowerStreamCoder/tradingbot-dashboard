@@ -17,13 +17,21 @@
   },
   "covered_calls": {
     "use_covered_calls": true,
-    "cc_mode": "TOTAL_RETURN"
+    "cc_mode": "TOTAL_RETURN",
+    "enable_protective_collars": false,
+    "enable_pmcc": false,
+    "_comment_collars_pmcc": "#532 protective collar / #534 PMCC overlays default off (bots#659 promotion tracker). Enable per-bot only for paper-evidence generation; code guards keep both inert in live mode until a recorded go/no-go promotion. PMCC requires a <100-share bucket (share_collateral_path_required otherwise)."
   },
   "exit_logic": {
     "use_atr_targets": false,
     "sma_slope_threshold": -0.001,
+    "sma_slope_min_peak_profit_pct": 0.005,
+    "sma_slope_require_hourly_confirm": true,
     "use_atr_stop": true,
     "atr_stop_multiplier": 2.0,
+    "atr_stop_min_pct": 0.015,
+    "atr_stop_use_hourly_atr": true,
+    "atr_stop_confirm_seconds": 60,
     "atr_stop_replaces_hard_stop": true
   },
   "regime": {
@@ -152,6 +160,10 @@
     "opportunity_rvol_floor": 0.6,
     "opportunity_adx_soft_floor": 15.0,
     "opportunity_min_confidence": 0.0,
+    "_opportunity_calibration_comment": "#542 Phase 2b. Default OFF. Opting in requires enabled=true AND an explicit promoted artifact path AND its reviewed model_version pin; any missing/unpromoted/corrupt/mismatched artifact fails closed to heuristic-v0-uncalibrated. Rollback = set enabled=false.",
+    "opportunity_calibration_enabled": false,
+    "opportunity_calibration_artifact_path": "",
+    "opportunity_calibration_expected_model_version": "",
     "opportunity_risk_per_trade_pct": 0.005,
     "opportunity_max_entries_per_day": 1,
     "opportunity_max_positions": 1,

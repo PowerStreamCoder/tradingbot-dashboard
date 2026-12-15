@@ -22,7 +22,10 @@
   "covered_calls": {
     "use_covered_calls": true,
     "cc_mode": "INCOME",
-    "_comment_expiration": "1-DTE tenor fleet-wide since 2026-12-12 (operator decision; runtime-derived in covered_call_policy.py CC_TENOR_DAYS=1 — no config knob). Ordinary stock exits DEFER to call expiry instead of buying the call back (ITM expiry assigns at the strike); only risk exits / a negative combined-profit check BTC + sell. Mirror of tradingbot-config/bots/iwm.json."
+    "enable_protective_collars": true,
+    "enable_pmcc": true,
+    "_comment_collars_pmcc": "bots#659 paper-evidence enablement (#532/#534): both overlays stay paper-only by code guard in live mode (inert + startup warning) until a recorded go/no-go promotion decision on bots#659. PMCC gate-rejects >=100-share buckets by design (share_collateral_path_required); its traces prove the fail-closed path.",
+    "_comment_expiration": "1-DTE tenor fleet-wide since 2026-12-12 (operator decision; runtime-derived in covered_call_policy.py CC_TENOR_DAYS=1 — no config knob). Earlier 14-DTE retention was measurement-based under the buy-back-on-stock-exit regime (shortening to 4 DTE then collapsed call hold 24.0h -> 1.0h because near-dated calls were bought straight back). Under the current policy ordinary stock exits DEFER to call expiry instead of buying the call back (ITM expiry assigns at the strike); only risk exits / a negative combined-profit check BTC + sell. Do not reintroduce a tenor key."
   },
   "exit_logic": {
     "use_atr_targets": true,
@@ -86,7 +89,7 @@
     "gap_fade_shield_enabled": false,
     "_comment_gap_fade_shield": "Shipped 2026-10-15 (all-weather only name). Disabling the ORB breakdown / gap-fade shields is pro-cyclical in general - it lifts bull return but costs return AND adds drawdown in bear/sideways windows. IWM is the one name where the relaxation is positive in EVERY window tested (full-period +2.1pp, bearA 2024-10..2025-04 +0.9pp, bearB 2025-10..2026-04 +4.1pp, max DD 6.22%->6.68% flat), so it ships here only. Revert if a future regime replay turns this negative.",
     "re_entry_suppression_enabled": true,
-    "re_entry_cooldown_bars": 2,
+    "re_entry_cooldown_bars": 4,
     "cascade_throttle_enabled": true
   },
   "adaptive_entry": {},
@@ -106,7 +109,7 @@
     "max_cluster_concurrent_positions": 2,
     "_portfolio_risk_note": "Issue #573: cluster assignment + cap are per-symbol; fleet-wide caps live in profiles/{paper,live}.json.",
     "strategy_intent": "SURFACE_ALL",
-    "_comment_cc_min_hold": "RETIRED: cc_income_mode_min_hold_hours was removed (runtime CC refactor; setting it fails validation). _income_mode_min_hold_seconds() returns 0.0 and churn-exit deferral is disabled — INCOME has no fixed hold floor or minimum holding period (bots#502; measured median stock hold ~21-22h, core-capped at 144h). Do not re-add the key. Historical (when the 96h deferral floor was active): measured PF 0.96 -> 1.07, max drawdown 18.85% -> 8.65%.",
+    "_comment_cc_min_hold": "RETIRED: cc_income_mode_min_hold_hours was removed (runtime CC refactor; setting it fails validation). _income_mode_min_hold_seconds() returns 0.0 — INCOME has no fixed hold floor or minimum holding period (bots#502; measured median stock hold ~21-22h, core-capped at 144h). Since 2026-12-12 the separate 1-DTE defer-to-expiry policy (_defer_income_exit) defers ordinary exits to call expiry (no buy-to-close; risk exits / negative combined profit exempt) — that is expiry-keyed, fleet-wide, and not a hold floor. Do not re-add the key. Historical (when the 96h deferral floor was active): measured PF 0.96 -> 1.07, max drawdown 18.85% -> 8.65%.",
     "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) — COVERED_CALL_INCOME is no longer a valid strategy_intent."
   },
   "macro_signals": {

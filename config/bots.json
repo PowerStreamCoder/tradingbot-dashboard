@@ -53,7 +53,7 @@
       "enabled": true,
       "profile": "paper",
       "strategy_track": "INCOME",
-      "description": "QQQ income: SMA 5/20 long base + covered-call premium harvest (INCOME mode, no rolls); .5k clears the 100-share contract floor"
+      "description": "QQQ income: SMA 5/20 long base + covered-call premium harvest (INCOME mode, no rolls); .5k clears the 100-share contract floor; shorts enabled 2026-12-11 (flag-only, $2k short bucket)"
     },
     {
       "name": "afrm_sma",
@@ -66,6 +66,29 @@
       "strategy_track": "TOTAL_RETURN",
       "initial_score": 80.74,
       "description": "AFRM growth: SMA 5/20 directional trader with covered calls disabled (TOTAL_RETURN strategy, moderate risk)"
+    },
+    {
+      "name": "insw_sma",
+      "symbol": "INSW",
+      "client_id": 9,
+      "script": "bots/UniversalSMABot.py",
+      "strategy": "sma_crossover",
+      "enabled": true,
+      "profile": "paper",
+      "strategy_track": "GROWTH",
+      "initial_score": 80.64,
+      "description": "INSW automated trader - GROWTH strategy (Moderate risk)"
+    },
+    {
+      "name": "spy_swing",
+      "symbol": "SPY",
+      "client_id": 20,
+      "script": "bots/UniversalSMABot.py",
+      "strategy": "daily_swing",
+      "enabled": true,
+      "profile": "paper",
+      "strategy_track": "GROWTH",
+      "description": "#730 Phase C SHADOW bot: daily Donchian/SMA200 plugin records signals only (no orders). Paper canary later, gated on shadow evidence + dashboard#228."
     }
   ],
   "defaults": {

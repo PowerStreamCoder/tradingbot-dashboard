@@ -1,6 +1,6 @@
 {
   "symbol": "QQQ",
-  "description": "QQQ income: SMA 5/20 long base + covered-call premium harvest (INCOME mode, no rolls); .5k clears the 100-share contract floor",
+  "description": "QQQ income: SMA 5/20 long base + covered-call premium harvest (INCOME mode, no rolls); .5k clears the 100-share contract floor; shorts enabled 2026-12-11 (flag-only, $2k short bucket)",
   "capital": {
     "capital_per_bucket_long": 82500.0,
     "capital_per_bucket_short": 2000.0
@@ -17,7 +17,11 @@
   },
   "covered_calls": {
     "use_covered_calls": true,
-    "cc_mode": "INCOME"
+    "cc_mode": "INCOME",
+    "enable_protective_collars": true,
+    "enable_pmcc": true,
+    "_comment_collars_pmcc": "bots#659 paper-evidence enablement (#532/#534): both overlays stay paper-only by code guard in live mode (inert + startup warning) until a recorded go/no-go promotion decision on bots#659. PMCC gate-rejects >=100-share buckets by design (share_collateral_path_required); its traces prove the fail-closed path.",
+    "_comment_expiration": "1-DTE tenor fleet-wide since 2026-12-12 (operator decision; runtime-derived in covered_call_policy.py CC_TENOR_DAYS=1 — no config knob). Ordinary stock exits DEFER to call expiry instead of buying the call back (ITM expiry assigns at the strike); only risk exits / a negative combined-profit check BTC + sell."
   },
   "exit_logic": {
     "use_atr_targets": true,
@@ -52,7 +56,8 @@
   "trading_behavior": {
     "allow_extended_hours": false,
     "skip_market_hours_check": false,
-    "allow_short_entries": false
+    "allow_short_entries": true,
+    "_comment_allow_short_entries": "Operator decision 2026-12-11 (deviation from mode_income preset, surfaced by preset_guard like IWM): QQQ was long-only and dropped ~50% of SMA crosses as short_entries_disabled (98/196 over 2y backtest), trading far less than short-enabled peers. Flag-only change: capital_per_bucket_short stays $2,000 (~3 shares at ~$654), matching IWM/CAT live short sizing, so shorts are activity/P&L-trivial until/unless the short bucket is raised deliberately."
   },
   "neutral_regime": {
     "neutral_entry_mode": "aggressive"
@@ -73,7 +78,7 @@
     "peak_giveback_protect_pct": 0.75,
     "peak_giveback_min_r": 2.0,
     "re_entry_suppression_enabled": true,
-    "re_entry_cooldown_bars": 2,
+    "re_entry_cooldown_bars": 4,
     "gap_fade_shield_regime_gated": true,
     "_comment_gap_fade_shield_regime_gated": "Shipped 2026-10-15 (v2 rule, tier1 exit-lever validation section 9). A blanket gap_fade_shield_enabled=false is pro-cyclical - it lifts bull return but costs return AND adds drawdown in bear/sideways. This regime-gated form relaxes the ORB/gap-fade shields only in non-downtrends (macro BULL/NEUTRAL and technical regime != BEAR) and stays armed in a downturn. Validated: it dominates the blanket flag on all 5 names x 3 windows, with a clear win on MSFT/QQQ/NVDA; CAT is excluded (max DD 10.2% -> 17.4%, walk-forward OOS P&L down). IWM keeps the blanket flag instead.",
     "cascade_throttle_enabled": true

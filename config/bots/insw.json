@@ -1,0 +1,130 @@
+{
+  "security_profile": {
+    "asset_archetype": "HIGH_GROWTH_EQUITY",
+    "enable_ex_dividend_shield": true,
+    "enable_earnings_freeze": true
+  },
+  "orchestrator": {
+    "enable_orchestrator": true,
+    "max_cluster_exposure_usd": 120000.0,
+    "_portfolio_risk_note": "Issue #573: cluster assignment + cap are per-symbol; fleet-wide caps live in profiles/{paper,live}.json.",
+    "enable_portfolio_risk_arbitration": true,
+    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) — COVERED_CALL_INCOME is no longer a valid strategy_intent.",
+    "strategy_intent": "SURFACE_ALL",
+    "max_cluster_concurrent_positions": 3,
+    "cluster_name": "HIGH_GROWTH_EQUITY"
+  },
+  "regime": {
+    "di_spread_min": 3.0,
+    "adx_regime_sma200_anchor": false,
+    "max_atr_for_trend": 10.0,
+    "adx_period": 14,
+    "adx_exit_threshold": 18.0,
+    "adx_trend_threshold": 22.0,
+    "use_adx_regime": true,
+    "use_regime_filter": true
+  },
+  "entry_filters": {
+    "confirmation_ticks_required": 0,
+    "crossover_expiration_seconds": 28800,
+    "confirmation_atr_multiplier": 0.25,
+    "confirmation_min_pct_floor": 0.0008,
+    "confirmation_mode": "atr_max_floor",
+    "confirmation_min_seconds": 20
+  },
+  "opportunity_engine": {
+    "_opportunity_comment": "#528 Phase 2b canary: generate and log opportunity_candidates to Firestore plus risk-budget verdicts to opportunity_allocations. SHADOW ONLY - no orders, no execution path. Single canary; template stays off. Remove this block to disable.",
+    "opportunity_mode": "shadow"
+  },
+  "fundamentals": {
+    "refresh_interval_hours": 24.0,
+    "enable_defensive_adaptation": true,
+    "enable_sec_fetch": false,
+    "enable_live_fetch": true,
+    "enable_fundamentals_full_adaptivity": true,
+    "firestore_collection": "fundamental_scores",
+    "allow_cache_writebacks": true,
+    "metrics": {},
+    "enable_fundamentals": true,
+    "score_source": "auto",
+    "fetch_timeout_seconds": 15.0
+  },
+  "adaptive_pnl": {
+    "gap_fade_shield_regime_gated": true,
+    "time_decay_max_days": 10.0,
+    "break_even_lock_r_multiple": 1.0,
+    "cascade_throttle_enabled": true,
+    "_comment_gap_fade_shield_regime_gated": "Shipped 2026-10-15 (v2 rule, tier1 exit-lever validation section 9). A blanket gap_fade_shield_enabled=false is pro-cyclical - it lifts bull return but costs return AND adds drawdown in bear/sideways. This regime-gated form relaxes the ORB/gap-fade shields only in non-downtrends (macro BULL/NEUTRAL and technical regime != BEAR) and stays armed in a downturn. Validated: it dominates the blanket flag on all 5 names x 3 windows, with a clear win on MSFT/QQQ/NVDA; CAT is excluded (max DD 10.2% -> 17.4%, walk-forward OOS P&L down). IWM keeps the blanket flag instead.",
+    "enable_adaptive_pnl": true,
+    "time_decay_enabled": true,
+    "peak_giveback_min_r": 2.0,
+    "scale_out_target_r": 1.5,
+    "re_entry_cooldown_bars": 4,
+    "re_entry_suppression_enabled": true,
+    "scale_out_pct": 0.5,
+    "pyramid_trigger_r_multiple": 1.2,
+    "scale_out_enabled": true,
+    "enable_pyramiding": true,
+    "pyramid_add_pct": 0.5,
+    "peak_giveback_shield_enabled": true,
+    "peak_giveback_protect_pct": 0.75
+  },
+  "description": "INSW automated trader - GROWTH strategy (Moderate risk)",
+  "exit_logic": {
+    "sma_slope_threshold": -0.001,
+    "atr_stop_replaces_hard_stop": true,
+    "atr_stop_min_pct": 0.015,
+    "atr_stop_multiplier": 2.0,
+    "_comment_283": "#283: atr_stop_use_hourly_atr sizes the stop from the 1-hour ATR (14 bars ~ 3.5 trading days) instead of the 5-min ATR (~70 min). The old sizing produced a 0.77% stop on NVDA that intraday noise fired and the 2026-09-14 Monday gap walked through for -$902. atr_stop_min_pct floors the stop width at 1.5% as a backstop against implausibly small ATR readings.",
+    "atr_stop_use_hourly_atr": true,
+    "use_atr_stop": true,
+    "use_atr_targets": false,
+    "_comment_backstop": "atr_stop_replaces_hard_stop=true: the ~k*ATR stop is the real risk floor; stop_loss_threshold (-10%) is a catastrophe backstop that effectively never fires behind the fast-exit stack. Behavior-neutral flag that makes the intent explicit and silences the inert-stop warning (bots #231)."
+  },
+  "atr_parameters": {
+    "trailing_stop_atr_multiplier": 2.2,
+    "position_min_shares": 46,
+    "max_atr_ratio_for_trailing": 2.0,
+    "atr_period": 14,
+    "activation_floor_atr_multiplier": 1.0,
+    "position_max_capital": 5000.0,
+    "trailing_stop_pct": 0.055,
+    "activation_floor_pct": 0.01
+  },
+  "adaptive_entry": {},
+  "risk_management": {
+    "stop_loss_threshold": 0.9,
+    "profit_target_net": 0.025
+  },
+  "neutral_regime": {
+    "neutral_entry_mode": "aggressive"
+  },
+  "trading_behavior": {
+    "allow_short_entries": false,
+    "skip_market_hours_check": false,
+    "allow_extended_hours": false
+  },
+  "threshold_coordination": {
+    "take_profit_without_call_atr": 4.0,
+    "take_profit_absolute_pct": 0.012
+  },
+  "capital": {
+    "capital_per_bucket_short": 1000.0,
+    "capital_per_bucket_long": 5000.0
+  },
+  "symbol": "INSW",
+  "macro_signals": {
+    "vix_threshold_high": 25.0,
+    "benchmark_symbol": "SPY",
+    "pre_event_freeze_minutes": 60,
+    "vix_threshold_moderate": 15.0,
+    "enable_macro_signals": true
+  },
+  "covered_calls": {
+    "cc_mode": "TOTAL_RETURN",
+    "use_covered_calls": false
+  },
+  "adaptive_covered_call": {
+    "enable_adaptive_covered_call": true
+  }
+}
