@@ -195,7 +195,7 @@ BasePaperTrader._heartbeat_loop() → Writes last_heartbeat timestamp, connectio
 | `INV_RTH_ORDER_ROUTING` | US equity market orders are prohibited outside RTH (9:3 | `execution_manager.py` |
 | `INV_BUCKET_ALLOCATION_LIMIT` | Active positions are strictly partitioned by Bucket slo | `base.py`, `entry_handler.py` |
 | `INV_CIRCUIT_BREAKER_COOLDOWN` | If consecutive order timeouts reach 7, the bot activate | `exit_handler.py`, `execution_manager.py` |
-| `INV_COVERED_CALL_COLLATERAL` | Covered calls require holding >= 100 shares of underlyi | `options_manager.py`, `sma_crossover_trader.py` |
+| `INV_COVERED_CALL_COLLATERAL` | Covered calls require holding >= 100 shares of underlyi | `options_manager.py`, `sma_covered_calls.py` |
 | `INV_OFFSET_AWARE_UTC` | All timestamps across Firestore documents, state calcul | `base.py`, `dashboard.py`, `timestamp_utils.py` |
 
 - Full contracts: `tradingbot-tools/knowledge-graph/output/invariants_and_contracts.md`
