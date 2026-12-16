@@ -5909,7 +5909,7 @@ async def provision_bot_from_pick(request: Request):
                 data = doc.to_dict() or {}
                 now_fail = datetime.now(timezone.utc).isoformat()
                 suggested_actions = {
-                    "LOCATING_CONFIG": "Verify bots.json exists in tradingbot-config or config/ directory.",
+                    "LOCATING_CONFIG": "Verify bots.json exists in tradingbot-bots/config/ or the bundled config/ directory.",
                     "UPDATING_BOTS_REGISTRY": "Inspect bots.json file write permissions and disk availability.",
                     "WRITING_BOT_PARAMS": "Ensure config/bots/ directory exists with write permissions.",
                     "UPDATING_FIRESTORE": "Check Firestore database connectivity and retry."
