@@ -25,7 +25,7 @@
     "enable_protective_collars": true,
     "enable_pmcc": true,
     "_comment_collars_pmcc": "bots#659 paper-evidence enablement (#532/#534): both overlays stay paper-only by code guard in live mode (inert + startup warning) until a recorded go/no-go promotion decision on bots#659. PMCC gate-rejects >=100-share buckets by design (share_collateral_path_required); its traces prove the fail-closed path.",
-    "_comment_expiration": "1-DTE tenor fleet-wide since 2026-12-12 (operator decision; runtime-derived in covered_call_policy.py CC_TENOR_DAYS=1 — no config knob). Earlier 14-DTE retention was measurement-based under the buy-back-on-stock-exit regime (shortening to 4 DTE then collapsed call hold 24.0h -> 1.0h because near-dated calls were bought straight back). Under the current policy ordinary stock exits DEFER to call expiry instead of buying the call back (ITM expiry assigns at the strike); only risk exits / a negative combined-profit check BTC + sell. Do not reintroduce a tenor key."
+    "_comment_expiration": "1-DTE tenor fleet-wide since 2026-12-12 (operator decision; runtime-derived in covered_call_policy.py CC_TENOR_DAYS=1 \u2014 no config knob). Earlier 14-DTE retention was measurement-based under the buy-back-on-stock-exit regime (shortening to 4 DTE then collapsed call hold 24.0h -> 1.0h because near-dated calls were bought straight back). Under the current policy ordinary stock exits DEFER to call expiry instead of buying the call back (ITM expiry assigns at the strike); only risk exits / a negative combined-profit check BTC + sell. Do not reintroduce a tenor key."
   },
   "exit_logic": {
     "use_atr_targets": true,
@@ -49,16 +49,6 @@
   "risk_management": {
     "profit_target_net": 0.015,
     "stop_loss_threshold": 0.95
-  },
-  "entry_filters": {
-    "confirmation_ticks_required": 4,
-    "confirmation_min_seconds": 15,
-    "confirmation_mode": "atr_max_floor",
-    "confirmation_min_pct_floor": 0.0005,
-    "confirmation_atr_multiplier": 0.1,
-    "crossover_expiration_seconds": 28800,
-    "_comment_confirmation": "Walk-forward validated (4x 180d windows, 2024-09..2026-09): loosening the confirmation band (atr_multiplier 0.2->0.1, pct_floor 0.0008->0.0005) improved return in 4/4 windows (median +0.71pp/window) with max-drawdown unchanged (median -0.06pp). Confirmation latency, not crossover TTL, is the binding constraint on the ETF class - the same loosening did NOT help the stock class (NVDA 1/4), so stock configs are left unchanged.",
-    "_comment_ttl": "crossover_expiration_seconds 28800 (8h) set for cross-symbol consistency with nvda.json (2026-10-12). Measured NEUTRAL for IWM: the ETF class converts almost no candidates regardless of TTL (2y replay: 411 candidates -> 5-6 fills at 1h and at 8h; return/DD unchanged to within a rounding error). The binding ETF constraint remains confirmation latency + the queue->fill path, per _comment_confirmation above."
   },
   "trading_behavior": {
     "allow_extended_hours": false,
@@ -109,8 +99,8 @@
     "max_cluster_concurrent_positions": 2,
     "_portfolio_risk_note": "Issue #573: cluster assignment + cap are per-symbol; fleet-wide caps live in profiles/{paper,live}.json.",
     "strategy_intent": "SURFACE_ALL",
-    "_comment_cc_min_hold": "RETIRED: cc_income_mode_min_hold_hours was removed (runtime CC refactor; setting it fails validation). _income_mode_min_hold_seconds() returns 0.0 — INCOME has no fixed hold floor or minimum holding period (bots#502; measured median stock hold ~21-22h, core-capped at 144h). Since 2026-12-12 the separate 1-DTE defer-to-expiry policy (_defer_income_exit) defers ordinary exits to call expiry (no buy-to-close; risk exits / negative combined profit exempt) — that is expiry-keyed, fleet-wide, and not a hold floor. Do not re-add the key. Historical (when the 96h deferral floor was active): measured PF 0.96 -> 1.07, max drawdown 18.85% -> 8.65%.",
-    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) — COVERED_CALL_INCOME is no longer a valid strategy_intent."
+    "_comment_cc_min_hold": "RETIRED: cc_income_mode_min_hold_hours was removed (runtime CC refactor; setting it fails validation). _income_mode_min_hold_seconds() returns 0.0 \u2014 INCOME has no fixed hold floor or minimum holding period (bots#502; measured median stock hold ~21-22h, core-capped at 144h). Since 2026-12-12 the separate 1-DTE defer-to-expiry policy (_defer_income_exit) defers ordinary exits to call expiry (no buy-to-close; risk exits / negative combined profit exempt) \u2014 that is expiry-keyed, fleet-wide, and not a hold floor. Do not re-add the key. Historical (when the 96h deferral floor was active): measured PF 0.96 -> 1.07, max drawdown 18.85% -> 8.65%.",
+    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) \u2014 COVERED_CALL_INCOME is no longer a valid strategy_intent."
   },
   "macro_signals": {
     "enable_macro_signals": true,
@@ -131,5 +121,15 @@
     "enable_defensive_adaptation": true,
     "enable_fundamentals_full_adaptivity": true,
     "metrics": {}
+  },
+  "strategy_params": {
+    "confirmation_ticks_required": 4,
+    "confirmation_min_seconds": 15,
+    "confirmation_mode": "atr_max_floor",
+    "confirmation_min_pct_floor": 0.0005,
+    "confirmation_atr_multiplier": 0.1,
+    "crossover_expiration_seconds": 28800,
+    "_comment_confirmation": "Walk-forward validated (4x 180d windows, 2024-09..2026-09): loosening the confirmation band (atr_multiplier 0.2->0.1, pct_floor 0.0008->0.0005) improved return in 4/4 windows (median +0.71pp/window) with max-drawdown unchanged (median -0.06pp). Confirmation latency, not crossover TTL, is the binding constraint on the ETF class - the same loosening did NOT help the stock class (NVDA 1/4), so stock configs are left unchanged.",
+    "_comment_ttl": "crossover_expiration_seconds 28800 (8h) set for cross-symbol consistency with nvda.json (2026-10-12). Measured NEUTRAL for IWM: the ETF class converts almost no candidates regardless of TTL (2y replay: 411 candidates -> 5-6 fills at 1h and at 8h; return/DD unchanged to within a rounding error). The binding ETF constraint remains confirmation latency + the queue->fill path, per _comment_confirmation above."
   }
 }

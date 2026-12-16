@@ -46,14 +46,6 @@
     "profit_target_net": 0.025,
     "stop_loss_threshold": 0.9
   },
-  "entry_filters": {
-    "confirmation_ticks_required": 0,
-    "confirmation_min_seconds": 15,
-    "confirmation_mode": "atr_max_floor",
-    "confirmation_min_pct_floor": 0.0008,
-    "confirmation_atr_multiplier": 0.2,
-    "crossover_expiration_seconds": 28800
-  },
   "trading_behavior": {
     "allow_extended_hours": false,
     "skip_market_hours_check": false,
@@ -98,7 +90,7 @@
     "max_cluster_concurrent_positions": 3,
     "_portfolio_risk_note": "Issue #573: cluster assignment + cap are per-symbol; fleet-wide caps live in profiles/{paper,live}.json.",
     "strategy_intent": "TREND_MOMENTUM_GROWTH",
-    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) — COVERED_CALL_INCOME is no longer a valid strategy_intent. Template defaults to SURFACE_ALL (mode-agnostic); copy a presets/mode_*.json to set the posture for Growth/Total Return/Income."
+    "_comment": "Valid postures: SURFACE_ALL, AUTO, TREND_MOMENTUM_GROWTH, VOLATILITY_DEFENSIVE, NEUTRAL_RANGE_HARVEST. Covered-call mode comes ONLY from cc_mode (#202) \u2014 COVERED_CALL_INCOME is no longer a valid strategy_intent. Template defaults to SURFACE_ALL (mode-agnostic); copy a presets/mode_*.json to set the posture for Growth/Total Return/Income."
   },
   "macro_signals": {
     "enable_macro_signals": true,
@@ -119,5 +111,13 @@
     "enable_defensive_adaptation": false,
     "enable_fundamentals_full_adaptivity": false,
     "metrics": {}
+  },
+  "strategy_params": {
+    "confirmation_ticks_required": 0,
+    "confirmation_min_seconds": 15,
+    "confirmation_mode": "atr_max_floor",
+    "confirmation_min_pct_floor": 0.0008,
+    "confirmation_atr_multiplier": 0.2,
+    "crossover_expiration_seconds": 28800
   }
 }

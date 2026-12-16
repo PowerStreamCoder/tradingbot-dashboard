@@ -227,6 +227,15 @@ class TestGovernanceApi(unittest.TestCase):
         r = self._get("/governance-review")
         assert r.status_code == 200
         assert "Governance" in r.text
+        assert 'data-engine="design"' in r.text
+        assert 'id="badge-engine-design"' in r.text
+        assert '<option value="design">' in r.text
+
+    def test_governance_review_js_supports_design_engine(self):
+        from pathlib import Path
+        js = (Path(__file__).resolve().parent.parent / "static" / "js" / "governance_review.js").read_text(encoding="utf-8")
+        assert "'design':" in js
+        assert "badge-engine-design" in js
 
     def test_api_requires_auth(self):
         r = self.client.get("/api/exit-governance")
