@@ -815,6 +815,14 @@
     color: #cbd5e1;
 }
 
+.engine-design {
+    background: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.35);
+}
+.engine-design .engine-name {
+    color: #7dd3fc;
+}
+
 /* Field / Parameter Cell */
 .field-cell {
     display: flex;

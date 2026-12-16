@@ -160,7 +160,7 @@
             <div class="section-header-flex">
                 <div>
                     <h2>Applied Changes Ledger</h2>
-                    <p>Unified audit trail of every correction (adaptive / decoder / learning).</p>
+                    <p>Unified audit trail of every correction (adaptive / decoder / learning / design).</p>
                 </div>
                 <div class="ledger-header-badges">
                     <span class="badge-count" id="ledger-count-badge">0 records</span>
@@ -196,6 +196,11 @@
                     <span>Operator</span>
                     <span class="dash-tab-badge" id="badge-engine-operator">0</span>
                 </button>
+                <button class="dash-tab-btn" data-engine="design" onclick="selectLedgerEngineTab(this, 'design')">
+                    <span class="dash-tab-icon">📐</span>
+                    <span>Design (Git)</span>
+                    <span class="dash-tab-badge" id="badge-engine-design">0</span>
+                </button>
             </div>
 
             <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
@@ -216,6 +221,7 @@
                     <option value="adaptive">Adaptive Engine (L0)</option>
                     <option value="learning">Learning Engine (L2)</option>
                     <option value="operator">Operator (Manual)</option>
+                    <option value="design">Design (Git)</option>
                 </select>
                 <button class="dash-btn dash-btn-secondary" onclick="resetLedgerFilters()">Reset</button>
             </div>

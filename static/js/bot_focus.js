@@ -1358,14 +1358,14 @@ function renderBotParameters(params) {
             category: 'entry',
             icon: '🎯',
             title: 'Entry Filters & Timing',
-            desc: 'Legacy crossover tick confirmation and signal expiry',
+            desc: 'Crossover tick confirmation and signal expiry',
             rows: [
-                { key: 'Confirmation Ticks', val: `<span class="param-val number">${params.entry_filters?.confirmation_ticks_required ?? 0} ticks</span>` },
-                { key: 'Min Confirmation Time', val: `<span class="param-val number">${params.entry_filters?.confirmation_min_seconds ?? 20} sec</span>` },
-                { key: 'Confirmation Mode', val: `<span class="param-pill tag">${params.entry_filters?.confirmation_mode ?? 'atr_max_floor'}</span>` },
-                { key: 'Min % Price Floor', val: `<span class="param-val number">${fmtParamPercent(params.entry_filters?.confirmation_min_pct_floor ?? 0.001)}</span>` },
-                { key: 'Confirmation ATR Mult', val: `<span class="param-val number">${params.entry_filters?.confirmation_atr_multiplier ?? 0.25}x ATR</span>` },
-                { key: 'Crossover Expiry', val: `<span class="param-val number">${params.entry_filters?.crossover_expiration_seconds ?? 3600} sec</span>` }
+                { key: 'Confirmation Ticks', val: `<span class="param-val number">${params.strategy_params?.confirmation_ticks_required ?? params.entry_filters?.confirmation_ticks_required ?? 0} ticks</span>` },
+                { key: 'Min Confirmation Time', val: `<span class="param-val number">${params.strategy_params?.confirmation_min_seconds ?? params.entry_filters?.confirmation_min_seconds ?? 20} sec</span>` },
+                { key: 'Confirmation Mode', val: `<span class="param-pill tag">${params.strategy_params?.confirmation_mode ?? params.entry_filters?.confirmation_mode ?? 'atr_max_floor'}</span>` },
+                { key: 'Min % Price Floor', val: `<span class="param-val number">${fmtParamPercent(params.strategy_params?.confirmation_min_pct_floor ?? params.entry_filters?.confirmation_min_pct_floor ?? 0.001)}</span>` },
+                { key: 'Confirmation ATR Mult', val: `<span class="param-val number">${params.strategy_params?.confirmation_atr_multiplier ?? params.entry_filters?.confirmation_atr_multiplier ?? 0.25}x ATR</span>` },
+                { key: 'Crossover Expiry', val: `<span class="param-val number">${params.strategy_params?.crossover_expiration_seconds ?? params.entry_filters?.crossover_expiration_seconds ?? 3600} sec</span>` }
             ]
         },
         // 4. Shadow opportunity entry quality; risk/sizing remains allocator-owned.

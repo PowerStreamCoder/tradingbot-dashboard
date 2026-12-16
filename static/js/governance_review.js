@@ -397,6 +397,13 @@ const ENGINE_METADATA = {
         icon: '👤',
         className: 'engine-operator',
         tooltip: 'Manual human operator override'
+    },
+    'design': {
+        name: 'Design (Git)',
+        tier: 'Git Provenance',
+        icon: '📐',
+        className: 'engine-design',
+        tooltip: 'Git-tracked configuration tuning provenance (config/tuning_ledger.json)'
     }
 };
 
@@ -556,6 +563,9 @@ function formatDecisionBadge(decision, engine, status) {
     }
     if (eng === 'adaptive') {
         return `<span class="chip chip-auto-adapt" title="Autonomous L0 adjustment: Real-time feedback nudge">⚡ Autonomous</span>`;
+    }
+    if (eng === 'design') {
+        return `<span class="chip chip-auto-gov" title="Git-tracked tuning provenance (config/tuning_ledger.json)">📐 Git Provenance</span>`;
     }
     if (status === 'applied') {
         return `<span class="chip chip-auto" title="Automatically applied by governance pipeline">⚡ Auto-Applied</span>`;
@@ -762,6 +772,7 @@ function updateLedgerEngineBadges(changes) {
     const adaptiveCount = changes.filter(c => String(c.engine || '').toLowerCase() === 'adaptive').length;
     const learningCount = changes.filter(c => String(c.engine || '').toLowerCase() === 'learning').length;
     const operatorCount = changes.filter(c => String(c.engine || '').toLowerCase() === 'operator').length;
+    const designCount = changes.filter(c => String(c.engine || '').toLowerCase() === 'design').length;
 
     const bAll = document.getElementById('badge-engine-all');
     if (bAll) bAll.textContent = allCount;
@@ -773,6 +784,8 @@ function updateLedgerEngineBadges(changes) {
     if (bLrn) bLrn.textContent = learningCount;
     const bOp = document.getElementById('badge-engine-operator');
     if (bOp) bOp.textContent = operatorCount;
+    const bDes = document.getElementById('badge-engine-design');
+    if (bDes) bDes.textContent = designCount;
 }
 
 function selectLedgerEngineTab(btn, engine) {
