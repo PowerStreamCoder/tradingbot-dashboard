@@ -1092,7 +1092,7 @@ function fmtNumber(val, decimals) {
 
 function formatCurrency(val, withSign = false) {
     if (val == null || isNaN(val)) return '$0.00';
-    const sign = withSign && val > 0 ? '+' : '';
+    const sign = val < 0 ? '-' : (withSign && val > 0 ? '+' : '');
     return `${sign}$${Math.abs(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 

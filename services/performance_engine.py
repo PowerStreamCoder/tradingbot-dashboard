@@ -466,27 +466,61 @@ def compute_sample_confidence(trade_count: int, distinct_days: int) -> str:
     return "ADEQUATE"
 
 
-def _band_at_least(value: Optional[float], bands: List[Tuple[float, int]], default: int) -> Optional[int]:
-    """For 'higher is better' metrics. ``bands`` thresholds must be descending."""
-    if value is None:
+def _is_finite_number(value: Any) -> bool:
+    """True for finite numeric values (excluding bool and NaN/Inf)."""
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _interp_at_least(value: Optional[float], anchors: List[Tuple[float, float]]) -> Optional[float]:
+    """Piecewise-linear score for 'higher is better' metrics.
+
+    ``anchors`` must be sorted by threshold descending: ``[(high_x, high_score), ..., (low_x, low_score)]``.
+    Values above the top anchor saturate at ``anchors[0][1]``; values below the
+    bottom anchor clamp at ``anchors[-1][1]``.
+    """
+    if not _is_finite_number(value):
         return None
-    for threshold, score in bands:
-        if value >= threshold:
-            return score
-    return default
+    val = float(value)
+    if val >= anchors[0][0]:
+        return float(anchors[0][1])
+    for i in range(len(anchors) - 1):
+        hi_x, hi_s = anchors[i]
+        lo_x, lo_s = anchors[i + 1]
+        if val >= lo_x:
+            if hi_x == lo_x:
+                return float(hi_s)
+            frac = (val - lo_x) / (hi_x - lo_x)
+            return float(lo_s + frac * (hi_s - lo_s))
+    return float(anchors[-1][1])
 
 
-def _band_at_most(value: Optional[float], bands: List[Tuple[float, int]], default: int) -> Optional[int]:
-    """For 'lower is better' metrics. ``bands`` thresholds must be ascending."""
-    if value is None:
+def _interp_at_most(value: Optional[float], anchors: List[Tuple[float, float]]) -> Optional[float]:
+    """Piecewise-linear score for 'lower is better' metrics.
+
+    ``anchors`` must be sorted by threshold ascending: ``[(low_x, high_score), ..., (high_x, low_score)]``.
+    """
+    if not _is_finite_number(value):
         return None
-    for threshold, score in bands:
-        if value <= threshold:
-            return score
-    return default
+    val = float(value)
+    if val <= anchors[0][0]:
+        return float(anchors[0][1])
+    for i in range(len(anchors) - 1):
+        lo_x, hi_s = anchors[i]
+        hi_x, lo_s = anchors[i + 1]
+        if val <= hi_x:
+            if hi_x == lo_x:
+                return float(hi_s)
+            frac = (hi_x - val) / (hi_x - lo_x)
+            return float(lo_s + frac * (hi_s - lo_s))
+    return float(anchors[-1][1])
 
 
-def _renormalized_score(weighted: List[Tuple[Optional[int], float]]) -> Optional[int]:
+def _renormalized_score(weighted: List[Tuple[Optional[float], float]]) -> Optional[int]:
     """Weighted average over only the metrics that are actually available."""
     available = [(s, w) for s, w in weighted if s is not None]
     total_weight = sum(w for _, w in available)
@@ -510,9 +544,18 @@ def score_execution_quality(
 
     Returns ``None`` when no component can be measured (never a fabricated value).
     """
-    s_fill = _band_at_least(fill_confirmation_rate_pct, [(98.0, 100), (95.0, 85), (90.0, 70)], 40)
-    s_rec = _band_at_least(reconciliation_rate_pct, [(99.0, 100), (95.0, 85), (90.0, 70)], 40)
-    s_cost = _band_at_most(cost_drag_pct, [(10.0, 100), (18.0, 85), (25.0, 70)], 45)
+    s_fill = _interp_at_least(
+        fill_confirmation_rate_pct,
+        [(98.0, 100.0), (95.0, 85.0), (90.0, 70.0), (75.0, 35.0), (50.0, 10.0)],
+    )
+    s_rec = _interp_at_least(
+        reconciliation_rate_pct,
+        [(99.0, 100.0), (95.0, 85.0), (90.0, 70.0), (75.0, 35.0), (50.0, 10.0)],
+    )
+    s_cost = _interp_at_most(
+        cost_drag_pct,
+        [(10.0, 100.0), (18.0, 85.0), (25.0, 70.0), (50.0, 35.0), (100.0, 10.0)],
+    )
     return _renormalized_score([(s_fill, 0.40), (s_rec, 0.30), (s_cost, 0.30)])
 
 
@@ -522,9 +565,18 @@ def score_risk_adjusted_returns(
     calmar: Optional[float],
 ) -> Optional[int]:
     """Score risk-adjusted return profile. Unmeasurable ratios are excluded."""
-    s_sharpe = _band_at_least(sharpe, [(2.0, 100), (1.5, 88), (1.0, 75), (0.5, 60)], 35)
-    s_sortino = _band_at_least(sortino, [(2.5, 100), (1.8, 88), (1.2, 75), (0.8, 60)], 40)
-    s_calmar = _band_at_least(calmar, [(2.0, 100), (1.5, 88), (1.0, 75), (0.5, 60)], 35)
+    s_sharpe = _interp_at_least(
+        sharpe,
+        [(2.0, 100.0), (1.5, 88.0), (1.0, 75.0), (0.5, 60.0), (0.0, 35.0), (-1.5, 10.0)],
+    )
+    s_sortino = _interp_at_least(
+        sortino,
+        [(2.5, 100.0), (1.8, 88.0), (1.2, 75.0), (0.8, 60.0), (0.0, 35.0), (-2.0, 10.0)],
+    )
+    s_calmar = _interp_at_least(
+        calmar,
+        [(2.0, 100.0), (1.5, 88.0), (1.0, 75.0), (0.5, 60.0), (0.0, 35.0), (-1.5, 10.0)],
+    )
     return _renormalized_score([(s_sharpe, 0.40), (s_sortino, 0.35), (s_calmar, 0.25)])
 
 
@@ -535,19 +587,26 @@ def score_expectancy_and_edge(
     expectancy_dollars: float,
 ) -> Optional[int]:
     """Score statistical edge and expectancy."""
-    s_pf = _band_at_least(profit_factor, [(2.0, 100), (1.6, 90), (1.3, 75), (1.0, 55)], 30)
-    s_exp = _band_at_least(expectancy_dollars, [(25.0, 100), (0.01, 80), (-10.0, 50)], 25)
-
-    if payoff_ratio is not None and win_rate_pct >= 55.0 and payoff_ratio >= 1.2:
-        s_edge = 95
-    elif payoff_ratio is not None and payoff_ratio >= 1.8:  # Trend follower profile
-        s_edge = 85
-    elif win_rate_pct >= 60.0:  # High win rate
-        s_edge = 85
-    elif win_rate_pct >= 45.0:
-        s_edge = 70
+    s_pf = _interp_at_least(
+        profit_factor,
+        [(2.0, 100.0), (1.6, 90.0), (1.3, 75.0), (1.0, 55.0), (0.6, 25.0), (0.2, 5.0)],
+    )
+    s_exp = _interp_at_least(
+        expectancy_dollars,
+        [(25.0, 100.0), (0.0, 75.0), (-10.0, 50.0), (-30.0, 20.0), (-60.0, 5.0)],
+    )
+    s_wr = _interp_at_least(
+        win_rate_pct,
+        [(65.0, 95.0), (55.0, 82.0), (45.0, 68.0), (30.0, 40.0), (15.0, 15.0)],
+    )
+    if payoff_ratio is not None:
+        s_pay = _interp_at_least(
+            payoff_ratio,
+            [(2.0, 95.0), (1.4, 82.0), (1.0, 65.0), (0.5, 40.0), (0.2, 15.0)],
+        )
+        s_edge = (0.60 * s_wr + 0.40 * s_pay) if (s_wr is not None and s_pay is not None) else s_wr
     else:
-        s_edge = 45
+        s_edge = s_wr
 
     return _renormalized_score([(s_pf, 0.45), (s_exp, 0.30), (s_edge, 0.25)])
 
@@ -558,9 +617,13 @@ def score_capital_preservation(
 ) -> Optional[int]:
     """Score drawdown protection and capital preservation relative to Buy & Hold."""
     abs_dd = abs(max_drawdown_pct) if max_drawdown_pct is not None else None
-    s_dd = _band_at_most(abs_dd, [(4.0, 100), (8.0, 90), (12.0, 80), (16.0, 65), (22.0, 45)], 25)
-    s_rel = _band_at_least(
-        mdd_reduction_vs_benchmark_pct, [(50.0, 100), (30.0, 85), (10.0, 70), (0.0, 60)], 40
+    s_dd = _interp_at_most(
+        abs_dd,
+        [(1.0, 100.0), (4.0, 95.0), (5.0, 90.0), (8.0, 86.0), (12.0, 78.0), (16.0, 65.0), (22.0, 45.0), (35.0, 15.0)],
+    )
+    s_rel = _interp_at_least(
+        mdd_reduction_vs_benchmark_pct,
+        [(50.0, 100.0), (30.0, 85.0), (10.0, 70.0), (0.0, 60.0), (-25.0, 25.0), (-50.0, 5.0)],
     )
     return _renormalized_score([(s_dd, 0.60), (s_rel, 0.40)])
 
@@ -839,6 +902,44 @@ def _summarize_execution_metrics(
     raw_orders: List[Dict[str, Any]] = []
     raw_intervals: List[Dict[str, Any]] = []
 
+    def _ingest_record(rec: Any) -> None:
+        if not isinstance(rec, dict):
+            return
+        if rec.get("type") == "order" or (
+            "spread_at_execution" in rec and "counters" not in rec and "snapshot" not in rec
+        ):
+            raw_orders.append(rec)
+            return
+
+        parent_ts = rec.get("ts") or rec.get("timestamp")
+        parent_sym = rec.get("symbol")
+
+        for order_key in ("orders", "order_records"):
+            nested_orders = rec.get(order_key)
+            if isinstance(nested_orders, list):
+                for order in nested_orders:
+                    if not isinstance(order, dict):
+                        continue
+                    item = dict(order)
+                    if not item.get("ts") and not item.get("timestamp") and parent_ts:
+                        item["ts"] = parent_ts
+                    if not item.get("symbol") and parent_sym:
+                        item["symbol"] = parent_sym
+                    raw_orders.append(item)
+
+        snap = rec.get("snapshot")
+        if isinstance(snap, dict):
+            # Preserve parent document timestamp and symbol when unwrapping
+            # Firestore execution_metrics snapshots so period/scope filtering works.
+            iv = dict(snap)
+            if not iv.get("ts") and not iv.get("timestamp") and parent_ts:
+                iv["ts"] = parent_ts
+            if not iv.get("symbol") and parent_sym:
+                iv["symbol"] = parent_sym
+            raw_intervals.append(iv)
+        elif "counters" in rec or "latency" in rec or ("orders" not in rec and "order_records" not in rec):
+            raw_intervals.append(rec)
+
     if isinstance(raw_data, dict):
         if "orders" in raw_data and isinstance(raw_data["orders"], list):
             raw_orders.extend(raw_data["orders"])
@@ -850,20 +951,12 @@ def _summarize_execution_metrics(
             raw_intervals.extend(raw_data["snapshots"])
         if "records" in raw_data and isinstance(raw_data["records"], list):
             for rec in raw_data["records"]:
-                if isinstance(rec, dict):
-                    if rec.get("type") == "order" or ("spread_at_execution" in rec and "counters" not in rec):
-                        raw_orders.append(rec)
-                    else:
-                        raw_intervals.append(rec.get("snapshot") or rec)
+                _ingest_record(rec)
         if "counters" in raw_data or "latency" in raw_data:
             raw_intervals.append(raw_data)
     elif isinstance(raw_data, list):
         for rec in raw_data:
-            if isinstance(rec, dict):
-                if rec.get("type") == "order" or ("spread_at_execution" in rec and "counters" not in rec):
-                    raw_orders.append(rec)
-                else:
-                    raw_intervals.append(rec.get("snapshot") or rec)
+            _ingest_record(rec)
 
     norm_scope = (bot_scope or "ALL").upper().strip()
 
