@@ -2383,6 +2383,8 @@ def calculate_engine_performance(
         )
 
     if overall_fill_confirmation is not None and overall_fill_confirmation < 98.0:
+        _unconfirmed = total_fill_provenance_known - total_fill_confirmed
+        _unmeasured = total_trades_count - total_fill_provenance_known
         diagnostics.append(
             EngineDiagnosticFinding(
                 id="diag-unconfirmed-fills",
@@ -2390,8 +2392,11 @@ def calculate_engine_performance(
                 category="EXECUTION",
                 title="Unconfirmed Fill Prices Detected",
                 detail=(
-                    f"{round(100.0 - overall_fill_confirmation, 1)}% of exits used a signal-price fallback "
+                    f"{_unconfirmed} of {total_fill_provenance_known} provenance-known exits "
+                    f"({round(100.0 - overall_fill_confirmation, 1)}%) used a signal-price fallback "
                     f"rather than a logged IBKR execution, which can distort slippage and P&L."
+                    + (f" {max(_unmeasured, 0)} trade(s) have no recorded provenance and are excluded from this rate."
+                       if _unmeasured > 0 else "")
                 ),
                 recommended_action="Investigate async fill capture timeouts so exit prices are taken from IBKR executions.",
                 guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#a-execution-quality-benchmarks-sec-rule-605--606-data",
@@ -2423,9 +2428,27 @@ def calculate_engine_performance(
                 detail=(
                     f"Measured over {len(portfolio_daily_returns)} sessions in {period} "
                     f"({distinct_days} active trade day(s), zero-filled from the period start) "
-                    f"against a 4.5% risk-free hurdle."
+                    f"against a 4.5% risk-free hurdle. Returns are measured against allocated "
+                    f"capital including undeployed allocations, so treat the magnitude as directional."
                 ),
                 recommended_action="Compare against the Barclay CTA median (1.10) when rebalancing risk exposure.",
+                guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#3-pillar-2-quantitative--strategy-rating-parameters",
+            )
+        )
+
+    if overall_pf is not None and overall_pf < 1.0 and total_trades_count >= MIN_TRADES_FOR_GRADE:
+        diagnostics.append(
+            EngineDiagnosticFinding(
+                id="diag-negative-expectancy",
+                level="WARNING",
+                category="EDGE",
+                title=f"Negative Expectancy: Profit Factor {overall_pf}",
+                detail=(
+                    f"Gross losses exceed gross wins across {total_trades_count} trade(s) in {period}: "
+                    f"expectancy is ${overall_expectancy} per trade at a {overall_win_rate}% win rate"
+                    + (f" and a {overall_payoff} payoff ratio." if overall_payoff is not None else ".")
+                ),
+                recommended_action="Review per-bot expectancy below; a sub-1.0 profit factor means the entry/exit rules lose money in aggregate — fix the losing bots' exit behaviour rather than relying on win rate alone.",
                 guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#3-pillar-2-quantitative--strategy-rating-parameters",
             )
         )
@@ -2517,6 +2540,32 @@ def calculate_engine_performance(
             )
         )
 
+    # Loss concentration: a single bot driving most of a losing portfolio's
+    # net loss. Portfolio view only (a scoped bot is its own portfolio).
+    if not scoped_bot and total_net_pnl < 0:
+        for b in bot_records:
+            if (
+                b.net_pnl < 0
+                and b.trades_count >= MIN_TRADES_PER_BOT_FOR_GRADE
+                and abs(b.net_pnl) >= 0.5 * abs(total_net_pnl)
+            ):
+                _share = round(abs(b.net_pnl) / abs(total_net_pnl) * 100.0, 1)
+                diagnostics.append(
+                    EngineDiagnosticFinding(
+                        id=f"diag-loss-concentration-{b.symbol.lower()}",
+                        level="WARNING",
+                        category="EDGE",
+                        title=f"Loss Concentration in {b.symbol}",
+                        detail=(
+                            f"{b.symbol} lost ${abs(b.net_pnl):,.2f} over {b.trades_count} trade(s) in {period} "
+                            f"— {_share}% of the portfolio net loss of ${abs(total_net_pnl):,.2f}"
+                            + (f" (profit factor {b.profit_factor})." if b.profit_factor is not None else ".")
+                        ),
+                        recommended_action=f"Review {b.symbol}'s largest losing exit reasons first; consider reducing its allocated capital until its expectancy is positive.",
+                        guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#3-pillar-2-quantitative--strategy-rating-parameters",
+                    )
+                )
+
     # Per-bot friction warnings (only where measured)
     for b in bot_records:
         if b.cost_drag_pct is not None and b.cost_drag_pct > 25.0 and b.trades_count >= MIN_TRADES_PER_BOT_FOR_GRADE:
@@ -2529,6 +2578,7 @@ def calculate_engine_performance(
                     detail=(
                         f"{b.symbol} shows transaction cost drag of {b.cost_drag_pct}% of gross wins "
                         f"(commissions + signed adverse slippage vs the arrival midpoint, where measured). "
+                        f"Arrival-mid slippage is measured on {b.slippage_sample_size} of {b.trades_count} trades. "
                         f"This is already reflected in realised P&L — a diagnostic of execution quality, "
                         f"not an additional deduction."
                     ),
