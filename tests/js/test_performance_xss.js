@@ -111,6 +111,11 @@ assert(engineData[2] === null, 'unavailable expectancy pillar is null');
 assert(engineData[3] === 55, 'measured capital pillar keeps its score');
 assert(!engineData.includes(0), 'no unavailable pillar plotted as 0');
 
+// 5. Negative currency formatting preserves minus sign
+assert(formatCurrency(-123.45, true) === '-$123.45', 'negative currency keeps minus sign');
+assert(formatCurrency(123.45, true) === '+$123.45', 'positive currency keeps plus sign when withSign=true');
+assert(formatCurrency(-50, false) === '-$50.00', 'negative currency keeps minus sign when withSign=false');
+
 if (!process.exitCode) {
     console.log('F13 XSS + F14 radar regression: all checks passed');
 }

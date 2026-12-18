@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from google.cloud import firestore
 import os
 import re
+import asyncio
 import json
 import time
 import hmac
@@ -272,10 +273,13 @@ TRADE_CACHE_TTL_SECONDS = 30  # Default cache TTL for 30 seconds
 # Longer TTL for the heavy long-horizon performance query. It scans a wide
 # window (up to the row cap) and only feeds analytics, so caching it longer
 # keeps Firestore reads to a minimum while the UI shows the data "as of" time.
-PERFORMANCE_TRADE_CACHE_TTL_SECONDS = 180
+PERFORMANCE_TRADE_CACHE_TTL_SECONDS = 60
 # Backend row cap for the trade-history query. Also reported to the performance
 # engine so it can flag when a long window may be truncated by this cap.
 TRADE_HISTORY_ROW_CAP = 500
+# Larger row cap for the long-horizon performance analytics query so YTD/1Y/ALL
+# do not collapse into the same recent window once total trades exceed 500.
+PERFORMANCE_TRADE_HISTORY_ROW_CAP = 2500
 
 # Cache for bot metrics to reduce Firestore reads
 _bot_metrics_cache = {
@@ -284,6 +288,16 @@ _bot_metrics_cache = {
     'lock': Lock()
 }
 BOT_METRICS_CACHE_TTL_SECONDS = 30  # Cache for 30 seconds
+
+# Cache for execution_metrics snapshots to avoid re-streaming up to 1,500 docs on
+# every period/mode/bot/benchmark click or auto-refresh tick.
+_execution_metrics_cache = {
+    'data': {},       # Keyed by (limit, start_ts or "")
+    'timestamp': {},  # Keyed by (limit, start_ts or "")
+    'raw_count': {},  # Keyed by (limit, start_ts or "")
+    'lock': Lock(),
+}
+EXECUTION_METRICS_CACHE_TTL_SECONDS = 120
 
 # Cache for stock picks to reduce Firestore reads
 _stock_picks_cache = {
@@ -1165,18 +1179,32 @@ class DashboardData:
             print(f"Error loading trades from Firestore: {e}")
             return []
 
-    def _load_execution_metrics(self, limit: int = 500) -> List[Dict]:
+    def _load_execution_metrics(
+        self, limit: int = 500, start_ts: Optional[str] = None
+    ) -> List[Dict]:
         """Load execution metrics snapshots or records from Firestore if collection exists."""
         try:
             if not hasattr(self, 'execution_metrics_ref') or self.execution_metrics_ref is None:
                 return []
-            try:
-                docs = list(self.execution_metrics_ref.order_by('ts', direction=firestore.Query.DESCENDING).limit(limit).stream())
-            except Exception:
+            docs = None
+            if start_ts:
                 try:
-                    docs = list(self.execution_metrics_ref.order_by('timestamp', direction=firestore.Query.DESCENDING).limit(limit).stream())
+                    docs = list(
+                        self.execution_metrics_ref.where('ts', '>=', start_ts)
+                        .order_by('ts', direction=firestore.Query.DESCENDING)
+                        .limit(limit)
+                        .stream()
+                    )
                 except Exception:
-                    docs = list(self.execution_metrics_ref.limit(limit).stream())
+                    docs = None
+            if docs is None:
+                try:
+                    docs = list(self.execution_metrics_ref.order_by('ts', direction=firestore.Query.DESCENDING).limit(limit).stream())
+                except Exception:
+                    try:
+                        docs = list(self.execution_metrics_ref.order_by('timestamp', direction=firestore.Query.DESCENDING).limit(limit).stream())
+                    except Exception:
+                        docs = list(self.execution_metrics_ref.limit(limit).stream())
             results = [doc.to_dict() for doc in docs if doc.exists]
             results.sort(key=lambda d: str(d.get("ts") or d.get("timestamp") or ""), reverse=True)
             return results
@@ -1405,7 +1433,8 @@ PERFORMANCE_HISTORY_LOOKBACK_DAYS = 3650
 # Benchmark price series cache: {key: {"data": Optional[List[float]], "timestamp": datetime}}
 _benchmark_series_cache: Dict[str, Any] = {}
 _benchmark_series_lock = Lock()
-BENCHMARK_SERIES_TTL_SECONDS = 900  # 15 minutes
+BENCHMARK_SERIES_TTL_SECONDS = 900  # 15 minutes for valid series
+BENCHMARK_FAILURE_TTL_SECONDS = 60  # Retry failed benchmark fetches quickly
 
 
 def _period_lookback_days(period: str) -> int:
@@ -1421,6 +1450,94 @@ def _period_lookback_days(period: str) -> int:
     }.get((period or "").upper(), 370)
 
 
+def _fetch_benchmark_closes_fallback(
+    symbol: str, start: datetime, end: datetime
+) -> Optional[List[float]]:
+    """Fallback daily close fetcher when yfinance is rate-limited or blocked.
+
+    Tries Yahoo Finance's public v8 chart endpoint first, then Stooq daily CSV.
+    Returns None if all providers fail or the symbol is malformed.
+    """
+    import requests
+
+    sym_upper = (symbol or "").upper().strip()
+    if not re.fullmatch(r"[A-Z0-9.\-^]{1,12}", sym_upper):
+        return None
+
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; TradingBotDashboard/2.0)"}
+    start_utc = start.replace(tzinfo=timezone.utc) if start.tzinfo is None else start
+    end_utc = end.replace(tzinfo=timezone.utc) if end.tzinfo is None else end
+    p1 = int(start_utc.timestamp())
+    p2 = int((end_utc + timedelta(days=1)).timestamp())
+
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            url = f"https://{host}/v8/finance/chart/{sym_upper}"
+            resp = requests.get(
+                url,
+                params={"period1": p1, "period2": p2, "interval": "1d"},
+                headers=headers,
+                timeout=8,
+            )
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            result = ((payload.get("chart") or {}).get("result") or [None])[0]
+            if not isinstance(result, dict):
+                continue
+            indicators = result.get("indicators") or {}
+            quote_list = indicators.get("quote") or []
+            raw_closes = quote_list[0].get("close") if quote_list and isinstance(quote_list[0], dict) else None
+            if not raw_closes:
+                adj_list = indicators.get("adjclose") or []
+                raw_closes = adj_list[0].get("adjclose") if adj_list and isinstance(adj_list[0], dict) else None
+            if raw_closes:
+                closes = [float(c) for c in raw_closes if c is not None and c == c and c > 0]
+                if len(closes) >= 2:
+                    return closes
+        except Exception as e:
+            logger.debug(f"Yahoo chart fallback failed on {host} for {sym_upper}: {e}")
+
+    try:
+        stooq_sym = f"{sym_upper.lower()}.us"
+        resp = requests.get(
+            "https://stooq.com/q/d/l/",
+            params={
+                "s": stooq_sym,
+                "d1": start_utc.strftime("%Y%m%d"),
+                "d2": end_utc.strftime("%Y%m%d"),
+                "i": "d",
+            },
+            headers=headers,
+            timeout=8,
+        )
+        if resp.status_code == 200 and resp.text:
+            lines = [ln.strip() for ln in resp.text.splitlines() if ln.strip()]
+            if len(lines) >= 3 and lines[0].lower().startswith("date,"):
+                cols = [c.strip().lower() for c in lines[0].split(",")]
+                if "close" in cols and "date" in cols:
+                    date_idx = cols.index("date")
+                    close_idx = cols.index("close")
+                    rows = []
+                    for line in lines[1:]:
+                        parts = line.split(",")
+                        if len(parts) <= max(date_idx, close_idx):
+                            continue
+                        try:
+                            val = float(parts[close_idx])
+                            if val == val and val > 0:
+                                rows.append((parts[date_idx].strip(), val))
+                        except (TypeError, ValueError):
+                            continue
+                    rows.sort(key=lambda r: r[0])
+                    if len(rows) >= 2:
+                        return [r[1] for r in rows]
+    except Exception as e:
+        logger.debug(f"Stooq fallback failed for {sym_upper}: {e}")
+
+    return None
+
+
 def _fetch_benchmark_price_series(
     symbol: str, period: str, now: Optional[datetime] = None
 ) -> Optional[List[float]]:
@@ -1429,24 +1546,26 @@ def _fetch_benchmark_price_series(
     compute *real* buy-and-hold drawdown and volatility.
 
     Returns None on any failure - the engine treats missing benchmark data as
-    "unavailable" rather than inventing values. Cached for 15 minutes to avoid
-    hammering the provider on the 30s dashboard refresh.
+    "unavailable" rather than inventing values. Valid series are cached for
+    15 minutes; failed fetches use a short 60s TTL so transient errors recover.
     """
     key = f"{symbol.upper()}_{period.upper()}"
     now = now or datetime.now(timezone.utc)
     with _benchmark_series_lock:
         entry = _benchmark_series_cache.get(key)
-        if entry and (now - entry["timestamp"]).total_seconds() < BENCHMARK_SERIES_TTL_SECONDS:
-            return entry["data"]
+        if entry:
+            ttl = BENCHMARK_SERIES_TTL_SECONDS if entry["data"] is not None else BENCHMARK_FAILURE_TTL_SECONDS
+            if (now - entry["timestamp"]).total_seconds() < ttl:
+                return entry["data"]
 
     series: Optional[List[float]] = None
+    start = now - timedelta(days=_period_lookback_days(period) + 5)
     try:
         import yfinance as yf
 
-        start = now - timedelta(days=_period_lookback_days(period) + 5)
         hist = yf.Ticker(symbol).history(
             start=start.strftime("%Y-%m-%d"),
-            end=now.strftime("%Y-%m-%d"),
+            end=(now + timedelta(days=1)).strftime("%Y-%m-%d"),
             interval="1d",
         )
         if hist is not None and not hist.empty:
@@ -1456,6 +1575,9 @@ def _fetch_benchmark_price_series(
                 series = closes
     except Exception as e:
         logger.warning(f"Benchmark price series fetch failed for {symbol}: {e}")
+
+    if series is None and not os.environ.get("PYTEST_CURRENT_TEST"):
+        series = _fetch_benchmark_closes_fallback(symbol, start, now)
 
     with _benchmark_series_lock:
         _benchmark_series_cache[key] = {"data": series, "timestamp": now}
@@ -1525,6 +1647,124 @@ async def get_pnl_statement(
         raise HTTPException(status_code=500, detail=f"Failed to generate P&L statement: {str(e)}")
 
 
+def _performance_trade_days_and_caps(
+    period: str, now: Optional[datetime] = None
+) -> tuple:
+    """Return ``(trade_days, trade_row_cap, exec_limit, exec_start_ts)`` for a period.
+
+    Scopes cold Firestore reads to the active period instead of unconditionally
+    scanning 3,650 days of trades and 1,500 execution_metrics docs.
+    """
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    p = (period or "YTD").upper().strip()
+    if p == "1D":
+        trade_days, trade_cap, exec_limit = 2, TRADE_HISTORY_ROW_CAP, 300
+    elif p == "1W":
+        trade_days, trade_cap, exec_limit = 8, TRADE_HISTORY_ROW_CAP, 300
+    elif p == "1M":
+        trade_days, trade_cap, exec_limit = 31, TRADE_HISTORY_ROW_CAP, 600
+    elif p == "QTD":
+        trade_days, trade_cap, exec_limit = 95, PERFORMANCE_TRADE_HISTORY_ROW_CAP, 600
+    elif p == "YTD":
+        ytd_days = max(2, (now_utc.date() - now_utc.replace(month=1, day=1).date()).days + 2)
+        trade_days = ytd_days
+        trade_cap = PERFORMANCE_TRADE_HISTORY_ROW_CAP if ytd_days >= 90 else TRADE_HISTORY_ROW_CAP
+        exec_limit = 1000
+    elif p == "1Y":
+        trade_days, trade_cap, exec_limit = 366, PERFORMANCE_TRADE_HISTORY_ROW_CAP, 1000
+    else:  # ALL or unknown
+        trade_days, trade_cap, exec_limit = PERFORMANCE_HISTORY_LOOKBACK_DAYS, PERFORMANCE_TRADE_HISTORY_ROW_CAP, 1200
+
+    exec_start_ts = (
+        None
+        if p == "ALL"
+        else (now_utc - timedelta(days=trade_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    return trade_days, trade_cap, exec_limit, exec_start_ts
+
+
+def _clear_execution_metrics_cache() -> None:
+    """Drop all cached execution_metrics snapshots."""
+    with _execution_metrics_cache['lock']:
+        _execution_metrics_cache['data'].clear()
+        _execution_metrics_cache['timestamp'].clear()
+        _execution_metrics_cache['raw_count'].clear()
+
+
+def _get_execution_metrics_cached(limit: int, start_ts: Optional[str] = None) -> List[Dict]:
+    """Load execution_metrics with TTL caching, superset reuse, and delta refresh."""
+    now = datetime.now()
+    cache_key = (limit, start_ts or "")
+    stale_data: Optional[List[Dict]] = None
+    stale_raw_count = 0
+
+    with _execution_metrics_cache['lock']:
+        cached = _execution_metrics_cache['data'].get(cache_key)
+        cached_ts = _execution_metrics_cache['timestamp'].get(cache_key)
+        if cached is not None and cached_ts is not None:
+            if (now - cached_ts).total_seconds() < EXECUTION_METRICS_CACHE_TTL_SECONDS:
+                return cached
+            stale_data = cached
+            stale_raw_count = _execution_metrics_cache['raw_count'].get(cache_key, len(cached))
+
+        # Reuse any fresh, non-truncated superset window (e.g. ALL or earlier start_ts)
+        if stale_data is None:
+            for (sup_limit, sup_start), sup_data in _execution_metrics_cache['data'].items():
+                sup_ts = _execution_metrics_cache['timestamp'].get((sup_limit, sup_start))
+                sup_raw = _execution_metrics_cache['raw_count'].get((sup_limit, sup_start), len(sup_data))
+                if not sup_ts or (now - sup_ts).total_seconds() >= EXECUTION_METRICS_CACHE_TTL_SECONDS:
+                    continue
+                if sup_raw >= sup_limit:
+                    continue  # truncated superset cannot guarantee full coverage
+                if sup_start == "" or (start_ts and sup_start <= start_ts):
+                    filtered = (
+                        [
+                            r for r in sup_data
+                            if not (r.get("ts") or r.get("timestamp"))
+                            or str(r.get("ts") or r.get("timestamp")) >= start_ts
+                        ]
+                        if start_ts else list(sup_data)
+                    )
+                    return filtered[:limit]
+
+    # Delta refresh on TTL expiry when we already have a warm non-empty baseline
+    if stale_data:
+        newest_ts = max((str(r.get("ts") or r.get("timestamp") or "") for r in stale_data), default="")
+        if newest_ts:
+            delta = dashboard_data._load_execution_metrics(limit=min(250, limit), start_ts=newest_ts)
+            if len(delta) < min(250, limit):
+                merged: List[Dict] = []
+                seen = set()
+                for item in list(delta) + list(stale_data):
+                    ts_val = str(item.get("ts") or item.get("timestamp") or "")
+                    sym_val = str(item.get("symbol") or "")
+                    dedup_key = (sym_val, ts_val) if ts_val else id(item)
+                    if dedup_key in seen:
+                        continue
+                    seen.add(dedup_key)
+                    if start_ts and ts_val and ts_val < start_ts:
+                        continue
+                    merged.append(item)
+                merged.sort(key=lambda d: str(d.get("ts") or d.get("timestamp") or ""), reverse=True)
+                merged = merged[:limit]
+                with _execution_metrics_cache['lock']:
+                    _execution_metrics_cache['data'][cache_key] = merged
+                    _execution_metrics_cache['timestamp'][cache_key] = now
+                    _execution_metrics_cache['raw_count'][cache_key] = (
+                        limit if stale_raw_count >= limit else len(merged)
+                    )
+                return merged
+
+    fresh = dashboard_data._load_execution_metrics(limit=limit, start_ts=start_ts)
+    with _execution_metrics_cache['lock']:
+        _execution_metrics_cache['data'][cache_key] = fresh
+        _execution_metrics_cache['timestamp'][cache_key] = now
+        _execution_metrics_cache['raw_count'][cache_key] = len(fresh)
+    return fresh
+
+
 @app.get("/api/engine-performance", response_model=EnginePerformanceResponse)
 async def get_engine_performance_endpoint(
     period: str = "YTD",
@@ -1548,43 +1788,48 @@ async def get_engine_performance_endpoint(
     """
     try:
         if force:
-            # Manual refresh: drop the analysis cache, this window's trade cache
-            # and the benchmark series so the caller never sees stale data.
+            # Manual refresh: drop the analysis cache, trade cache, execution
+            # metrics cache and benchmark series so the caller never sees stale data.
             clear_performance_cache()
             with _trade_history_cache['lock']:
-                _trade_history_cache['data'].pop(PERFORMANCE_HISTORY_LOOKBACK_DAYS, None)
-                _trade_history_cache['timestamp'].pop(PERFORMANCE_HISTORY_LOOKBACK_DAYS, None)
-                _trade_history_cache['ttl'].pop(PERFORMANCE_HISTORY_LOOKBACK_DAYS, None)
+                _trade_history_cache['data'].clear()
+                _trade_history_cache['timestamp'].clear()
+                _trade_history_cache['ttl'].clear()
+            _clear_execution_metrics_cache()
             with _benchmark_series_lock:
                 _benchmark_series_cache.clear()
 
-        # Use the maximum window so ALL / 1Y periods can reach beyond one year
-        # (the query still returns at most TRADE_HISTORY_ROW_CAP trades).
-        trade_res = await get_all_trade_history(days=PERFORMANCE_HISTORY_LOOKBACK_DAYS, response=None)
+        trade_days, trade_cap, exec_limit, exec_start_ts = _performance_trade_days_and_caps(period)
+
+        def _load_account_overview():
+            try:
+                acct_doc = dashboard_data.db.collection('account_overview').document('current').get()
+                if acct_doc.exists:
+                    return acct_doc.to_dict()
+            except Exception:
+                pass
+            return None
+
+        def _load_exec_metrics_safe():
+            try:
+                return _get_execution_metrics_cached(limit=exec_limit, start_ts=exec_start_ts)
+            except Exception:
+                return None
+
+        # Run independent Firestore reads concurrently to minimize cold-load latency
+        trade_res, bot_overview_raw, account_overview, exec_metrics_list = await asyncio.gather(
+            get_all_trade_history(days=trade_days, response=None),
+            asyncio.to_thread(lambda: dashboard_data._load_bot_data() or {}),
+            asyncio.to_thread(_load_account_overview),
+            asyncio.to_thread(_load_exec_metrics_safe),
+        )
         trades_list = trade_res.get("trades", []) if isinstance(trade_res, dict) else []
-
         configs = _bot_configs_with_capital(load_bot_configs().get("bots", []))
-        bot_overview_raw = dashboard_data._load_bot_data() or {}
-
-        account_overview = None
-        try:
-            acct_doc = dashboard_data.db.collection('account_overview').document('current').get()
-            if acct_doc.exists:
-                account_overview = acct_doc.to_dict()
-        except Exception:
-            pass
 
         # Only fetch benchmark price history when there is engine data to compare
         benchmark_series = None
         if trades_list:
-            benchmark_series = _fetch_benchmark_price_series(benchmark, period)
-
-        # Safely fetch execution metrics if collection is populated (Issue #300 / #299 transport sink)
-        exec_metrics_list = None
-        try:
-            exec_metrics_list = dashboard_data._load_execution_metrics(limit=500)
-        except Exception:
-            pass
+            benchmark_series = await asyncio.to_thread(_fetch_benchmark_price_series, benchmark, period)
 
         perf_data = calculate_engine_performance(
             trades=trades_list,
@@ -1596,7 +1841,7 @@ async def get_engine_performance_endpoint(
             mode=mode,
             benchmark_symbol=benchmark,
             benchmark_price_series=benchmark_series,
-            history_limit=TRADE_HISTORY_ROW_CAP,
+            history_limit=trade_cap,
             execution_metrics_data=exec_metrics_list,
             include_manual=include_manual,
         )
@@ -2168,6 +2413,36 @@ async def get_trade_history():
         traceback.print_exc()
         return {"trades": [], "error": str(e), "status": "error"}
 
+def _parse_trade_doc(doc) -> Optional[Dict[str, Any]]:
+    """Convert a Firestore trade document to normalized dict; return None for TEST rows."""
+    trade = doc.to_dict()
+    doc_id_val = getattr(doc, 'id', None)
+    if doc_id_val and isinstance(doc_id_val, str):
+        trade['id'] = doc_id_val
+        trade['doc_id'] = doc_id_val
+
+    if 'trade_id' not in trade and 'analysis_metadata' in trade and isinstance(trade.get('analysis_metadata'), dict):
+        trade['trade_id'] = trade['analysis_metadata'].get('trade_id')
+
+    symbol = trade.get('symbol', '').upper()
+    bot_name = trade.get('botName', '').upper()
+    if symbol in ('TEST', 'TESTBOT') or bot_name in ('TEST', 'TESTBOT'):
+        return None
+
+    if 'sequence_number' in trade:
+        trade['seqNum'] = trade['sequence_number']
+    elif 'seqNum' not in trade:
+        trade['seqNum'] = '?'
+
+    if 'stock_pnl' not in trade:
+        trade['stock_pnl'] = trade.get('profitLoss', 0)
+    if 'option_pnl' not in trade:
+        trade['option_pnl'] = 0
+    if 'option_event_count' not in trade:
+        trade['option_event_count'] = 0
+    return trade
+
+
 @app.get("/api/trade-history/all")
 async def get_all_trade_history(days: int = 60, response: Response = None):
     """
@@ -2177,18 +2452,18 @@ async def get_all_trade_history(days: int = 60, response: Response = None):
     Parameters:
         days: Number of days to look back (default 60 days = ~2 months)
 
-    Returns all trades within date range (no limit).
+    Returns all trades within date range (up to the window row cap).
 
-    Performance: Uses 30-second cache to reduce Firestore reads from ~15,000/min to ~4/min.
-
-    NOTE: Enhanced to include option summary fields (Phase 3 - Unified Dashboard Update):
-          - stock_pnl: Stock-only P&L
-          - option_pnl: Total option P&L
-          - option_event_count: Number of option events
-          These fields provide backward compatibility for trades without option data.
+    Performance: Uses TTL caching, superset window reuse, and incremental delta
+    refresh on expiry so warm ticks read only newly closed trades.
     """
     try:
         now = datetime.now()
+        row_cap = (
+            PERFORMANCE_TRADE_HISTORY_ROW_CAP
+            if days >= 90
+            else TRADE_HISTORY_ROW_CAP
+        )
 
         # The long-horizon performance window is expensive (it scans up to the
         # row cap) and only feeds analytics, so it is cached longer than the
@@ -2199,6 +2474,10 @@ async def get_all_trade_history(days: int = 60, response: Response = None):
             if days >= PERFORMANCE_HISTORY_LOOKBACK_DAYS
             else TRADE_CACHE_TTL_SECONDS
         )
+
+        start_date = now - timedelta(days=days)
+        start_iso = start_date.isoformat()
+        stale_data = None
 
         # Check cache (thread-safe), scoped to this lookback window
         with _trade_history_cache['lock']:
@@ -2212,61 +2491,85 @@ async def get_all_trade_history(days: int = 60, response: Response = None):
                     if response:
                         response.headers['X-Cache-Status'] = f'HIT (age: {int(age_seconds)}s)'
                     return cached_data
+                if isinstance(cached_data, dict) and cached_data.get("trades"):
+                    stale_data = cached_data
+
+            # Reuse a fresh, non-truncated superset window when available (e.g. 1M from YTD/ALL)
+            if not cached_data:
+                for sup_days, sup_data in _trade_history_cache['data'].items():
+                    if not isinstance(sup_days, int) or sup_days <= days:
+                        continue
+                    sup_time = _trade_history_cache['timestamp'].get(sup_days)
+                    sup_ttl = _trade_history_cache['ttl'].get(sup_days, TRADE_CACHE_TTL_SECONDS)
+                    if not sup_time or (now - sup_time).total_seconds() >= sup_ttl:
+                        continue
+                    if not isinstance(sup_data, dict) or sup_data.get("truncated"):
+                        continue
+                    sup_cap = (
+                        PERFORMANCE_TRADE_HISTORY_ROW_CAP
+                        if sup_days >= 90
+                        else TRADE_HISTORY_ROW_CAP
+                    )
+                    sup_trades = sup_data.get("trades") or []
+                    if len(sup_trades) >= sup_cap:
+                        continue
+                    sliced = [t for t in sup_trades if (t.get("timestamp") or "") >= start_iso]
+                    if response:
+                        response.headers['X-Cache-Status'] = 'HIT (superset)'
+                    return {"trades": sliced, "days": days, "count": len(sliced)}
+
+        # Incremental delta refresh: when a warm cache expires, fetch only trades
+        # newer than our newest cached timestamp instead of re-reading all rows.
+        if stale_data:
+            stale_trades = stale_data.get("trades") or []
+            latest_ts = max((str(t.get("timestamp") or "") for t in stale_trades), default="")
+            if latest_ts:
+                delta_query = dashboard_data.trades_ref.where(
+                    'timestamp', '>=', latest_ts
+                ).order_by('timestamp', direction=firestore.Query.DESCENDING).limit(row_cap)
+                delta_raw = list(delta_query.stream())
+                if len(delta_raw) < row_cap:
+                    new_trades = [t for t in (_parse_trade_doc(d) for d in delta_raw) if t is not None]
+                    merged: List[Dict[str, Any]] = []
+                    seen_ids = set()
+                    for tr in new_trades + stale_trades:
+                        tr_ts = str(tr.get("timestamp") or "")
+                        if tr_ts and tr_ts < start_iso:
+                            continue
+                        dedup = tr.get("doc_id") or tr.get("id") or (tr_ts, tr.get("symbol"), tr.get("profitLoss"))
+                        if dedup in seen_ids:
+                            continue
+                        seen_ids.add(dedup)
+                        merged.append(tr)
+                    merged.sort(key=lambda t: str(t.get("timestamp") or ""), reverse=True)
+                    truncated = bool(stale_data.get("truncated")) and len(merged) >= row_cap
+                    merged = merged[:row_cap]
+                    result = {"trades": merged, "days": days, "count": len(merged), "truncated": truncated}
+                    with _trade_history_cache['lock']:
+                        _trade_history_cache['data'][days] = result
+                        _trade_history_cache['timestamp'][days] = now
+                        _trade_history_cache['ttl'][days] = ttl_seconds
+                    if response:
+                        response.headers['X-Cache-Status'] = f'DELTA (+{len(new_trades)})'
+                    return result
 
         # Cache miss - fetch from Firestore
         if response:
             response.headers['X-Cache-Status'] = 'MISS'
 
-        # Calculate start date
-        start_date = datetime.now() - timedelta(days=days)
-
         # Query all trades since start_date (capped to prevent unbounded growth)
         trades_query = dashboard_data.trades_ref.where(
-            'timestamp', '>=', start_date.isoformat()
-        ).order_by('timestamp', direction=firestore.Query.DESCENDING).limit(TRADE_HISTORY_ROW_CAP)
+            'timestamp', '>=', start_iso
+        ).order_by('timestamp', direction=firestore.Query.DESCENDING).limit(row_cap)
 
-        trades = []
-        for doc in trades_query.stream():
-            trade = doc.to_dict()
-
-            # Attach doc ID if available
-            doc_id_val = getattr(doc, 'id', None)
-            if doc_id_val and isinstance(doc_id_val, str):
-                trade['id'] = doc_id_val
-                trade['doc_id'] = doc_id_val
-
-            # Ensure trade_id is available at top level
-            if 'trade_id' not in trade and 'analysis_metadata' in trade and isinstance(trade.get('analysis_metadata'), dict):
-                trade['trade_id'] = trade['analysis_metadata'].get('trade_id')
-
-            # Filter out test trades (TEST, TESTBOT symbols)
-            # Check both 'symbol' and 'botName' fields (tests use botName)
-            symbol = trade.get('symbol', '').upper()
-            bot_name = trade.get('botName', '').upper()
-            if symbol in ('TEST', 'TESTBOT') or bot_name in ('TEST', 'TESTBOT'):
-                continue  # Skip test trades
-
-            # Map sequence_number to seqNum for frontend compatibility
-            if 'sequence_number' in trade:
-                trade['seqNum'] = trade['sequence_number']
-            elif 'seqNum' not in trade:
-                trade['seqNum'] = '?'
-
-            # Ensure option fields exist for backward compatibility
-            # (old trades won't have these fields)
-            if 'stock_pnl' not in trade:
-                # Old trade: stock_pnl equals total profitLoss (no options)
-                trade['stock_pnl'] = trade.get('profitLoss', 0)
-
-            if 'option_pnl' not in trade:
-                trade['option_pnl'] = 0
-
-            if 'option_event_count' not in trade:
-                trade['option_event_count'] = 0
-
-            trades.append(trade)
-
-        result = {"trades": trades, "days": days, "count": len(trades)}
+        raw_docs = list(trades_query.stream())
+        trades = [t for t in (_parse_trade_doc(d) for d in raw_docs) if t is not None]
+        result = {
+            "trades": trades,
+            "days": days,
+            "count": len(trades),
+            "truncated": len(raw_docs) >= row_cap,
+        }
 
         # Update cache (scoped to this lookback window)
         with _trade_history_cache['lock']:

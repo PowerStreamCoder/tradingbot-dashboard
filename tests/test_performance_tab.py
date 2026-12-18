@@ -56,6 +56,7 @@ def _clear_caches():
         main._trade_history_cache['data'].clear()
         main._trade_history_cache['timestamp'].clear()
         main._trade_history_cache['ttl'].clear()
+    main._clear_execution_metrics_cache()
     yield
     with pe._perf_cache_lock:
         pe._perf_cache.clear()
@@ -65,6 +66,7 @@ def _clear_caches():
         main._trade_history_cache['data'].clear()
         main._trade_history_cache['timestamp'].clear()
         main._trade_history_cache['ttl'].clear()
+    main._clear_execution_metrics_cache()
 
 
 @pytest.fixture
@@ -2111,3 +2113,277 @@ def test_manual_exclusion_tolerates_unparseable_pnl(sample_bot_configs):
 
     assert res.manual_trades_excluded == 1
     assert res.manual_trades_excluded_pnl == 0.0
+
+
+def test_pillar_scores_respond_smoothly_across_sub_threshold_values():
+    """Sub-threshold metrics must interpolate smoothly rather than pinning to static floors."""
+    assert score_execution_quality(85.0, 85.0, 30.0) > score_execution_quality(60.0, 60.0, 80.0)
+    assert score_risk_adjusted_returns(0.3, 0.5, 0.3) > score_risk_adjusted_returns(-0.8, -1.0, -0.8)
+    assert score_expectancy_and_edge(0.9, 50.0, 0.9, -5.0) > score_expectancy_and_edge(0.3, 25.0, 0.3, -40.0)
+    assert score_capital_preservation(-1.5, None) > score_capital_preservation(-3.8, None)
+
+
+def test_firestore_execution_metrics_list_extracts_order_records_and_period_filters():
+    """Firestore execution_metrics docs nest order_records and keep ts outside snapshot."""
+    pe.clear_performance_cache()
+    docs = [
+        {
+            "symbol": "NVDA",
+            "ts": "2020-01-05T14:30:00Z",  # Outside 1M window of FIXED_NOW (2026-10-25)
+            "snapshot": {
+                "symbol": "NVDA",
+                "counters": {"broker_quote_calls": 99, "cascade_evaluations": 10},
+                "latency": {"cascade_ns": {"count": 10, "mean": 90_000, "p90": 100_000, "p99": 120_000}},
+            },
+            "order_records": [
+                {"spread_at_execution": 0.10, "slippage": 0.05, "success": True},
+            ],
+        },
+        {
+            "symbol": "NVDA",
+            "ts": "2026-10-20T14:30:00Z",  # Inside 1M window
+            "snapshot": {
+                "symbol": "NVDA",
+                "counters": {"broker_quote_calls": 3, "cascade_evaluations": 25},
+                "latency": {"cascade_ns": {"count": 25, "mean": 40_000, "p90": 50_000, "p99": 70_000}},
+            },
+            "order_records": [
+                {"spread_at_execution": 0.10, "slippage": 0.01, "success": True},
+                {"spread_at_execution": 0.10, "slippage": 0.01, "success": False, "timeout": True},
+            ],
+        },
+    ]
+
+    res_1m = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[{"symbol": "NVDA", "name": "nvda_sma"}],
+        period="1M", bot_scope="NVDA", mode="all", now=FIXED_NOW,
+        execution_metrics_data=docs,
+    )
+    assert res_1m.machinery.broker_quote_calls == 3
+    assert res_1m.machinery.cascade_evaluations == 25
+    assert res_1m.executive_kpis.effective_over_quoted_ratio_pct == 20.0
+    assert res_1m.executive_kpis.fill_rate_pct == 50.0
+    assert res_1m.executive_kpis.rejection_rate_pct == 50.0
+
+    pe.clear_performance_cache()
+    res_all = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[{"symbol": "NVDA", "name": "nvda_sma"}],
+        period="ALL", bot_scope="NVDA", mode="all", now=FIXED_NOW,
+        execution_metrics_data=docs,
+    )
+    assert res_all.machinery.broker_quote_calls == 102
+    assert res_all.machinery.cascade_evaluations == 35
+    assert res_all.executive_kpis.fill_rate_pct == 66.67
+
+
+def test_fetch_benchmark_closes_fallback_and_short_failure_ttl(monkeypatch):
+    main._benchmark_series_cache.clear()
+    start = FIXED_NOW - timedelta(days=30)
+
+    yahoo_resp = MagicMock(status_code=200)
+    yahoo_resp.json.return_value = {
+        "chart": {"result": [{"indicators": {"quote": [{"close": [500.0, None, 505.5, 502.0]}]}}]}
+    }
+    with patch("requests.get", return_value=yahoo_resp):
+        assert main._fetch_benchmark_closes_fallback("SPY", start, FIXED_NOW) == [500.0, 505.5, 502.0]
+
+    yahoo_429 = MagicMock(status_code=429)
+    stooq_ok = MagicMock(
+        status_code=200,
+        text="Date,Open,High,Low,Close,Volume\n2026-10-20,500,502,499,501.0,1000\n2026-10-21,501,505,500,504.25,1000\n",
+    )
+    with patch("requests.get", side_effect=[yahoo_429, yahoo_429, stooq_ok]):
+        assert main._fetch_benchmark_closes_fallback("SPY", start, FIXED_NOW) == [501.0, 504.25]
+
+    # Short failure TTL: a failed fetch expires after BENCHMARK_FAILURE_TTL_SECONDS
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    failing = MagicMock()
+    failing.history.side_effect = RuntimeError("down")
+    with patch("yfinance.Ticker", return_value=failing), \
+         patch("main._fetch_benchmark_closes_fallback", return_value=None):
+        assert main._fetch_benchmark_price_series("SPY", "1M", now=FIXED_NOW) is None
+
+    ok_ticker = MagicMock()
+    ok_ticker.history.return_value = _FakeHist([510.0, 512.0])
+    later = FIXED_NOW + timedelta(seconds=main.BENCHMARK_FAILURE_TTL_SECONDS + 5)
+    with patch("yfinance.Ticker", return_value=ok_ticker):
+        assert main._fetch_benchmark_price_series("SPY", "1M", now=later) == [510.0, 512.0]
+
+
+def test_performance_history_query_uses_larger_row_cap(test_client):
+    with main._trade_history_cache['lock']:
+        main._trade_history_cache['data'].clear()
+        main._trade_history_cache['timestamp'].clear()
+    with patch.object(main.dashboard_data.trades_ref, "where") as mock_w:
+        mock_order = mock_w.return_value.order_by.return_value
+        mock_order.limit.return_value.stream.return_value = []
+        res = test_client.get(f"/api/trade-history/all?days={main.PERFORMANCE_HISTORY_LOOKBACK_DAYS}")
+    assert res.status_code == 200
+    mock_order.limit.assert_called_with(main.PERFORMANCE_TRADE_HISTORY_ROW_CAP)
+
+
+def test_scoring_and_benchmark_edge_cases():
+    # Non-finite and bool inputs must be treated as unmeasured (None), not clamped
+    assert score_execution_quality(float("nan"), float("inf"), True) is None
+    assert score_risk_adjusted_returns(float("nan"), None, float("-inf")) is None
+    assert score_capital_preservation(float("nan"), None) is None
+
+    # Malformed benchmark symbols must be rejected before external HTTP calls
+    start = FIXED_NOW - timedelta(days=30)
+    with patch("requests.get") as mock_get:
+        assert main._fetch_benchmark_closes_fallback("SPY/../../admin", start, FIXED_NOW) is None
+        mock_get.assert_not_called()
+
+    # Stooq CSV rows returned newest-first must be sorted ascending by date
+    yahoo_429 = MagicMock(status_code=429)
+    stooq_desc = MagicMock(
+        status_code=200,
+        text="Date,Open,High,Low,Close,Volume\n2026-10-21,501,505,500,504.25,1000\n2026-10-20,500,502,499,501.0,1000\n",
+    )
+    with patch("requests.get", side_effect=[yahoo_429, yahoo_429, stooq_desc]):
+        assert main._fetch_benchmark_closes_fallback("SPY", start, FIXED_NOW) == [501.0, 504.25]
+
+    # Empty order_records-only document must not create a phantom interval
+    pe.clear_performance_cache()
+    res_empty = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[],
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+        execution_metrics_data=[
+            "non-dict",
+            {
+                "symbol": "NVDA",
+                "ts": "2026-10-20T14:30:00Z",
+                "order_records": ["non-dict-order"],
+            },
+        ],
+    )
+    assert res_empty.machinery.is_available is False
+
+    # Snapshot missing symbol inherits parent symbol; Yahoo adjclose + error branches
+    pe.clear_performance_cache()
+    res_inherited = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[{"symbol": "NVDA", "name": "nvda_sma"}],
+        period="1M", bot_scope="NVDA", mode="all", now=FIXED_NOW,
+        execution_metrics_data=[{
+            "symbol": "NVDA",
+            "ts": "2026-10-20T14:30:00Z",
+            "snapshot": {"counters": {"broker_quote_calls": 4}},
+        }],
+    )
+    assert res_inherited.machinery.broker_quote_calls == 4
+
+    assert pe._interp_at_least("bad", [(10.0, 100.0), (0.0, 0.0)]) is None
+    assert pe._interp_at_least(5.0, [(5.0, 80.0), (5.0, 40.0)]) == 80.0
+    assert pe._interp_at_most(5.0, [(5.0, 80.0), (5.0, 40.0)]) == 80.0
+
+    # Yahoo empty result -> adjclose on host 2
+    bad_yahoo = MagicMock(status_code=200)
+    bad_yahoo.json.return_value = {"chart": {"result": [None]}}
+    adj_yahoo = MagicMock(status_code=200)
+    adj_yahoo.json.return_value = {
+        "chart": {"result": [{"indicators": {"quote": [{}], "adjclose": [{"adjclose": [490.0, 495.0]}]}}]}
+    }
+    with patch("requests.get", side_effect=[bad_yahoo, adj_yahoo]):
+        assert main._fetch_benchmark_closes_fallback("SPY", start, FIXED_NOW) == [490.0, 495.0]
+
+    # Yahoo exceptions + Stooq malformed rows and exception -> None
+    stooq_bad_rows = MagicMock(
+        status_code=200,
+        text="Date,Open,High,Low,Close,Volume\nbad-short\n2026-10-20,500,502,499,bad-float,1000\n2026-10-21,500,502,499,501.0,1000\n",
+    )
+    with patch("requests.get", side_effect=[RuntimeError("y1"), RuntimeError("y2"), stooq_bad_rows]):
+        assert main._fetch_benchmark_closes_fallback("SPY", start, FIXED_NOW) is None
+
+    with patch("requests.get", side_effect=[RuntimeError("y1"), RuntimeError("y2"), RuntimeError("stooq")]):
+        assert main._fetch_benchmark_closes_fallback("SPY", start, FIXED_NOW) is None
+
+
+def test_cold_read_scoping_superset_reuse_and_delta_refresh(test_client):
+    # 1. Period-scoped lookback & caps keep short cold loads small
+    d1, c1, e1, ts1 = main._performance_trade_days_and_caps("1D", now=FIXED_NOW)
+    assert (d1, c1, e1) == (2, main.TRADE_HISTORY_ROW_CAP, 300)
+    assert ts1 is not None
+    dw, cw, ew, _ = main._performance_trade_days_and_caps("1W", now=FIXED_NOW)
+    assert (dw, cw, ew) == (8, main.TRADE_HISTORY_ROW_CAP, 300)
+    dm, cm, em, _ = main._performance_trade_days_and_caps("1M", now=FIXED_NOW)
+    assert (dm, cm, em) == (31, main.TRADE_HISTORY_ROW_CAP, 600)
+    dq, cq, eq, _ = main._performance_trade_days_and_caps("QTD", now=FIXED_NOW)
+    assert (dq, cq, eq) == (95, main.PERFORMANCE_TRADE_HISTORY_ROW_CAP, 600)
+    dy, cy, ey, _ = main._performance_trade_days_and_caps("YTD", now=FIXED_NOW)
+    assert cy == main.PERFORMANCE_TRADE_HISTORY_ROW_CAP and ey == 1000 and dy < 365
+    d1y, c1y, e1y, _ = main._performance_trade_days_and_caps("1Y", now=FIXED_NOW)
+    assert (d1y, c1y, e1y) == (366, main.PERFORMANCE_TRADE_HISTORY_ROW_CAP, 1000)
+    da, ca, ea, tsa = main._performance_trade_days_and_caps("ALL", now=FIXED_NOW)
+    assert (da, ca, ea, tsa) == (
+        main.PERFORMANCE_HISTORY_LOOKBACK_DAYS, main.PERFORMANCE_TRADE_HISTORY_ROW_CAP, 1200, None
+    )
+
+    # 2. Superset reuse: cached 3650d non-truncated window serves days=30 without Firestore query
+    recent_ts = (datetime.now() - timedelta(days=5)).isoformat()
+    old_ts = (datetime.now() - timedelta(days=90)).isoformat()
+    with main._trade_history_cache['lock']:
+        main._trade_history_cache['data'][3650] = {
+            "trades": [
+                {"id": "t1", "timestamp": recent_ts, "symbol": "NVDA", "profitLoss": 10.0},
+                {"id": "t2", "timestamp": old_ts, "symbol": "NVDA", "profitLoss": 5.0},
+            ],
+            "days": 3650,
+            "count": 2,
+            "truncated": False,
+        }
+        main._trade_history_cache['timestamp'][3650] = datetime.now()
+        main._trade_history_cache['ttl'][3650] = main.PERFORMANCE_TRADE_CACHE_TTL_SECONDS
+
+    with patch.object(main.dashboard_data.trades_ref, "where", side_effect=AssertionError("should not query Firestore")):
+        res_sup = test_client.get("/api/trade-history/all?days=30")
+    assert res_sup.status_code == 200
+    assert res_sup.headers.get("X-Cache-Status") == "HIT (superset)"
+    assert res_sup.json()["count"] == 1
+    assert res_sup.json()["trades"][0]["id"] == "t1"
+
+    # 3. Incremental delta refresh on expired trade cache merges new trade without full rescan
+    with main._trade_history_cache['lock']:
+        main._trade_history_cache['timestamp'][3650] = datetime.now() - timedelta(seconds=999)
+
+    newest_ts = (datetime.now() - timedelta(minutes=1)).isoformat()
+    delta_doc = MagicMock(id="t3")
+    delta_doc.to_dict.return_value = {"timestamp": newest_ts, "symbol": "NVDA", "profitLoss": 25.0}
+    with patch.object(main.dashboard_data.trades_ref, "where") as mock_w:
+        mock_w.return_value.order_by.return_value.limit.return_value.stream.return_value = [delta_doc]
+        res_delta = test_client.get(f"/api/trade-history/all?days={main.PERFORMANCE_HISTORY_LOOKBACK_DAYS}")
+    assert res_delta.status_code == 200
+    assert res_delta.headers.get("X-Cache-Status") == "DELTA (+1)"
+    assert res_delta.json()["count"] == 3
+    assert res_delta.json()["trades"][0]["id"] == "t3"
+
+    # 4. Execution metrics caching, start_ts filter, superset reuse, and delta refresh
+    main._clear_execution_metrics_cache()
+    em_doc_recent = MagicMock(exists=True)
+    em_doc_recent.to_dict.return_value = {"symbol": "NVDA", "ts": "2026-10-20T14:00:00Z", "snapshot": {}}
+    em_doc_old = MagicMock(exists=True)
+    em_doc_old.to_dict.return_value = {"symbol": "NVDA", "ts": "2025-01-01T14:00:00Z", "snapshot": {}}
+    mock_em_ref = MagicMock()
+    mock_em_ref.where.return_value.order_by.return_value.limit.return_value.stream.return_value = [em_doc_recent]
+    mock_em_ref.order_by.return_value.limit.return_value.stream.return_value = [em_doc_recent, em_doc_old]
+
+    with patch.object(main.dashboard_data, "execution_metrics_ref", mock_em_ref):
+        all_em = main._get_execution_metrics_cached(limit=1200, start_ts=None)
+        assert len(all_em) == 2
+        # Narrower window reuses cached ALL superset (0 extra Firestore calls)
+        filtered_em = main._get_execution_metrics_cached(limit=300, start_ts="2026-10-01T00:00:00Z")
+        assert len(filtered_em) == 1
+        assert mock_em_ref.order_by.call_count == 1
+
+        # Expire cache -> delta refresh via start_ts=newest_ts
+        with main._execution_metrics_cache['lock']:
+            main._execution_metrics_cache['timestamp'][(1200, "")] = datetime.now() - timedelta(seconds=999)
+        em_doc_new = MagicMock(exists=True)
+        em_doc_new.to_dict.return_value = {"symbol": "NVDA", "ts": "2026-10-21T14:00:00Z", "snapshot": {}}
+        mock_em_ref.where.return_value.order_by.return_value.limit.return_value.stream.return_value = [em_doc_new]
+        refreshed_em = main._get_execution_metrics_cached(limit=1200, start_ts=None)
+        assert len(refreshed_em) == 3
+
+        # Direct _load_execution_metrics with start_ts fallback when where() fails
+        mock_em_ref.where.side_effect = Exception("no composite")
+        fallback_em = main.dashboard_data._load_execution_metrics(limit=10, start_ts="2026-10-01T00:00:00Z")
+        assert len(fallback_em) == 2
