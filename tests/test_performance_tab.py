@@ -2387,3 +2387,86 @@ def test_cold_read_scoping_superset_reuse_and_delta_refresh(test_client):
         mock_em_ref.where.side_effect = Exception("no composite")
         fallback_em = main.dashboard_data._load_execution_metrics(limit=10, start_ts="2026-10-01T00:00:00Z")
         assert len(fallback_em) == 2
+
+
+def test_account_overview_nav_supports_broker_keys_and_modes():
+    trades = _make_adequate_trades(n=12, days=12)
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 60000.0}]
+    acct = {"paper_net_liquidation": 110000.0, "net_liquidation": 215000.0}
+
+    pe.clear_performance_cache()
+    res_paper = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", mode="paper", account_overview_data=acct, now=FIXED_NOW,
+    )
+    assert res_paper.executive_kpis.nav == 110000.0
+
+    res_live = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", mode="live", account_overview_data=acct, now=FIXED_NOW,
+    )
+    assert res_live.executive_kpis.nav == 215000.0
+
+    res_all = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", mode="all", account_overview_data=acct, now=FIXED_NOW,
+    )
+    assert res_all.executive_kpis.nav == 325000.0
+
+    res_none = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", mode="all", account_overview_data={"other": 1}, now=FIXED_NOW,
+    )
+    assert res_none.executive_kpis.nav == round(60000.0 + res_none.executive_kpis.total_net_pnl, 2)
+
+
+def test_net_pnl_and_expectancy_do_not_double_subtract_commissions():
+    trades = [
+        {
+            "timestamp": (FIXED_NOW - timedelta(days=2)).isoformat(),
+            "symbol": "NVDA",
+            "profitLoss": 100.0,
+            "commission": 10.0,
+            "trading_mode": "live",
+            "analysis_metadata": {"quantity": 10},
+        },
+        {
+            "timestamp": (FIXED_NOW - timedelta(days=1)).isoformat(),
+            "symbol": "NVDA",
+            "profitLoss": -40.0,
+            "commission": 10.0,
+            "trading_mode": "live",
+            "analysis_metadata": {"quantity": 10},
+        },
+    ]
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 50000.0}]
+    pe.clear_performance_cache()
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1W", bot_scope="ALL", mode="live", now=FIXED_NOW,
+    )
+    assert res.executive_kpis.total_net_pnl == 60.0
+    assert res.executive_kpis.expectancy_dollars == 30.0
+    bot = res.bots[0]
+    assert bot.net_pnl == 60.0
+    assert bot.expectancy_dollars == 30.0
+    assert bot.commissions == 20.0
+    assert bot.cost_drag_pct == 20.0
+
+
+def test_performance_routes_disable_browser_cache_and_bump_js_version(test_client, sample_bot_configs):
+    page = test_client.get("/performance")
+    assert page.status_code == 200
+    assert "no-store" in page.headers.get("cache-control", "")
+    assert "performance.js?v=2.0.1" in page.text
+
+    async def fake_history(days=60, response=None):
+        return {"trades": _make_adequate_trades(n=14, days=12)}
+
+    with patch("main.get_all_trade_history", new=fake_history), \
+         patch("main.load_bot_configs", return_value={"bots": sample_bot_configs}), \
+         patch("main._fetch_benchmark_price_series", return_value=None), \
+         patch.object(main.dashboard_data, "_load_bot_data", return_value={}):
+        api = test_client.get("/api/engine-performance?period=YTD&mode=all&bot=ALL&benchmark=SPY")
+    assert api.status_code == 200
+    assert "no-store" in api.headers.get("cache-control", "")

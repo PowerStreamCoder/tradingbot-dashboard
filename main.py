@@ -1590,7 +1590,10 @@ async def performance_page():
     perf_path = os.path.join(TEMPLATES_DIR, "performance.html")
     if not os.path.exists(perf_path):
         raise HTTPException(status_code=404, detail="Performance dashboard page not found")
-    return FileResponse(perf_path)
+    return FileResponse(
+        perf_path,
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 @app.get("/api/pnl-statement", response_model=PortfolioStatementResponse)
 async def get_pnl_statement(
@@ -1849,6 +1852,7 @@ async def get_engine_performance_endpoint(
         if response:
             cache_status = "HIT" if perf_data.cached else "MISS"
             response.headers["X-Cache-Status"] = f"{cache_status} (age: {perf_data.cache_age_seconds}s)"
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
 
         return perf_data
     except Exception as e:

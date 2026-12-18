@@ -1387,6 +1387,31 @@ def _summarize_execution_metrics(
 # Core Engine Performance Calculator
 # ---------------------------------------------------------------------------
 
+def _resolve_account_nav(
+    account_overview_data: Optional[Dict[str, Any]], norm_mode: str
+) -> Optional[float]:
+    """Resolve portfolio NAV from account_overview across broker and legacy keys."""
+    if not isinstance(account_overview_data, dict):
+        return None
+
+    explicit_raw = account_overview_data.get("net_liquidation_value")
+    explicit = float(explicit_raw) if _is_finite_number(explicit_raw) else None
+    paper_raw = account_overview_data.get("paper_net_liquidation")
+    live_raw = account_overview_data.get("net_liquidation")
+    paper = float(paper_raw) if _is_finite_number(paper_raw) else None
+    live = float(live_raw) if _is_finite_number(live_raw) else None
+
+    if norm_mode == "paper":
+        return paper if paper is not None else explicit
+    if norm_mode == "live":
+        return live if live is not None else explicit
+    if explicit is not None:
+        return explicit
+    if paper is not None or live is not None:
+        return (paper or 0.0) + (live or 0.0)
+    return None
+
+
 def calculate_engine_performance(
     trades: List[Dict[str, Any]],
     bot_overview_data: Dict[str, Any],
@@ -1605,17 +1630,17 @@ def calculate_engine_performance(
                 losses += 1
                 gross_losses += pnl
 
-            # Daily bucket for Sharpe
+            # Daily bucket for Sharpe (`profitLoss` is already net of commissions)
             t_dt = parse_iso_datetime(tr.get("timestamp"))
             if t_dt:
                 day_key = t_dt.strftime("%Y-%m-%d")
-                daily_sym_pnl[day_key] = daily_sym_pnl.get(day_key, 0.0) + (pnl - comm)
+                daily_sym_pnl[day_key] = daily_sym_pnl.get(day_key, 0.0) + pnl
 
         # Overview data if present
         overview_info = _overview_for_symbol(bot_overview_data, sym) or {}
         unrealized_pnl = float(unrealized_by_symbol.get(sym, 0.0))
         realized_pnl = float(overview_info.get("realizedPnl") or (gross_wins + gross_losses))
-        net_pnl = realized_pnl + unrealized_pnl - sym_commissions
+        net_pnl = realized_pnl + unrealized_pnl
 
         sym_daily_pnl[sym] = daily_sym_pnl
         sym_aggregates[sym] = {
@@ -1646,9 +1671,7 @@ def calculate_engine_performance(
 
         p_win = wins / trades_count if trades_count > 0 else 0.0
         p_loss = losses / trades_count if trades_count > 0 else 0.0
-        expectancy_dollars = round(
-            (p_win * avg_win) - (p_loss * avg_loss) - (sym_commissions / max(1, trades_count)), 2
-        )
+        expectancy_dollars = round((p_win * avg_win) - (p_loss * avg_loss), 2)
         expectancy_pct = round((expectancy_dollars / alloc_cap) * 100.0, 2) if alloc_cap > 0 else 0.0
 
         # Continuous daily series across the whole window (zero days included)
@@ -1851,8 +1874,7 @@ def calculate_engine_performance(
     tot_p_win = total_wins / total_trades_count if total_trades_count > 0 else 0.0
     tot_p_loss = total_losses / total_trades_count if total_trades_count > 0 else 0.0
     overall_expectancy = round(
-        (tot_p_win * avg_total_win) - (tot_p_loss * avg_total_loss)
-        - (total_commissions / max(1, total_trades_count)),
+        (tot_p_win * avg_total_win) - (tot_p_loss * avg_total_loss),
         2
     )
 
@@ -1861,11 +1883,10 @@ def calculate_engine_performance(
     )
     current_nav = total_allocated + total_net_pnl
     # Account-level NAV only applies to the whole-portfolio view, never a single bot.
-    if not scoped_bot and account_overview_data and "net_liquidation_value" in account_overview_data:
-        try:
-            current_nav = float(account_overview_data["net_liquidation_value"])
-        except (ValueError, TypeError):
-            pass
+    if not scoped_bot:
+        resolved_nav = _resolve_account_nav(account_overview_data, norm_mode)
+        if resolved_nav is not None:
+            current_nav = resolved_nav
 
     # Continuous daily series across the whole window (zero days included),
     # with open positions marked to market on the final session (#146 F4).
