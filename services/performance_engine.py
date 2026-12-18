@@ -540,7 +540,9 @@ def score_execution_quality(
 
     ``fill_confirmation_rate_pct``: share of exits backed by a real IBKR fill.
     ``reconciliation_rate_pct``: share of validated trades whose bot P&L matched IBKR.
-    ``cost_drag_pct``: (commissions + reported slippage) / gross wins.
+    ``cost_drag_pct``: (commissions + signed adverse slippage vs the arrival
+    midpoint) / gross wins. Slippage is measured only where arrival-quote
+    telemetry exists; otherwise the drag is commissions-only.
 
     Returns ``None`` when no component can be measured (never a fabricated value).
     """
@@ -710,22 +712,92 @@ def build_continuous_daily_returns(
     return returns, len(pnl_by_session)
 
 
-def _extract_slippage(trade: Dict[str, Any]) -> Optional[float]:
-    """Return an explicitly recorded slippage value, or ``None`` if not present.
+def _trade_side(trade: Dict[str, Any]) -> str:
+    """Return ``"long"``/``"short"`` for a logged trade (default long)."""
+    meta = trade.get("analysis_metadata")
+    side = ""
+    if isinstance(meta, dict):
+        side = str(meta.get("side") or "").strip().lower()
+    if side not in ("long", "short"):
+        side = str(trade.get("side") or "").strip().lower()
+    if side in ("long", "short"):
+        return side
+    return "short" if trade.get("bucketType") == "Downward" else "long"
 
-    The engine never invents a slippage estimate; missing data stays missing.
+
+def _extract_adverse_slippage(trade: Dict[str, Any]) -> Optional[float]:
+    """Signed per-share *adverse* slippage vs the arrival midpoint.
+
+    Positive means the fill was worse than the midpoint quoted at order
+    submit (paid above mid to buy / sold below mid to sell); negative means
+    the fill was favourable. Only the arrival-mid fields
+    (``entryExecutionReferencePrice`` / ``exitExecutionReferencePrice``,
+    written by the bots' execution manager) support causal slippage
+    analysis — the legacy signal-price ``slippage`` total is an unsigned
+    magnitude that counts favourable fills as cost, so it is deliberately
+    not used here. The exit leg is skipped when the exit price itself is a
+    signal-price fallback (unconfirmed), since there was no fill to measure.
+
+    Returns ``None`` when no leg was measured; the engine never invents a
+    slippage estimate.
     """
-    slip = trade.get("slippage")
-    if slip is None:
-        validation = trade.get("validation")
-        if isinstance(validation, dict):
-            slip = validation.get("slippage")
-    if slip is None:
-        return None
-    try:
-        return abs(float(slip))
-    except (ValueError, TypeError):
-        return None
+    def _pos_float(value: Any) -> Optional[float]:
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return None
+        return num if _is_finite_number(num) and num > 0 else None
+
+    side = _trade_side(trade)
+    total = 0.0
+    legs = 0
+
+    entry_fill = _pos_float(trade.get("entryPrice"))
+    entry_mid = _pos_float(trade.get("entryExecutionReferencePrice"))
+    if entry_fill is not None and entry_mid is not None:
+        total += (entry_fill - entry_mid) if side == "long" else (entry_mid - entry_fill)
+        legs += 1
+
+    if _is_fill_confirmed(trade) is not False:
+        exit_fill = _pos_float(trade.get("exitPrice"))
+        exit_mid = _pos_float(trade.get("exitExecutionReferencePrice"))
+        if exit_fill is not None and exit_mid is not None:
+            total += (exit_mid - exit_fill) if side == "long" else (exit_fill - exit_mid)
+            legs += 1
+
+    return round(total, 4) if legs else None
+
+
+def _benchmark_metrics_since(
+    price_series: Optional[List[float]],
+    series_dates: Optional[List[Any]],
+    start_key: str,
+) -> Tuple[Optional[float], Optional[float]]:
+    """(max drawdown, annualised vol) for closes on/after ``start_key``.
+
+    ``start_key`` is an ISO ``yyyy-mm-dd`` session date (the first traded
+    session). Returns ``(None, None)`` when dates are missing/mismatched or
+    fewer than two closes fall in the window, so callers keep the
+    full-period benchmark rather than fabricate a windowed one.
+    """
+    if not price_series or not series_dates or len(series_dates) != len(price_series):
+        return None, None
+    closes: List[float] = []
+    for close, when in zip(price_series, series_dates):
+        try:
+            day = when.date() if hasattr(when, "date") and not isinstance(when, str) else date.fromisoformat(str(when)[:10])
+        except (TypeError, ValueError):
+            return None, None
+        if day.isoformat() >= start_key:
+            closes.append(float(close))
+    if len(closes) < 2:
+        return None, None
+    bench_returns = [
+        (closes[i] - closes[i - 1]) / closes[i - 1]
+        for i in range(1, len(closes))
+        if closes[i - 1]
+    ]
+    return calculate_max_drawdown(closes), compute_annualized_volatility_pct(bench_returns)
 
 
 def _extract_quantity(trade: Dict[str, Any]) -> Optional[float]:
@@ -1422,6 +1494,7 @@ def calculate_engine_performance(
     mode: str = "all",
     benchmark_symbol: str = "SPY",
     benchmark_price_series: Optional[List[float]] = None,
+    benchmark_series_dates: Optional[List[Any]] = None,
     history_limit: Optional[int] = None,
     now: Optional[datetime] = None,
     execution_metrics_data: Optional[Any] = None,
@@ -1434,6 +1507,10 @@ def calculate_engine_performance(
     ``benchmark_symbol`` covering the period. When supplied, buy-and-hold
     drawdown and volatility are computed from real data; otherwise they are
     reported as ``None`` (basis ``unavailable``) rather than fabricated.
+    When ``benchmark_series_dates`` (parallel to the closes) is also given,
+    the benchmark is trimmed to the traded window — from the first traded
+    session onward — so a period that starts before the engine first traded
+    does not credit the engine with drawdown "avoided" while it was flat.
 
     Produces the scorecard, public benchmark comparisons, and actionable
     diagnostics. Metrics that cannot be measured are returned as ``None``.
@@ -1458,7 +1535,8 @@ def calculate_engine_performance(
     # excluded: it advances every request and would defeat the cache.
     payload_key = _payload_fingerprint(
         trades, bot_overview_data, bot_configs, account_overview_data,
-        benchmark_price_series, history_limit, execution_metrics_data,
+        benchmark_price_series, benchmark_series_dates, history_limit,
+        execution_metrics_data,
     )
     cache_key = (
         f"perf_{period}_{bot_scope}_{benchmark_symbol}_{norm_mode}_{include_manual}_{payload_key}"
@@ -1601,8 +1679,8 @@ def calculate_engine_performance(
             comm = estimate_trade_commission(tr)
             sym_commissions += comm
 
-            # Real slippage only when explicitly recorded
-            slip = _extract_slippage(tr)
+            # Signed adverse slippage vs arrival mid, only where measured
+            slip = _extract_adverse_slippage(tr)
             qty = _extract_quantity(tr)
             if slip is not None:
                 shares = qty if (qty is not None and qty > 0) else 0.0
@@ -1723,10 +1801,20 @@ def calculate_engine_performance(
         )
         recon_rate = round((sym_matched / sym_validated) * 100.0, 1) if sym_validated > 0 else None
 
+        # Benchmark drawdown over this bot's traded window when dated closes
+        # are available; otherwise the full-period benchmark (legacy path).
+        bot_benchmark_mdd = benchmark_mdd
+        if benchmark_series_dates and daily_sym_pnl:
+            _bm, _ = _benchmark_metrics_since(
+                benchmark_price_series, benchmark_series_dates, min(daily_sym_pnl)
+            )
+            if _bm is not None:
+                bot_benchmark_mdd = _bm
+
         sym_mdd_reduction: Optional[float] = None
-        if sym_mdd is not None and benchmark_mdd is not None and abs(benchmark_mdd) > 0:
+        if sym_mdd is not None and bot_benchmark_mdd is not None and abs(bot_benchmark_mdd) > 0:
             sym_mdd_reduction = round(
-                ((abs(benchmark_mdd) - abs(sym_mdd)) / abs(benchmark_mdd)) * 100.0, 1
+                ((abs(bot_benchmark_mdd) - abs(sym_mdd)) / abs(bot_benchmark_mdd)) * 100.0, 1
             )
 
         # Bot rating score (renormalized over available pillars)
@@ -1752,7 +1840,7 @@ def calculate_engine_performance(
             bot_grade = compute_grade_from_score(bot_score)
             if cost_drag is not None and cost_drag > 25.0:
                 status_badge = "NEEDS_TUNING"
-                diag = f"High friction drag ({cost_drag}% of measured gross wins). Switch to adaptive limit orders."
+                diag = f"High friction drag ({cost_drag}% of gross wins from commissions + adverse slippage vs arrival mid). Review order types."
             elif bot_score >= 80:
                 status_badge = "OPTIMAL"
                 diag = f"Strong measured alpha; max drawdown {sym_mdd}% over the period."
@@ -1921,6 +2009,19 @@ def calculate_engine_performance(
         ann_portfolio_return = compute_annualized_return_pct(portfolio_daily_returns)
         if ann_portfolio_return is not None:
             overall_calmar = round(ann_portfolio_return / abs(overall_mdd), 2)
+
+    # Trim the benchmark to the traded window (first active session onward)
+    # when dated closes are available, so buy-and-hold drawdown/volatility
+    # cover the same exposure period as the engine instead of including
+    # months before the first trade.
+    benchmark_window_trimmed = False
+    if benchmark_series_dates and daily_portfolio_pnl:
+        _bm, _bv = _benchmark_metrics_since(
+            benchmark_price_series, benchmark_series_dates, min(daily_portfolio_pnl)
+        )
+        if _bm is not None:
+            benchmark_mdd, benchmark_volatility = _bm, _bv
+            benchmark_window_trimmed = True
 
     # Benchmark-relative drawdown reduction
     mdd_reduction_pct: Optional[float] = None
@@ -2257,7 +2358,8 @@ def calculate_engine_performance(
                 title="Drawdown Suppression vs Benchmark",
                 detail=(
                     f"Engine Max Drawdown is contained at {overall_mdd}%, a {mdd_reduction_pct}% "
-                    f"reduction in peak-to-trough pain compared to holding {benchmark_symbol}."
+                    f"reduction in peak-to-trough pain compared to holding {benchmark_symbol} "
+                    f"over the {'same traded window' if benchmark_window_trimmed else 'full period'}."
                 ),
                 recommended_action="Maintain current ATR-based stop floor and break-even lock mechanisms.",
                 guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#3-pillar-2-quantitative--strategy-rating-parameters",
@@ -2272,7 +2374,8 @@ def calculate_engine_performance(
                 title="Drawdown Exceeds Buy-and-Hold",
                 detail=(
                     f"Engine Max Drawdown ({overall_mdd}%) is deeper than {benchmark_symbol} "
-                    f"buy-and-hold ({benchmark_mdd}%)."
+                    f"buy-and-hold ({benchmark_mdd}%) over the "
+                    f"{'same traded window' if benchmark_window_trimmed else 'full period'}."
                 ),
                 recommended_action="Tighten position sizing or ATR stop distance to reduce peak-to-trough exposure.",
                 guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#c-capital--risk-preservation",
@@ -2318,7 +2421,9 @@ def calculate_engine_performance(
                 category="RISK_PRESERVATION",
                 title=f"Annualized Sharpe of {overall_sharpe}",
                 detail=(
-                    f"Measured over {distinct_days} daily observations against a 4.5% risk-free hurdle."
+                    f"Measured over {len(portfolio_daily_returns)} sessions in {period} "
+                    f"({distinct_days} active trade day(s), zero-filled from the period start) "
+                    f"against a 4.5% risk-free hurdle."
                 ),
                 recommended_action="Compare against the Barclay CTA median (1.10) when rebalancing risk exposure.",
                 guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#3-pillar-2-quantitative--strategy-rating-parameters",
@@ -2340,6 +2445,11 @@ def calculate_engine_performance(
                 f"only the most recent {history_limit} trades were evaluated, so "
                 f"older trades may be missing"
             )
+        _active_span = (
+            f"{min(daily_portfolio_pnl)} to {max(daily_portfolio_pnl)} "
+            f"({active_sessions} active session(s))"
+            if daily_portfolio_pnl else "no active sessions"
+        )
         diagnostics.append(
             EngineDiagnosticFinding(
                 id="diag-reconstructed-equity",
@@ -2349,8 +2459,8 @@ def calculate_engine_performance(
                 detail=(
                     "Max Drawdown, Sharpe, Sortino and Calmar are approximations: "
                     + "; ".join(_quality_notes)
-                    + f". The series spans {len(portfolio_daily_returns)} session(s) "
-                    f"in {period}."
+                    + f". The traded span is {_active_span} in {period} "
+                    f"({len(portfolio_daily_returns)} sessions including zero-filled quiet days)."
                 ),
                 recommended_action=(
                     "Treat these figures as directional. For exchange-grade drawdown "
@@ -2383,11 +2493,13 @@ def calculate_engine_performance(
     # Opportunity: idle *active* bots / thin signal funnel (data-driven).
     # PAUSED and REMOVED bots are not expected to trade, so recommending filter
     # tuning for them is misleading (Issue #146 F9).
-    idle_symbols = [
-        b.symbol for b in bot_records
+    idle_records = [
+        b for b in bot_records
         if b.trades_count == 0 and b.status == "ACTIVE"
     ]
+    idle_symbols = [b.symbol for b in idle_records]
     if idle_symbols:
+        _idle_capital = sum(b.allocated_capital for b in idle_records)
         diagnostics.append(
             EngineDiagnosticFinding(
                 id="diag-idle-bots",
@@ -2397,6 +2509,8 @@ def calculate_engine_performance(
                 detail=(
                     f"{len(idle_symbols)} configured bot(s) generated no trades in {period}: "
                     f"{', '.join(idle_symbols[:6])}{'...' if len(idle_symbols) > 6 else ''}."
+                    + (f" ${_idle_capital:,.0f} of allocated capital was undeployed."
+                       if _idle_capital > 0 else "")
                 ),
                 recommended_action="Review Opportunity Engine candidate flow and shadow-label quality; change adaptive entry bands only when outcome evidence supports it.",
                 guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#1-slippage--order-routing-optimization-highest-immediate-impact",
@@ -2413,10 +2527,12 @@ def calculate_engine_performance(
                     category="EXECUTION",
                     title=f"Elevated Friction Drag on {b.symbol}",
                     detail=(
-                        f"{b.symbol} shows transaction cost drag of {b.cost_drag_pct}% of gross profits. "
-                        f"Slippage and commission overhead are eroding alpha."
+                        f"{b.symbol} shows transaction cost drag of {b.cost_drag_pct}% of gross wins "
+                        f"(commissions + signed adverse slippage vs the arrival midpoint, where measured). "
+                        f"This is already reflected in realised P&L — a diagnostic of execution quality, "
+                        f"not an additional deduction."
                     ),
-                    recommended_action="Switch from aggressive market orders to patient limit orders or widen the take-profit ATR multiplier.",
+                    recommended_action="Review order types (patient limit orders) where adverse slippage vs the arrival mid is persistent.",
                     guide_reference="guides/TRADING_ENGINE_EVALUATION_AND_BENCHMARKING_GUIDE.md#1-slippage--order-routing-optimization-highest-immediate-impact",
                 )
             )

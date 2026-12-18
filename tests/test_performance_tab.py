@@ -27,7 +27,8 @@ from services.performance_engine import (
     compute_annualized_return_pct,
     compute_annualized_volatility_pct,
     build_continuous_daily_returns,
-    _extract_slippage,
+    _extract_adverse_slippage,
+    _benchmark_metrics_since,
     _extract_quantity,
     _is_fill_confirmed,
     _first_present,
@@ -149,7 +150,9 @@ def _make_adequate_trades(symbol="NVDA", n=40, days=30, base=FIXED_NOW, unconfir
             "exitPriceSource": "ibkr_execution",
         }
         if include_slippage:
-            trade["slippage"] = 0.01
+            # Arrival-mid telemetry: entry fill $0.01/share above the mid.
+            trade["entryPrice"] = 100.01
+            trade["entryExecutionReferencePrice"] = 100.0
         if unconfirmed_every and i % unconfirmed_every == 0:
             trade["unconfirmedFill"] = True
             trade["exitPriceSource"] = "signal_fallback"
@@ -239,13 +242,45 @@ def test_compute_annualized_return_and_volatility():
     assert vol is not None and vol > 0
 
 
-def test_extract_slippage_variants():
-    assert _extract_slippage({"slippage": 0.05}) == 0.05
-    assert _extract_slippage({"slippage": -0.05}) == 0.05
-    assert _extract_slippage({"validation": {"slippage": 0.02}}) == 0.02
-    assert _extract_slippage({"slippage": "nope"}) is None
-    assert _extract_slippage({}) is None
-    assert _extract_slippage({"validation": "not-a-dict"}) is None
+def test_extract_adverse_slippage_variants():
+    # Legacy signal-price totals are deliberately ignored (unsigned magnitude
+    # that counts favourable fills as cost).
+    assert _extract_adverse_slippage({"slippage": 0.05}) is None
+    assert _extract_adverse_slippage({"validation": {"slippage": 0.02}}) is None
+    assert _extract_adverse_slippage({}) is None
+    # Long: paid above arrival mid to enter (+), sold below mid to exit (+).
+    assert _extract_adverse_slippage({
+        "entryPrice": 100.10, "entryExecutionReferencePrice": 100.0,
+        "exitPrice": 99.90, "exitExecutionReferencePrice": 100.0,
+        "analysis_metadata": {"side": "long"},
+    }) == 0.2
+    # Long favourable fills are negative, never abs()-ed into a cost.
+    assert _extract_adverse_slippage({
+        "entryPrice": 99.90, "entryExecutionReferencePrice": 100.0,
+        "analysis_metadata": {"side": "long"},
+    }) < 0
+    # Short entry is a sale: selling above the mid is favourable (negative).
+    assert _extract_adverse_slippage({
+        "entryPrice": 100.10, "entryExecutionReferencePrice": 100.0,
+        "analysis_metadata": {"side": "short"},
+    }) < 0
+    # Unconfirmed (signal-fallback) exit leg is not measured.
+    assert _extract_adverse_slippage({
+        "exitPrice": 90.0, "exitExecutionReferencePrice": 100.0,
+        "unconfirmedFill": True,
+    }) is None
+
+
+def test_benchmark_metrics_since_trims_to_traded_window():
+    # Full series drawdown is deep early; from the traded window it is shallow.
+    closes = [100.0, 50.0, 100.0, 99.0, 100.0]
+    dates = ["2026-09-01", "2026-09-02", "2026-09-14", "2026-09-15", "2026-09-16"]
+    mdd, vol = _benchmark_metrics_since(closes, dates, "2026-09-14")
+    assert mdd == -1.0 and vol is not None
+    assert _benchmark_metrics_since(closes, dates, "2026-09-01")[0] == -50.0
+    # Mismatched/absent dates degrade to no windowed metrics.
+    assert _benchmark_metrics_since(closes, None, "2026-09-14") == (None, None)
+    assert _benchmark_metrics_since(closes, dates[:2], "2026-09-14") == (None, None)
 
 
 def test_extract_quantity_variants():
@@ -477,14 +512,16 @@ def test_execution_integrity_warnings_and_bounds():
 
 
 def test_cost_drag_warning_and_measured_slippage():
-    # 7 trades with heavy commissions/slippage -> friction warning + measured slippage
+    # 7 trades with heavy commissions + adverse slippage vs arrival mid
+    # (entry fill $0.50/share above the arrival midpoint) -> friction warning.
     trades = []
     for i in range(7):
         trades.append({
             "timestamp": (FIXED_NOW - timedelta(days=i)).isoformat(),
             "symbol": "NVDA", "profitLoss": 10.0, "trading_mode": "paper",
-            "slippage": 0.50, "commission": 15.0,
-            "analysis_metadata": {"quantity": 100},
+            "entryPrice": 100.50, "entryExecutionReferencePrice": 100.0,
+            "commission": 15.0,
+            "analysis_metadata": {"quantity": 100, "side": "long"},
         })
     cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 50000.0}]
     res = calculate_engine_performance(trades=trades, bot_overview_data={}, bot_configs=cfg,
@@ -1304,6 +1341,24 @@ def test_fetch_benchmark_price_series_filters_nan_and_empty():
     empty_ticker.history.return_value = _FakeHist([], empty=True)
     with patch("yfinance.Ticker", return_value=empty_ticker):
         assert main._fetch_benchmark_price_series("QQQ", "1Y", now=FIXED_NOW) is None
+
+
+def test_fetch_benchmark_series_dates_from_index():
+    # yfinance path: a dated index must land in the dates side-cache, aligned
+    # with the NaN-filtered closes, so the engine can trim to the traded window.
+    import pandas as pd
+
+    idx = pd.to_datetime(["2026-09-11", "2026-09-14", "2026-09-15"])
+    hist = pd.DataFrame({"Close": [100.0, float("nan"), 102.0]}, index=idx)
+    ticker = MagicMock()
+    ticker.history.return_value = hist
+    main._benchmark_series_cache.clear()
+    main._benchmark_series_dates_cache.clear()
+    with patch("yfinance.Ticker", return_value=ticker):
+        series = main._fetch_benchmark_price_series("SPY", "1M", now=FIXED_NOW)
+    assert series == [100.0, 102.0]
+    dates = main._benchmark_series_dates_for("SPY", "1M", series)
+    assert [d.isoformat() for d in dates] == ["2026-09-11", "2026-09-15"]
 
 
 def test_fetch_benchmark_price_series_too_few_or_error():

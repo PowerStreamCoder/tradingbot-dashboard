@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, RedirectResponse
 import httpx
 from fastapi.middleware.cors import CORSMiddleware
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Optional, Literal, Any  # v5.0.0: Added Literal for trading_mode validation
 from pydantic import BaseModel
 from google.cloud import firestore
@@ -1432,6 +1432,11 @@ PERFORMANCE_HISTORY_LOOKBACK_DAYS = 3650
 
 # Benchmark price series cache: {key: {"data": Optional[List[float]], "timestamp": datetime}}
 _benchmark_series_cache: Dict[str, Any] = {}
+# Parallel close dates for the cached series (same key), populated only when
+# the primary fetch yields a usable date index. Lets the performance engine
+# trim the benchmark to the traded window; absent/stale dates degrade to the
+# legacy full-period comparison instead of failing.
+_benchmark_series_dates_cache: Dict[str, Any] = {}
 _benchmark_series_lock = Lock()
 BENCHMARK_SERIES_TTL_SECONDS = 900  # 15 minutes for valid series
 BENCHMARK_FAILURE_TTL_SECONDS = 60  # Retry failed benchmark fetches quickly
@@ -1451,12 +1456,14 @@ def _period_lookback_days(period: str) -> int:
 
 
 def _fetch_benchmark_closes_fallback(
-    symbol: str, start: datetime, end: datetime
+    symbol: str, start: datetime, end: datetime, dates_out: Optional[List[Any]] = None
 ) -> Optional[List[float]]:
     """Fallback daily close fetcher when yfinance is rate-limited or blocked.
 
     Tries Yahoo Finance's public v8 chart endpoint first, then Stooq daily CSV.
-    Returns None if all providers fail or the symbol is malformed.
+    Returns None if all providers fail or the symbol is malformed. When
+    ``dates_out`` is given, the per-close trading dates are appended to it
+    (only on a fully date-aligned result) so callers can window the series.
     """
     import requests
 
@@ -1492,8 +1499,26 @@ def _fetch_benchmark_closes_fallback(
                 adj_list = indicators.get("adjclose") or []
                 raw_closes = adj_list[0].get("adjclose") if adj_list and isinstance(adj_list[0], dict) else None
             if raw_closes:
-                closes = [float(c) for c in raw_closes if c is not None and c == c and c > 0]
+                closes = []
+                ychart_dates = []
+                timestamps = result.get("timestamp") or []
+                for i, c in enumerate(raw_closes):
+                    try:
+                        value = float(c)
+                    except (TypeError, ValueError):
+                        continue
+                    if value == value and value > 0:
+                        closes.append(value)
+                        try:
+                            ychart_dates.append(
+                                datetime.fromtimestamp(int(timestamps[i]), tz=timezone.utc).date()
+                                if i < len(timestamps) else None
+                            )
+                        except (TypeError, ValueError, OSError, OverflowError):
+                            ychart_dates.append(None)
                 if len(closes) >= 2:
+                    if dates_out is not None and len(ychart_dates) == len(closes) and all(d is not None for d in ychart_dates):
+                        dates_out.extend(ychart_dates)
                     return closes
         except Exception as e:
             logger.debug(f"Yahoo chart fallback failed on {host} for {sym_upper}: {e}")
@@ -1531,6 +1556,11 @@ def _fetch_benchmark_closes_fallback(
                             continue
                     rows.sort(key=lambda r: r[0])
                     if len(rows) >= 2:
+                        if dates_out is not None:
+                            try:
+                                dates_out.extend(date.fromisoformat(r[0]) for r in rows)
+                            except (TypeError, ValueError):
+                                pass
                         return [r[1] for r in rows]
     except Exception as e:
         logger.debug(f"Stooq fallback failed for {sym_upper}: {e}")
@@ -1559,6 +1589,7 @@ def _fetch_benchmark_price_series(
                 return entry["data"]
 
     series: Optional[List[float]] = None
+    fetched_dates: Optional[List[Any]] = None
     start = now - timedelta(days=_period_lookback_days(period) + 5)
     try:
         import yfinance as yf
@@ -1569,19 +1600,58 @@ def _fetch_benchmark_price_series(
             interval="1d",
         )
         if hist is not None and not hist.empty:
-            # Filter out NaN/invalid closes
-            closes = [float(c) for c in hist["Close"].tolist() if c == c and c > 0]
+            # Filter out NaN/invalid closes, keeping dates aligned per close.
+            # The date index is best-effort: histories without one degrade to
+            # closes-only (no window trimming) rather than failing the fetch.
+            try:
+                _raw_index = getattr(hist, "index", None)
+                index = list(_raw_index) if _raw_index is not None else []
+            except Exception:
+                index = []
+            closes: List[float] = []
+            dates: List[Any] = []
+            for pos, close in enumerate(hist["Close"].tolist()):
+                try:
+                    value = float(close)
+                except (TypeError, ValueError):
+                    continue
+                if value == value and value > 0:
+                    closes.append(value)
+                    idx = index[pos] if pos < len(index) else None
+                    try:
+                        dates.append(idx.date() if idx is not None and hasattr(idx, "date") else None)
+                    except (AttributeError, TypeError, ValueError):
+                        dates.append(None)
             if len(closes) >= 2:
                 series = closes
+                if len(dates) == len(closes) and all(d is not None for d in dates):
+                    fetched_dates = dates
     except Exception as e:
         logger.warning(f"Benchmark price series fetch failed for {symbol}: {e}")
 
     if series is None and not os.environ.get("PYTEST_CURRENT_TEST"):
-        series = _fetch_benchmark_closes_fallback(symbol, start, now)
+        _fallback_dates: List[Any] = []
+        series = _fetch_benchmark_closes_fallback(symbol, start, now, _fallback_dates)
+        if series is not None and len(_fallback_dates) == len(series):
+            fetched_dates = list(_fallback_dates)
 
     with _benchmark_series_lock:
         _benchmark_series_cache[key] = {"data": series, "timestamp": now}
+        if fetched_dates is not None and series is not None and len(fetched_dates) == len(series):
+            _benchmark_series_dates_cache[key] = fetched_dates
+        else:
+            _benchmark_series_dates_cache.pop(key, None)
     return series
+
+
+def _benchmark_series_dates_for(symbol: str, period: str, closes: Optional[List[float]]) -> Optional[List[Any]]:
+    """Cached close dates for ``closes``, or ``None`` when unavailable/mismatched."""
+    if not closes:
+        return None
+    key = f"{symbol.upper()}_{period.upper()}"
+    with _benchmark_series_lock:
+        dates = _benchmark_series_dates_cache.get(key)
+    return dates if dates is not None and len(dates) == len(closes) else None
 
 
 @app.get("/performance", response_class=HTMLResponse)
@@ -1801,6 +1871,7 @@ async def get_engine_performance_endpoint(
             _clear_execution_metrics_cache()
             with _benchmark_series_lock:
                 _benchmark_series_cache.clear()
+                _benchmark_series_dates_cache.clear()
 
         trade_days, trade_cap, exec_limit, exec_start_ts = _performance_trade_days_and_caps(period)
 
@@ -1831,8 +1902,10 @@ async def get_engine_performance_endpoint(
 
         # Only fetch benchmark price history when there is engine data to compare
         benchmark_series = None
+        benchmark_series_dates = None
         if trades_list:
             benchmark_series = await asyncio.to_thread(_fetch_benchmark_price_series, benchmark, period)
+            benchmark_series_dates = _benchmark_series_dates_for(benchmark, period, benchmark_series)
 
         perf_data = calculate_engine_performance(
             trades=trades_list,
@@ -1844,6 +1917,7 @@ async def get_engine_performance_endpoint(
             mode=mode,
             benchmark_symbol=benchmark,
             benchmark_price_series=benchmark_series,
+            benchmark_series_dates=benchmark_series_dates,
             history_limit=trade_cap,
             execution_metrics_data=exec_metrics_list,
             include_manual=include_manual,
