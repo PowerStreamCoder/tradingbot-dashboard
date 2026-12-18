@@ -509,6 +509,8 @@ def test_execution_integrity_warnings_and_bounds():
     assert "diag-reconciliation" in ids
     assert res.executive_kpis.fill_confirmation_rate_pct < 98.0
     assert res.executive_kpis.reconciliation_rate_pct < 99.0
+    fill_diag = next(d for d in res.diagnostics if d.id == "diag-unconfirmed-fills")
+    assert "provenance-known" in fill_diag.detail
 
 
 def test_cost_drag_warning_and_measured_slippage():
@@ -530,6 +532,55 @@ def test_cost_drag_warning_and_measured_slippage():
     bot = next(b for b in res.bots if b.symbol == "NVDA")
     assert bot.cost_drag_pct is not None and bot.cost_drag_pct > 25.0
     assert bot.avg_slippage_per_share == 0.5
+    # Sample disclosure: arrival-mid measured on all 7 trades here.
+    drag_diag = next(d for d in res.diagnostics if "Friction Drag" in d.title)
+    assert "7 of 7 trades" in drag_diag.detail
+
+
+def test_negative_expectancy_and_loss_concentration_diagnostics():
+    # NVDA loses heavily, MSFT wins a little: portfolio PF < 1 and NVDA
+    # alone exceeds the whole net loss -> both EDGE diagnostics fire.
+    trades = []
+    for i in range(20):
+        trades.append({
+            "timestamp": (FIXED_NOW - timedelta(days=i % 15)).isoformat(),
+            "symbol": "NVDA", "profitLoss": 50.0 if i < 2 else -100.0,
+            "trading_mode": "live", "commission": 1.0,
+            "analysis_metadata": {"quantity": 10},
+            "exitPriceSource": "ibkr_execution",
+        })
+    for i in range(10):
+        trades.append({
+            "timestamp": (FIXED_NOW - timedelta(days=i % 10)).isoformat(),
+            "symbol": "MSFT", "profitLoss": 30.0,
+            "trading_mode": "live", "commission": 1.0,
+            "analysis_metadata": {"quantity": 10},
+            "exitPriceSource": "ibkr_execution",
+        })
+    cfg = [
+        {"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 50000.0},
+        {"name": "msft_sma", "symbol": "MSFT", "allocated_capital": 50000.0},
+    ]
+    pe.clear_performance_cache()
+    res = calculate_engine_performance(trades=trades, bot_overview_data={}, bot_configs=cfg,
+                                       period="1M", bot_scope="ALL", mode="live", now=FIXED_NOW)
+    ids = {d.id for d in res.diagnostics}
+    assert "diag-negative-expectancy" in ids
+    assert "diag-loss-concentration-nvda" in ids
+    assert res.executive_kpis.profit_factor < 1.0
+    conc = next(d for d in res.diagnostics if d.id == "diag-loss-concentration-nvda")
+    assert "NVDA" in conc.detail and "of the portfolio net loss" in conc.detail
+
+
+def test_no_expectancy_diagnostic_when_profitable():
+    trades = _make_adequate_trades(n=30, days=25)
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 60000.0}]
+    pe.clear_performance_cache()
+    res = calculate_engine_performance(trades=trades, bot_overview_data={}, bot_configs=cfg,
+                                       period="1M", bot_scope="ALL", mode="live", now=FIXED_NOW)
+    ids = {d.id for d in res.diagnostics}
+    assert "diag-negative-expectancy" not in ids
+    assert not any(i.startswith("diag-loss-concentration") for i in ids)
 
 
 def test_scoped_bot_aggregation_and_summary():
