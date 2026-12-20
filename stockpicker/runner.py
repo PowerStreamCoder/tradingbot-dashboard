@@ -419,8 +419,35 @@ def run_stockpicker() -> Optional[Dict[str, Any]]:
 
         # Step 3: Track 1 - Growth Equity Scoring
         logger.info("Step 3/5: Scoring Track 1 (Growth Equity) candidates...")
-        growth_candidates = score_candidates(ranked, weight_adjustments=weight_adjustments) if ranked else []
-        
+        # Regime context computed once (fail-open NEUTRAL) and shared by
+        # discovery + scoring so every pick carries the same stamp.
+        from stockpicker.core import (
+            REGIME_DISCOVERY_ENABLED,
+            compute_market_regime,
+            discover_regime_candidates,
+        )
+        regime_ctx = compute_market_regime()
+        discovery_candidates = (
+            discover_regime_candidates(
+                market_regime=regime_ctx, weight_adjustments=weight_adjustments)
+            if REGIME_DISCOVERY_ENABLED else []
+        )
+        if discovery_candidates:
+            logger.info(
+                f"✓ Regime discovery ({regime_ctx.get('regime')}): "
+                f"{len(discovery_candidates)} new candidates "
+                f"{[c.get('ticker') for c in discovery_candidates]}"
+            )
+        ranked_for_scoring = list(ranked) + discovery_candidates
+        growth_candidates = (
+            score_candidates(
+                ranked_for_scoring,
+                weight_adjustments=weight_adjustments,
+                market_regime=regime_ctx,
+            )
+            if ranked_for_scoring else []
+        )
+
         # Auto-fallback: if news exists but none met explosiveness threshold, fall back to pure fundamentals
         if not growth_candidates:
             news_count = len(news) if news else 0
@@ -428,7 +455,11 @@ def run_stockpicker() -> Optional[Dict[str, Any]]:
             from stockpicker.core import generate_fundamentals_picks
             fallback_ranked = generate_fundamentals_picks(top_n=10)
             if fallback_ranked:
-                growth_candidates = score_candidates(fallback_ranked, weight_adjustments=weight_adjustments)
+                growth_candidates = score_candidates(
+                    fallback_ranked,
+                    weight_adjustments=weight_adjustments,
+                    market_regime=regime_ctx,
+                )
                 fb_msg = (
                     f"Growth Track: No news met explosiveness threshold (≥7.5) among {news_count} items fetched. "
                     f"Auto-fallback activated: evaluated top candidates using SEC EDGAR fundamental metrics."
