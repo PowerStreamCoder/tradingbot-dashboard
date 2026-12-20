@@ -19,7 +19,7 @@ The dashboard provides institutional-grade visibility into active bots, position
 - **Learning Review (`/learning-review`)**: Reviewing candidate observations and dict-shaped escalation pairs from the nightly learning engine.
 - **Trade Log Audit Review (`/audit`)**: Supervisory audit review interface displaying post-close audit runs, rule invariants, open/resolved finding states, executed vs. skipped check telemetry, and generated markdown reports.
 - **Agent Efficiency Measurement & Monitoring (`/agent-efficiency`)**: Centralized quantitative evaluation across all 8 autonomous agents (`AgentOrchestrator`, `MLExitArbitrator`, `AdaptiveEntryAgent`, `AdaptivePnLAgent`, `AdaptiveCoveredCallAgent`, `AdaptiveFeedbackEngine`, `LearningEngine`, `TradeLogAuditor`). Evaluates rolling effectiveness ($S \in [-1.0, 1.0]$), R-multiple retention, giveback preservation, runtime execution SLAs ($p99 \le 500\text{ ms}$), and parameter drift against $\pm 35\%$ safety clamps.
-- **StockPicker & Market Regime (`/stockpicker`)**: Multi-symbol screener displaying market regimes (Bullish, Bearish, Neutral, Volatile).
+- **StockPicker & Market Regime (`/stockpicker`)**: Multi-symbol screener displaying market regimes (Bullish, Bearish, Neutral, Volatile). Since 2026-12-20 (dashboard#242/#243) picks are conditioned on the SPY 50/200-day market regime (BEAR bar 8.5 + defensive tilt, BULL uptrend tilt) and a **regime-discovery track** can surface candidates with no news catalyst (`candidate_source="regime_discovery"`; disable with `STOCKPICKER_REGIME_DISCOVERY=0`).
 - **Secure Bot Control REST API**: Remote controls to pause/resume trading, initiate graceful position exits, or adjust active parameters without SSH. Authenticated with `X-API-Key` (`BOT_CONTROL_API_KEY`).
 
 ---
