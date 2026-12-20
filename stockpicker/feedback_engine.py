@@ -125,6 +125,12 @@ def archive_pick_snapshot(
         "explosiveness": candidate.get("explosiveness", 0.0),
         "income_score": candidate.get("income_score"),
 
+        # Market regime at pick time (per-regime alpha/IC attribution)
+        "market_regime": candidate.get("market_regime"),
+        "regime_benchmark": candidate.get("regime_benchmark"),
+        "regime_adjustment": candidate.get("regime_adjustment"),
+        "trend_persistence": candidate.get("trend_persistence"),
+
         # Factor sub-scores (for IC calculation)
         "factor_scores": factor_scores,
 

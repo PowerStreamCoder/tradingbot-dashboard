@@ -59,6 +59,19 @@ BASELINE_FUNDAMENTAL_SCORE = 50.0  # Starting score (neutral)
 EXPLOSIVENESS_WEIGHT = 0.60  # 60% weight in composite score
 FUNDAMENTAL_WEIGHT = 0.40  # 40% weight in composite score
 
+# Market-regime conditioning (2026-12-20): SPY 50/200-day trend tilts picks
+# the same way the trading bots' macro regime gates entry quality. In a BEAR
+# market only stronger catalysts qualify and non-defensive names are
+# penalized; in a BULL market confirmed uptrends get a momentum tilt.
+# Tilt values are operator priors (no A/B yet) — every pick is stamped with
+# its regime + adjustment so feedback_engine can recalibrate per regime.
+MARKET_BENCHMARK_SYMBOL = "SPY"
+MARKET_REGIME_CACHE_TTL_SECONDS = 3600.0
+REGIME_BEAR_THRESHOLD_BUMP = 1.0      # explosiveness bar 7.5 -> 8.5 in BEAR
+REGIME_BULL_UPTREND_TILT = 1.10       # composite boost: BULL + uptrend persistence
+REGIME_BEAR_PENALTY = 0.85            # composite penalty: BEAR, non-defensive
+REGIME_BEAR_DOWNTREND_EXTRA = 0.9     # additional penalty: BEAR + downtrend persistence
+
 # 8-Factor Scoring Model Weights
 EXPLOSIVENESS_WEIGHT_8F = 5.0      # News explosiveness
 RELATIVE_VOLUME_WEIGHT = 4.0       # Trading volume vs average
@@ -1378,6 +1391,86 @@ def get_yahoo_financial_snapshot(ticker: str) -> Dict:
         return {}
 
 
+_market_regime_cache: Dict[str, Any] = {}
+_market_regime_cache_at: float = 0.0
+
+
+def compute_market_regime(benchmark_symbol: str = MARKET_BENCHMARK_SYMBOL) -> Dict[str, Any]:
+    """Broad-market trend regime from the benchmark's own 50/200-day averages.
+
+    Mirrors the trading bots' macro benchmark leg (price vs SMA20/SMA200
+    alignment) on daily scales, using the same Yahoo snapshot fields the
+    per-ticker scorer already fetches. Fail-open: any missing data degrades
+    to NEUTRAL so a Yahoo outage can never block or tilt picking. Cached for
+    MARKET_REGIME_CACHE_TTL_SECONDS — one fetch per run/hour, not per ticker.
+    """
+    global _market_regime_cache, _market_regime_cache_at
+    now = time.time()
+    if (_market_regime_cache.get("benchmark_symbol") == benchmark_symbol
+            and now - _market_regime_cache_at < MARKET_REGIME_CACHE_TTL_SECONDS):
+        return dict(_market_regime_cache)
+
+    result: Dict[str, Any] = {
+        "regime": "NEUTRAL",
+        "benchmark_symbol": benchmark_symbol,
+        "benchmark_price": None,
+        "benchmark_ma50": None,
+        "benchmark_ma200": None,
+        "source": "unavailable",
+    }
+    try:
+        yf = get_yahoo_financial_snapshot(benchmark_symbol)
+        price = latest_numeric(yf, ['price', 'regularMarketPrice'])
+        ma50 = latest_numeric(yf, ['summaryDetail', 'fiftyDayAverage'])
+        ma200 = latest_numeric(yf, ['summaryDetail', 'twoHundredDayAverage'])
+        if price and ma50 and ma200:
+            if price > ma50 > ma200:
+                result["regime"] = "BULL"
+            elif price < ma50 < ma200:
+                result["regime"] = "BEAR"
+            result["benchmark_price"] = price
+            result["benchmark_ma50"] = ma50
+            result["benchmark_ma200"] = ma200
+            result["source"] = "yahoo_snapshot"
+    except Exception as e:
+        logger.warning(f"Market regime computation failed (fail-open NEUTRAL): {e}")
+
+    _market_regime_cache = result
+    _market_regime_cache_at = now
+    logger.info(
+        f"🌐 Market regime: {result['regime']} ({benchmark_symbol} "
+        f"price={result['benchmark_price']}, ma50={result['benchmark_ma50']}, "
+        f"ma200={result['benchmark_ma200']}, source={result['source']})"
+    )
+    return dict(result)
+
+
+def _regime_composite_tilt(fundamentals: Dict[str, Any], regime: str) -> float:
+    """Composite-score multiplier for one candidate under the market regime.
+
+    BULL: confirmed uptrend persistence earns a momentum tilt.
+    BEAR: non-defensive names are penalized (defensive = levered <100%
+    debt/equity in Yahoo percent units, current ratio >= 1.2, positive
+    operating margin); downtrend persistence compounds the penalty.
+    NEUTRAL/unknown: no tilt (1.0).
+    """
+    persistence = str((fundamentals or {}).get('trend_persistence') or '').lower()
+    if regime == "BULL":
+        return REGIME_BULL_UPTREND_TILT if persistence == "uptrend" else 1.0
+    if regime == "BEAR":
+        debt = fundamentals.get('debt_to_equity')
+        current = fundamentals.get('current_ratio')
+        op_margin = fundamentals.get('operating_margin')
+        defensive = (debt is not None and debt < 100
+                     and current is not None and current >= 1.2
+                     and op_margin is not None and op_margin > 0)
+        tilt = 1.0 if defensive else REGIME_BEAR_PENALTY
+        if persistence == "downtrend":
+            tilt *= REGIME_BEAR_DOWNTREND_EXTRA
+        return tilt
+    return 1.0
+
+
 _av_earnings_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _finnhub_earnings_cache: Dict[str, Tuple[float, Optional[float]]] = {}
 
@@ -1793,18 +1886,23 @@ def compute_fundamental_score(ticker: str, weight_adjustments: Optional[Dict[str
         reasons.append(f'growth_quality={quality:.1f} ({adjustment:+.1f})')
 
     # 5. Persistence (base weight: 15.0)
+    trend_persistence = 'unknown'
     if current_price and ma_50 and ma_200:
         if current_price > ma_50 > ma_200:
             adjustment = w_persistence
+            trend_persistence = 'uptrend'
             reasons.append('persistence=uptrend (+15.0)')
         elif current_price < ma_50 < ma_200:
             adjustment = -w_persistence
+            trend_persistence = 'downtrend'
             reasons.append('persistence=downtrend (-15.0)')
         elif current_price > ma_50:
             adjustment = w_persistence * 0.5
+            trend_persistence = 'above_50ma'
             reasons.append('persistence=above_50ma (+7.5)')
         else:
             adjustment = -w_persistence * 0.5
+            trend_persistence = 'below_50ma'
             reasons.append('persistence=below_50ma (-7.5)')
         score += adjustment
 
@@ -1925,6 +2023,7 @@ def compute_fundamental_score(ticker: str, weight_adjustments: Optional[Dict[str
         'eps_surprise': eps_surprise,
         'recommendation_mean': recommendation,
         'fundamental_reasons': '; '.join(reasons) if reasons else 'baseline (no data)',
+        'trend_persistence': trend_persistence,
         'insider_score': insider_score,
         'insider_shares_net': insider_data.get('net_transactions', 0),
         'congress_score': congress_score,
@@ -2128,21 +2227,37 @@ def build_evidence_dossier(
 
 def score_candidates(
     ranked_news: List[Dict],
-    weight_adjustments: Optional[Dict[str, float]] = None
+    weight_adjustments: Optional[Dict[str, float]] = None,
+    market_regime: Optional[Dict[str, Any]] = None
 ) -> List[Dict]:
     """
     Score candidate tickers and select top picks with Evidence Dossiers.
     Optionally incorporates dynamic weight adjustments from the Factor IC ledger.
+
+    Market regime (SPY 50/200-day trend; computed once per call when not
+    injected, fail-open NEUTRAL) conditions selection the way the trading
+    bots' macro regime gates entry quality: BEAR raises the explosiveness
+    bar and penalizes non-defensive names; BULL tilts confirmed uptrends up.
+    Every pick is stamped with regime + applied tilt for feedback attribution.
     """
+    regime_ctx = market_regime or compute_market_regime()
+    regime_label = str(regime_ctx.get('regime') or 'NEUTRAL').upper()
+    effective_threshold = EXPLOSIVENESS_THRESHOLD + (
+        REGIME_BEAR_THRESHOLD_BUMP if regime_label == 'BEAR' else 0.0)
+    logger.info(
+        f"🌐 Scoring under market regime {regime_label} "
+        f"(explosiveness threshold {effective_threshold:.1f})"
+    )
     picks = []
 
     for news_item in ranked_news:
         # Check if this is fundamentals-only mode
         is_fundamentals_only = news_item.get('news_source') == 'fundamentals_only'
 
-        # Only consider highly explosive news (7.5+ threshold) unless in fundamentals-only mode
+        # Only consider highly explosive news unless in fundamentals-only mode.
+        # BEAR markets demand a stronger catalyst (threshold bump above).
         explosiveness = float(news_item.get('explosiveness', 0))
-        if not is_fundamentals_only and explosiveness < EXPLOSIVENESS_THRESHOLD:
+        if not is_fundamentals_only and explosiveness < effective_threshold:
             continue  # Skip low-impact news (but allow fundamentals-only picks through)
 
         industry = news_item.get('industry', '')
@@ -2161,6 +2276,7 @@ def score_candidates(
         best_ticker = None
         best_score = -1
         best_fundamentals = {}
+        best_regime_adjustment = 1.0
 
         for ticker in candidates:
             if not ticker:
@@ -2171,13 +2287,16 @@ def score_candidates(
                 fundamentals = compute_fundamental_score(ticker, weight_adjustments=weight_adjustments)
                 fundamental_score = fundamentals.get('score', BASELINE_FUNDAMENTAL_SCORE)
 
-                # Calculate composite score: 60% explosiveness + 40% fundamentals
-                composite_score = (explosiveness * (EXPLOSIVENESS_WEIGHT * 10)) + \
-                                (fundamental_score * FUNDAMENTAL_WEIGHT)
+                # Calculate composite score: 60% explosiveness + 40% fundamentals,
+                # tilted by market regime (BULL uptrend boost / BEAR penalties).
+                regime_tilt = _regime_composite_tilt(fundamentals, regime_label)
+                composite_score = ((explosiveness * (EXPLOSIVENESS_WEIGHT * 10)) +
+                                   (fundamental_score * FUNDAMENTAL_WEIGHT)) * regime_tilt
 
                 logger.debug(
                     f"{ticker}: explosive={explosiveness:.1f}, "
                     f"fund={fundamental_score:.0f}, "
+                    f"regime={regime_label} tilt={regime_tilt:.2f}, "
                     f"composite={composite_score:.1f}"
                 )
 
@@ -2186,6 +2305,7 @@ def score_candidates(
                     best_score = composite_score
                     best_ticker = ticker
                     best_fundamentals = fundamentals
+                    best_regime_adjustment = regime_tilt
 
             except Exception as e:
                 logger.warning(f"Failed to score {ticker}: {e}")
@@ -2194,8 +2314,9 @@ def score_candidates(
         # Fallback: if all scorings failed, use first candidate with baseline
         if best_ticker is None and candidates:
             best_ticker = candidates[0]
-            best_score = (explosiveness * (EXPLOSIVENESS_WEIGHT * 10)) + \
-                        (BASELINE_FUNDAMENTAL_SCORE * FUNDAMENTAL_WEIGHT)
+            best_regime_adjustment = _regime_composite_tilt({}, regime_label)
+            best_score = ((explosiveness * (EXPLOSIVENESS_WEIGHT * 10)) +
+                          (BASELINE_FUNDAMENTAL_SCORE * FUNDAMENTAL_WEIGHT)) * best_regime_adjustment
             best_fundamentals = {
                 'ticker': best_ticker,
                 'score': BASELINE_FUNDAMENTAL_SCORE,
@@ -2230,6 +2351,18 @@ def score_candidates(
                 'explosiveness': explosiveness,
                 'fundamental_score': best_fundamentals.get('score'),
                 'composite_score': round(best_score, 2),
+                # Market-regime context at pick time (feedback attribution:
+                # excess returns are bucketed by this in feedback_engine).
+                'market_regime': regime_label,
+                'regime_benchmark': {
+                    'symbol': regime_ctx.get('benchmark_symbol'),
+                    'price': regime_ctx.get('benchmark_price'),
+                    'ma_50': regime_ctx.get('benchmark_ma50'),
+                    'ma_200': regime_ctx.get('benchmark_ma200'),
+                    'source': regime_ctx.get('source'),
+                },
+                'regime_adjustment': round(float(best_regime_adjustment), 3),
+                'trend_persistence': best_fundamentals.get('trend_persistence'),
                 # Snapshot price: archive_pick_snapshot() reads this as
                 # entry_price, which the feedback loop needs to compute
                 # forward returns for growth picks.
