@@ -72,6 +72,16 @@ REGIME_BULL_UPTREND_TILT = 1.10       # composite boost: BULL + uptrend persiste
 REGIME_BEAR_PENALTY = 0.85            # composite penalty: BEAR, non-defensive
 REGIME_BEAR_DOWNTREND_EXTRA = 0.9     # additional penalty: BEAR + downtrend persistence
 
+# Regime-discovery track (2026-12-20): generate NEW candidates from the
+# regime itself — relative-strength/growth leaders in BULL, defensive
+# quality compounders in BEAR — over the existing SECTOR_TO_CANDIDATES
+# growth universe. Disable with STOCKPICKER_REGIME_DISCOVERY=0.
+REGIME_DISCOVERY_ENABLED = os.getenv("STOCKPICKER_REGIME_DISCOVERY", "1").strip().lower() not in ("0", "false", "no", "")
+REGIME_DISCOVERY_TOP_N = 5
+REGIME_DISCOVERY_MIN_SCORE = 60.0     # normalized fundamental score floor
+REGIME_DISCOVERY_BULL_MIN_REV_YOY = 0.15
+REGIME_DISCOVERY_BEAR_MIN_OP_MARGIN = 0.10
+
 # 8-Factor Scoring Model Weights
 EXPLOSIVENESS_WEIGHT_8F = 5.0      # News explosiveness
 RELATIVE_VOLUME_WEIGHT = 4.0       # Trading volume vs average
@@ -1458,18 +1468,121 @@ def _regime_composite_tilt(fundamentals: Dict[str, Any], regime: str) -> float:
     if regime == "BULL":
         return REGIME_BULL_UPTREND_TILT if persistence == "uptrend" else 1.0
     if regime == "BEAR":
-        debt = fundamentals.get('debt_to_equity')
-        current = fundamentals.get('current_ratio')
-        op_margin = fundamentals.get('operating_margin')
-        defensive = (debt is not None and debt < 100
-                     and current is not None and current >= 1.2
-                     and op_margin is not None and op_margin > 0)
+        defensive = _is_defensive_quality(fundamentals)
         tilt = 1.0 if defensive else REGIME_BEAR_PENALTY
         if persistence == "downtrend":
             tilt *= REGIME_BEAR_DOWNTREND_EXTRA
         return tilt
     return 1.0
 
+
+
+def _is_defensive_quality(fundamentals: Dict[str, Any]) -> bool:
+    """Defensive balance-sheet/margin quality (shared by BEAR tilt + discovery)."""
+    debt = fundamentals.get('debt_to_equity')
+    current = fundamentals.get('current_ratio')
+    op_margin = fundamentals.get('operating_margin')
+    return (debt is not None and debt < 100
+            and current is not None and current >= 1.2
+            and op_margin is not None and op_margin > 0)
+
+
+def discover_regime_candidates(
+    market_regime: Optional[Dict[str, Any]] = None,
+    top_n: int = REGIME_DISCOVERY_TOP_N,
+    weight_adjustments: Optional[Dict[str, float]] = None,
+) -> List[Dict]:
+    """Generate NEW candidates from the market regime itself (multi-bagger hunt).
+
+    Scans the existing SECTOR_TO_CANDIDATES growth universe and keeps names
+    whose profile fits the current regime:
+      BULL    — uptrend persistence + revenue growth >= 15% + profitable
+      BEAR    — defensive quality (low leverage, liquid, >=10% op margin),
+                still growing, not in a downtrend
+      NEUTRAL — above-50MA or uptrend growers (bull-lite criteria)
+    All require normalized fundamental score >= REGIME_DISCOVERY_MIN_SCORE.
+    Returns rank_news-shaped dicts (news_source='regime_discovery') for the
+    existing score_candidates pipeline; fail-open [] on any global error.
+    """
+    try:
+        regime_ctx = market_regime or compute_market_regime()
+        regime = str(regime_ctx.get('regime') or 'NEUTRAL').upper()
+
+        flat = [(sector, ticker) for sector, tickers in SECTOR_TO_CANDIDATES.items()
+                for ticker in tickers]
+
+        def _evaluate(item):
+            sector, ticker = item
+            try:
+                fund = compute_fundamental_score(ticker, weight_adjustments=weight_adjustments)
+            except Exception as e:
+                logger.warning(f"Regime discovery: failed to score {ticker}: {e}")
+                return None
+            score = float(fund.get('score', 0) or 0)
+            if score < REGIME_DISCOVERY_MIN_SCORE:
+                return None
+            persistence = str(fund.get('trend_persistence') or 'unknown').lower()
+            rev_yoy = fund.get('revenue_yoy')
+            op_margin = fund.get('operating_margin')
+            if regime == 'BEAR':
+                if persistence == 'downtrend':
+                    return None
+                if not _is_defensive_quality(fund):
+                    return None
+                if op_margin is None or op_margin < REGIME_DISCOVERY_BEAR_MIN_OP_MARGIN:
+                    return None
+                if rev_yoy is None or rev_yoy <= 0:
+                    return None
+            else:  # BULL or NEUTRAL: growth + trend persistence
+                min_persistence = ('uptrend',) if regime == 'BULL' else ('uptrend', 'above_50ma')
+                if persistence not in min_persistence:
+                    return None
+                if rev_yoy is None or rev_yoy < REGIME_DISCOVERY_BULL_MIN_REV_YOY:
+                    return None
+                if op_margin is None or op_margin <= 0:
+                    return None
+            price = fund.get('current_price')
+            ma200 = fund.get('ma_200')
+            rs_ratio = (price / ma200) if price and ma200 else None
+            thesis_bits = [
+                f"{ticker} surfaced by regime discovery ({regime}): "
+                f"fundamental score {score:.0f}, persistence={persistence}"
+            ]
+            if rev_yoy is not None:
+                thesis_bits.append(f"revenue YoY {rev_yoy:.0%}")
+            if rs_ratio is not None:
+                thesis_bits.append(f"price/200DMA {rs_ratio:.2f}x (relative strength)")
+            return {
+                'headline': f"Regime discovery ({regime}): {ticker} growth/quality setup",
+                # Map fundamental strength onto the explosiveness scale so the
+                # composite (60% explosiveness + 40% fundamentals) is comparable
+                # to news-driven picks; score_candidates bypasses the threshold
+                # for regime_discovery items (already regime-filtered here).
+                'explosiveness': round(min(score / 10.0, 10.0), 2),
+                'industry': sector,
+                'direct_ticker': ticker,
+                'impacted_us_tickers': [ticker],
+                'thesis': '; '.join(thesis_bits),
+                'rationale_short': f'Regime-relative-strength discovery ({regime})',
+                'news_source': 'regime_discovery',
+                'published_at': datetime.now(UTC).isoformat(),
+                'fundamental_score': score,
+                'ticker': ticker,
+            }
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(_evaluate, flat))
+        candidates = [r for r in results if r]
+        candidates.sort(key=lambda c: c.get('fundamental_score', 0), reverse=True)
+        logger.info(
+            f"🌐 Regime discovery ({regime}): {len(candidates)} of {len(flat)} "
+            f"universe tickers qualified, returning top {min(top_n, len(candidates))}"
+        )
+        return candidates[:top_n]
+    except Exception as e:
+        logger.warning(f"Regime discovery failed (fail-open, no candidates): {e}")
+        return []
 
 _av_earnings_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _finnhub_earnings_cache: Dict[str, Tuple[float, Optional[float]]] = {}
@@ -2024,6 +2137,8 @@ def compute_fundamental_score(ticker: str, weight_adjustments: Optional[Dict[str
         'recommendation_mean': recommendation,
         'fundamental_reasons': '; '.join(reasons) if reasons else 'baseline (no data)',
         'trend_persistence': trend_persistence,
+        'ma_50': ma_50,
+        'ma_200': ma_200,
         'insider_score': insider_score,
         'insider_shares_net': insider_data.get('net_transactions', 0),
         'congress_score': congress_score,
@@ -2252,7 +2367,7 @@ def score_candidates(
 
     for news_item in ranked_news:
         # Check if this is fundamentals-only mode
-        is_fundamentals_only = news_item.get('news_source') == 'fundamentals_only'
+        is_fundamentals_only = news_item.get('news_source') in ('fundamentals_only', 'regime_discovery')
 
         # Only consider highly explosive news unless in fundamentals-only mode.
         # BEAR markets demand a stronger catalyst (threshold bump above).
@@ -2368,6 +2483,7 @@ def score_candidates(
                 # forward returns for growth picks.
                 'current_price': best_fundamentals.get('current_price'),
                 'strategy_track': 'GROWTH',
+                'candidate_source': news_item.get('news_source', 'news'),
                 'status': 'PENDING_REVIEW',
                 'evidence_dossier': dossier,
                 'data_quality': data_quality,

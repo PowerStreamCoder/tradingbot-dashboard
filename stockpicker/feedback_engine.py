@@ -127,6 +127,7 @@ def archive_pick_snapshot(
 
         # Market regime at pick time (per-regime alpha/IC attribution)
         "market_regime": candidate.get("market_regime"),
+        "candidate_source": candidate.get("candidate_source"),
         "regime_benchmark": candidate.get("regime_benchmark"),
         "regime_adjustment": candidate.get("regime_adjustment"),
         "trend_persistence": candidate.get("trend_persistence"),

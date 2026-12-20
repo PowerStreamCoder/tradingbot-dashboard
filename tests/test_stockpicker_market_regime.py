@@ -204,3 +204,106 @@ def test_archive_snapshot_carries_regime_fields():
     assert written["market_regime"] == "BEAR"
     assert written["regime_adjustment"] == 0.85
     assert written["trend_persistence"] == "downtrend"
+
+
+# ---------------------------------------------------------------------------
+# Regime discovery track
+# ---------------------------------------------------------------------------
+from stockpicker.core import discover_regime_candidates  # noqa: E402
+
+
+def _disc_fund(**overrides):
+    fund = {
+        "score": 75.0,
+        "trend_persistence": "uptrend",
+        "revenue_yoy": 0.30,
+        "operating_margin": 0.15,
+        "debt_to_equity": 300.0,
+        "current_ratio": 0.9,
+        "current_price": 120.0,
+        "ma_200": 100.0,
+    }
+    fund.update(overrides)
+    return fund
+
+
+def _run_discovery(regime, funds_by_ticker):
+    universe = {"Growth": list(funds_by_ticker.keys())}
+
+    def fake_score(ticker, weight_adjustments=None):
+        return funds_by_ticker[ticker]
+
+    ctx = {"regime": regime, "benchmark_symbol": "SPY"}
+    with patch.object(core, "SECTOR_TO_CANDIDATES", universe), \
+         patch.object(core, "compute_fundamental_score", side_effect=fake_score):
+        return discover_regime_candidates(market_regime=ctx, top_n=5)
+
+
+def test_discovery_bull_selects_uptrend_growers_only():
+    funds = {
+        "WINR": _disc_fund(),
+        "DOWN": _disc_fund(trend_persistence="downtrend"),
+        "SLOW": _disc_fund(revenue_yoy=0.05),
+        "WEAK": _disc_fund(score=40.0),
+        "LOSS": _disc_fund(operating_margin=-0.05),
+    }
+    out = _run_discovery("BULL", funds)
+    assert [c["ticker"] for c in out] == ["WINR"]
+    assert out[0]["news_source"] == "regime_discovery"
+    assert out[0]["explosiveness"] == pytest.approx(7.5)
+    assert "1.20x" in out[0]["thesis"]  # RS ratio 120/100 stamped in thesis
+
+
+def test_discovery_bear_selects_defensive_growers_only():
+    funds = {
+        "SAFE": _disc_fund(trend_persistence="above_50ma", debt_to_equity=80.0,
+                           current_ratio=1.5, operating_margin=0.20, revenue_yoy=0.10),
+        "LEV": _disc_fund(trend_persistence="above_50ma", debt_to_equity=300.0,
+                          current_ratio=1.5, operating_margin=0.20),
+        "DOWN": _disc_fund(trend_persistence="downtrend", debt_to_equity=80.0,
+                           current_ratio=1.5, operating_margin=0.20),
+    }
+    out = _run_discovery("BEAR", funds)
+    assert [c["ticker"] for c in out] == ["SAFE"]
+
+
+def test_discovery_neutral_accepts_above_50ma_growers():
+    funds = {
+        "MID": _disc_fund(trend_persistence="above_50ma"),
+        "LOW": _disc_fund(trend_persistence="below_50ma"),
+    }
+    out = _run_discovery("NEUTRAL", funds)
+    assert [c["ticker"] for c in out] == ["MID"]
+
+
+def test_discovery_fail_open_on_scoring_errors():
+    def boom(ticker, weight_adjustments=None):
+        raise RuntimeError("api down")
+
+    ctx = {"regime": "BULL", "benchmark_symbol": "SPY"}
+    with patch.object(core, "SECTOR_TO_CANDIDATES", {"Growth": ["AAA"]}), \
+         patch.object(core, "compute_fundamental_score", side_effect=boom):
+        assert discover_regime_candidates(market_regime=ctx) == []
+
+
+def test_discovery_pick_bypasses_bear_threshold_in_scoring():
+    # Discovery item explosiveness 7.5 (score 75) would fail the BEAR 8.5 bar
+    # as news, but regime_discovery items bypass the threshold (pre-filtered).
+    funds = {"WINR": _disc_fund(trend_persistence="above_50ma", debt_to_equity=80.0,
+                                current_ratio=1.5, operating_margin=0.20, revenue_yoy=0.10)}
+    discovery = _run_discovery("BEAR", funds)
+    assert len(discovery) == 1
+    regime_ctx = {"regime": "BEAR", "benchmark_symbol": "SPY",
+                  "benchmark_price": 95.0, "benchmark_ma50": 100.0,
+                  "benchmark_ma200": 105.0, "source": "test"}
+    with patch.object(core, "compute_fundamental_score",
+                      return_value=_fake_fundamentals(
+                          trend_persistence="above_50ma", debt_to_equity=80.0,
+                          current_ratio=1.5, operating_margin=0.20)), \
+         patch.object(core, "build_evidence_dossier",
+                      return_value={"is_degraded": False, "missing_sources": [],
+                                    "degradation_warnings": [], "data_quality": "FULL"}):
+        picks = score_candidates(discovery, market_regime=regime_ctx)
+    assert len(picks) == 1
+    assert picks[0]["candidate_source"] == "regime_discovery"
+    assert picks[0]["market_regime"] == "BEAR"
