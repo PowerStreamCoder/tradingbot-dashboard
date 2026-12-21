@@ -4441,13 +4441,13 @@ function updatePositionData(botData) {
         // Use actual quantity and P&L from bot (if available)
         const quantity = activeBucket.quantity || 100; // Default to 100 if not provided
 
-        // Sum unrealized P&L across ALL active buckets (stock + covered
-        // call). Firestore writes optionCurrentValue/unrealizedPnL as
-        // null when unknown — `!= null` (not `!== undefined`) is the
-        // correct absence test (#199 MTM semantics + this fix).
-        // optionPremium is the TOTAL premium for the contract (not per share).
+        // Sum unrealized P&L across ALL active buckets. The bot's
+        // unrealizedPnL is ALREADY the combined stock+option figure
+        // (PositionPnLCalculator exclusive formula, expense-scaled) —
+        // do NOT add a JS-computed option gain on top: that double-counts
+        // the option leg and, when MTM is the 0 sentinel (unmarked),
+        // credits the full premium (2026-12-21 IWM tile: +$25.95 vs -0.03%).
         let stockUnrealizedPnl = 0;
-        let coveredCallGain = 0;
         let totalInvestment = 0;
         for (const b of activeBuckets) {
             const bQty = b.quantity || 100;
@@ -4456,16 +4456,12 @@ function updatePositionData(botData) {
                 ? b.unrealizedPnL
                 : (bMark - b.entryPrice) * bQty;
             totalInvestment += b.entryPrice * bQty;
-            // When MTM is unknown (null) leave gain at 0 — do NOT credit
-            // the full premium (that inflates P&L); conservative/safe (#199).
-            if (b.optionSold && b.optionPremium && b.optionCurrentValue != null) {
-                coveredCallGain += b.optionPremium - b.optionCurrentValue;
-            }
         }
-        const totalUnrealizedPnl = stockUnrealizedPnl + coveredCallGain;
-        const pnlPercent = (activeBuckets.length === 1 && activeBucket.unrealizedPnLPct != null)
-            ? activeBucket.unrealizedPnLPct * 100  // Convert 0.0014 to 0.14%
-            : (totalInvestment > 0 ? (totalUnrealizedPnl / totalInvestment) * 100 : 0);
+        const totalUnrealizedPnl = stockUnrealizedPnl;
+        // % from the same total as $ above so signs can never disagree
+        // (the bot's unrealizedPnLPct is pre-expense combined; mixing it
+        // with a JS-augmented $ total produced gain $ with loss %).
+        const pnlPercent = totalInvestment > 0 ? (totalUnrealizedPnl / totalInvestment) * 100 : 0;
 
         // Format with explicit sign and indicator arrow. #194/#195: if the
         // option leg is contributing a stale or modelled mark, say so on the
@@ -4473,8 +4469,9 @@ function updatePositionData(botData) {
         const pnlSign = totalUnrealizedPnl >= 0 ? '+' : '-';
         const pnlIndicator = totalUnrealizedPnl >= 0 ? '↑' : '↓';
         const pnlLabel = totalUnrealizedPnl >= 0 ? 'GAIN' : 'LOSS';
-        const optionConfidence = getOptionMarkConfidence(activeBucket);
-        const confidenceSuffix = (activeBucket.optionSold && coveredCallGain !== 0 &&
+        const _optConfBucket = activeBuckets.find(b => b.optionSold && b.optionCurrentValue != null && b.optionCurrentValue > 0) || activeBucket;
+        const optionConfidence = getOptionMarkConfidence(_optConfBucket);
+        const confidenceSuffix = (_optConfBucket.optionSold && _optConfBucket.optionCurrentValue > 0 &&
                 (optionConfidence === 'STALE' || optionConfidence === 'MODEL'))
             ? ` (${optionConfidence === 'MODEL' ? 'estimate' : 'stale mark'})`
             : '';
@@ -5516,22 +5513,13 @@ function updatePositionOrdersTable(botData) {
         const avgPrice = activeBucket.entryPrice || 0;
         const markPrice = activeBucket.currentPrice || botData.currentPrice || avgPrice;
 
-        // Calculate unrealized P&L from stock position
-        const stockUnrealizedPnL = activeBucket.unrealizedPnL !== undefined
+        // Bot unrealizedPnL is already combined stock+option (exclusive
+        // formula) — do NOT add a JS option gain on top (double-count;
+        // MTM==0 sentinel credited the full premium). See tile fix.
+        const stockUnrealizedPnL = activeBucket.unrealizedPnL != null
             ? activeBucket.unrealizedPnL
             : ((markPrice - avgPrice) * quantity);
-
-        // Add covered call gains/losses
-        let coveredCallGain = 0;
-        if (activeBucket.optionSold && activeBucket.optionPremium) {
-            const premiumReceived = activeBucket.optionPremium;
-            if (activeBucket.optionCurrentValue != null) {
-                coveredCallGain = premiumReceived - activeBucket.optionCurrentValue;
-            }
-        }
-
-        // Total unrealized P&L
-        const unrealizedPnL = stockUnrealizedPnL + coveredCallGain;
+        const unrealizedPnL = stockUnrealizedPnL;
         const pnlPercent = (avgPrice * quantity) > 0 ? (unrealizedPnL / (avgPrice * quantity)) * 100 : 0;
 
         // Orders info
@@ -5577,7 +5565,7 @@ function updatePositionOrdersTable(botData) {
             // label wins; STALE_BROKER_MID and BLACK_SCHOLES are deliberately
             // louder than a fresh broker quote so an estimate is not mistaken
             // for a realisable mark.
-            if (activeBucket.optionCurrentValue != null) {
+            if (activeBucket.optionCurrentValue != null && activeBucket.optionCurrentValue > 0) {
                 const confidence = getOptionMarkConfidence(activeBucket);
                 const basisTag = optionConfidenceTag(confidence);
                 parts.push(`<small style="color: #a0aec0;">MTM: $${activeBucket.optionCurrentValue.toFixed(2)} ${basisTag}</small>`);
@@ -5604,7 +5592,7 @@ function updatePositionOrdersTable(botData) {
         // #194/#195: a stale/model option mark is not a market quote. Surface
         // that on the P&L cell too, not only in the covered-call column.
         const tableOptionConfidence = getOptionMarkConfidence(activeBucket);
-        const pnlConfidenceTag = (activeBucket.optionSold && coveredCallGain !== 0 &&
+        const pnlConfidenceTag = (activeBucket.optionSold && activeBucket.optionCurrentValue > 0 &&
                 (tableOptionConfidence === 'STALE' || tableOptionConfidence === 'MODEL'))
             ? `<div style="font-size:0.75em;">${optionConfidenceTag(tableOptionConfidence)} <span style="color:#a0aec0;">option mark</span></div>`
             : '';
