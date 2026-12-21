@@ -51,7 +51,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - Start dev server: `cd tradingbot-dashboard && python main.py` → http://localhost:8080
 - Run all tests: `pytest tests/ -v`
 - Run API tests only: `pytest tests/api -q`
-- Deploy: `git push origin main` → GitHub Actions → Cloud Run (~3 min, automatic)
+- Branching & Deploy: Regular work goes via `feat/*` or `fix/*` PRs into **`develop`** (`pr-checks.yml` runs on both `develop` and `main`). `main` is **protected on GitHub** (PR required, no force pushes/deletions) and blocked locally by `.git/hooks/pre-push`. **Any merge to `main` immediately triggers Cloud Run auto-deploy (~3 min)**, so promote `develop` → `main` with a **regular merge commit** (never squash) during a downtime window. For critical hotfixes, branch `hotfix/*` off `main` (PR → `main`, then back-merge `main` into `develop`) or cherry-pick the fix from `develop` onto a `hotfix/*` branch off `main`.
 - Production URL: https://trading-dashboard-w2n5czslna-uc.a.run.app
 - Update Cloud Run env vars & secrets: Sensitive credentials (`BOT_CONTROL_API_KEY`, `DASHBOARD_ACCESS_SECRET`, `NEWSAPI_KEY`, `FINNHUB_API_KEY`, `ALPHAVANTAGE_API_KEY`, `SEC_USER_AGENT`) are managed in Google Cloud Secret Manager (project `project-dfe26779-9849-4c97-9b6`) and mounted in Cloud Run via `--update-secrets`. Plain configuration variables (like `BOT_CONTROL_API_URL`) use `--update-env-vars KEY=VAL` (merges). NEVER use partial `--set-env-vars` as it deletes all other literal env vars (Issue #97 / Finding D25).
 
@@ -136,7 +136,7 @@ duties — not guaranteed returns. Current status: not achieved.
 4. Test auto-scale enabled and disabled
 
 ### Deploy dashboard
-`git push origin main` → GitHub Actions auto-builds and deploys to Cloud Run
+Merge confirmed `develop` → `main` via PR (regular merge commit, never squash) during a downtime window → GitHub Actions auto-builds and deploys to Cloud Run (~3 min). Regular work goes to `develop`; critical fixes use `hotfix/*` off `main` (back-merged to `develop`) or cherry-pick from `develop`.
 
 ## Documentation
 - System overview: `../tradingbot-documentation/guides/SYSTEM_OVERVIEW.md`
