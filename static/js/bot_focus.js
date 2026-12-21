@@ -4424,8 +4424,15 @@ function updatePositionData(botData) {
         } else if (activeBucket.residenceActive) {
             statusText = `${side} ACTIVE 🏡 RESIDENCE`;
         }
+        // Aggregate across ALL active buckets: the tile previously showed
+        // first-bucket avg/P&L alongside total quantity (#818 follow-up).
+        const _aggQtyOf = (b) => b.quantity || 100;
+        const _totalQtyAll = activeBuckets.reduce((s, b) => s + _aggQtyOf(b), 0);
+        const _weightedAvgPrice = _totalQtyAll > 0
+            ? activeBuckets.reduce((s, b) => s + (b.entryPrice || 0) * _aggQtyOf(b), 0) / _totalQtyAll
+            : activeBucket.entryPrice;
         updateElement('positionStatus', statusText, 'position-status');
-        updateElement('posAvgPrice', `$${activeBucket.entryPrice.toFixed(2)}`);
+        updateElement('posAvgPrice', `$${_weightedAvgPrice.toFixed(2)}`);
 
         // Use actual current price from bot (updated every 5 seconds)
         const currentPrice = activeBucket.currentPrice || botData.currentPrice || activeBucket.entryPrice;
@@ -4434,37 +4441,31 @@ function updatePositionData(botData) {
         // Use actual quantity and P&L from bot (if available)
         const quantity = activeBucket.quantity || 100; // Default to 100 if not provided
 
-        // Calculate unrealized P&L from stock position
-        const stockUnrealizedPnl = activeBucket.unrealizedPnL !== undefined
-            ? activeBucket.unrealizedPnL
-            : (currentPrice - activeBucket.entryPrice) * quantity;
-
-        // Add covered call gains/losses
-        // optionPremium is already the TOTAL premium for the contract (not per share)
+        // Sum unrealized P&L across ALL active buckets (stock + covered
+        // call). Firestore writes optionCurrentValue/unrealizedPnL as
+        // null when unknown — `!= null` (not `!== undefined`) is the
+        // correct absence test (#199 MTM semantics + this fix).
+        // optionPremium is the TOTAL premium for the contract (not per share).
+        let stockUnrealizedPnl = 0;
         let coveredCallGain = 0;
-        if (activeBucket.optionSold && activeBucket.optionPremium) {
-            const premiumReceived = activeBucket.optionPremium; // Already total for contract
-
-            // If we have current MTM option value, calculate actual unrealized gain
-            // (#199): when optionCurrentValue is absent the MTM is unknown — do NOT
-            // credit the full premium (that inflates P&L); leave gain at 0 until
-            // broker MTM data arrives.
-            if (activeBucket.optionCurrentValue !== undefined) {
-                // Unrealized option P&L = Premium Received − Current Buyback Cost
-                coveredCallGain = premiumReceived - activeBucket.optionCurrentValue;
+        let totalInvestment = 0;
+        for (const b of activeBuckets) {
+            const bQty = b.quantity || 100;
+            const bMark = b.currentPrice || currentPrice;
+            stockUnrealizedPnl += (b.unrealizedPnL != null)
+                ? b.unrealizedPnL
+                : (bMark - b.entryPrice) * bQty;
+            totalInvestment += b.entryPrice * bQty;
+            // When MTM is unknown (null) leave gain at 0 — do NOT credit
+            // the full premium (that inflates P&L); conservative/safe (#199).
+            if (b.optionSold && b.optionPremium && b.optionCurrentValue != null) {
+                coveredCallGain += b.optionPremium - b.optionCurrentValue;
             }
-            // else: MTM unavailable — coveredCallGain stays 0 (conservative/safe)
         }
-
-        // Total unrealized P&L includes both stock position and covered call P&L
         const totalUnrealizedPnl = stockUnrealizedPnl + coveredCallGain;
-
-        // Calculate P&L percentage based on TOTAL investment (stock position value)
-        // Total investment = entryPrice × quantity
-        const totalInvestment = activeBucket.entryPrice * quantity;
-        const pnlPercent = activeBucket.unrealizedPnLPct !== undefined
+        const pnlPercent = (activeBuckets.length === 1 && activeBucket.unrealizedPnLPct != null)
             ? activeBucket.unrealizedPnLPct * 100  // Convert 0.0014 to 0.14%
-            : (totalUnrealizedPnl / totalInvestment) * 100;
+            : (totalInvestment > 0 ? (totalUnrealizedPnl / totalInvestment) * 100 : 0);
 
         // Format with explicit sign and indicator arrow. #194/#195: if the
         // option leg is contributing a stale or modelled mark, say so on the
@@ -5505,8 +5506,6 @@ function updatePositionOrdersTable(botData) {
         return; // No changes, don't update
     }
 
-    tbody.dataset.lastContent = newContent;
-
     const previouslySelectedId = document.querySelector('input[name="selectedPosition"]:checked')?.value;
     const strategyTag = 'SMA Crossover';
     let rowsHtml = '';
@@ -5526,7 +5525,7 @@ function updatePositionOrdersTable(botData) {
         let coveredCallGain = 0;
         if (activeBucket.optionSold && activeBucket.optionPremium) {
             const premiumReceived = activeBucket.optionPremium;
-            if (activeBucket.optionCurrentValue !== undefined) {
+            if (activeBucket.optionCurrentValue != null) {
                 coveredCallGain = premiumReceived - activeBucket.optionCurrentValue;
             }
         }
@@ -5578,7 +5577,7 @@ function updatePositionOrdersTable(botData) {
             // label wins; STALE_BROKER_MID and BLACK_SCHOLES are deliberately
             // louder than a fresh broker quote so an estimate is not mistaken
             // for a realisable mark.
-            if (activeBucket.optionCurrentValue !== undefined) {
+            if (activeBucket.optionCurrentValue != null) {
                 const confidence = getOptionMarkConfidence(activeBucket);
                 const basisTag = optionConfidenceTag(confidence);
                 parts.push(`<small style="color: #a0aec0;">MTM: $${activeBucket.optionCurrentValue.toFixed(2)} ${basisTag}</small>`);
@@ -5671,6 +5670,11 @@ function updatePositionOrdersTable(botData) {
     });
 
     tbody.innerHTML = rowsHtml;
+    // Record the content hash only AFTER a successful render: setting it
+    // before row-building poisoned the cache when a row-build throw
+    // (e.g. null optionCurrentValue .toFixed) left the table permanently
+    // stuck on its previous ("No active position") content.
+    tbody.dataset.lastContent = newContent;
 
     // Update status
     if (statusEl) {
