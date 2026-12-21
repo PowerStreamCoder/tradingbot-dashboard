@@ -156,6 +156,7 @@ _Auto-updated 2026-12-21. Full graph: `tradingbot-tools/knowledge-graph/output/`
 | Class | File | Role |
 |---|---|---|
 | `ActionRecord` | `adaptive_feedback_engine.py` | In-memory mirror of a single Firestore adaptive_action_log d |
+| `AdapterMetrics` | `ibkr_adapter.py` | Thread-safe in-memory transport counters (no external I/O). |
 | `AdaptiveCoveredCallAgent` | `adaptive_covered_call_agent.py` | Adaptive Covered Call Agent. |
 | `AdaptiveCoveredCallConfig` | `config.py` | AdaptiveCoveredCallAgent config (#645 Option B: live agent). |
 | `AdaptiveEntryAgent` | `adaptive_entry_agent.py` | Regime/volatility/macro adaptivity for the opportunity entry |
@@ -169,7 +170,6 @@ _Auto-updated 2026-12-21. Full graph: `tradingbot-tools/knowledge-graph/output/`
 | `AgentOrchestrator` | `agent_orchestrator.py` | Agent Orchestrator. |
 | `AgentScoreCard` | `services/agent_efficiency_service.py` |  |
 | `AlertRateLimiter` | `services/alert_rate_limiter.py` | Thread-safe rate limiter enforcing cooldowns, backoff, and h |
-| `AllocationContext` | `opportunity_allocator.py` | Point-in-time portfolio state supplied by the live strategy  |
 
 ### Trade Entry Lifecycle
 SMACrossoverTrader detects SMA5/SMA20 crossover on 1-hour bar → EntryFilterChain validates: RegimeFilter, RVolFloorFilter (15-min closes feed Opportunity features only) → UnifiedEntryHandler.execute_entry() → ExecutionManager.execute() → BasePaperTrader.on_entry_fill()
