@@ -151,7 +151,7 @@ Merge confirmed `develop` → `main` via PR (regular merge commit, never squash)
 - Changelog: `../tradingbot-documentation/CHANGELOG.md`
 
 ## Code Knowledge Graph
-_Auto-updated 2026-12-21. Full graph: `tradingbot-tools/knowledge-graph/output/`_
+_Auto-updated 2026-12-22. Full graph: `tradingbot-tools/knowledge-graph/output/`_
 
 ### Key Classes
 | Class | File | Role |
