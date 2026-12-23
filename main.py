@@ -4641,7 +4641,7 @@ async def get_learning_stats(response: Response = None, request: Request = None)
 
             # Potential savings counts ONLY completed authoritative
             # simulations (quick_backtest_eval, non-advisory delta_pnl).
-            # Analyzer-authored potential_savings/pnl_improvement are
+            # Analyzer-authored in_sample_counterfactual_pnl values are
             # unvalidated formulas (50%/30%/100% of losses) and heuristic
             # deltas are advisory estimates — summing either fabricated
             # money the fleet never validated (Phase 3 gate).
