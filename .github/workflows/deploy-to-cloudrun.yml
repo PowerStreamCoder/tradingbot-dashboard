@@ -98,6 +98,10 @@ jobs:
 
       - name: Deploy to Cloud Run
         run: |
+          # Audit C-1: direct VPC egress is pinned explicitly so a deploy can
+          # never silently drop the attachment (BOT_CONTROL_API_URL is the
+          # VM's internal IP; requires compute.networkUser on the subnet for
+          # the Cloud Run service account — granted 2026-12-23).
           gcloud run deploy ${{ env.SERVICE_NAME }} \
             --source . \
             --platform managed \
@@ -107,6 +111,9 @@ jobs:
             --cpu 1 \
             --max-instances 10 \
             --min-instances 0 \
+            --network default \
+            --subnet default \
+            --vpc-egress private-ranges-only \
             --timeout 300
 
       - name: Get service URL
