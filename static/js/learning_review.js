@@ -16,7 +16,7 @@ function escapeHtml(value) {
  *
  * Only completed authoritative simulations count: backtest_status=completed
  * + engine=quick_backtest_eval + non-advisory delta_pnl. Analyzer
- * potential_savings/pnl_improvement formulas (50%/30%/100% of losses) and
+ * in_sample_counterfactual_pnl formulas (50%/30%/100% of losses) and
  * advisory heuristic deltas are deliberately excluded (Phase 3 gate) —
  * they are display context on the card, not validated money.
  */
@@ -335,6 +335,13 @@ function renderFindings(findings) {
 
     container.innerHTML = filtered.map(finding => {
         const tierBt = renderTierAndBacktest(finding);
+        // Point-of-action honesty: an advisory/no-change card records the
+        // decision only; only a card with learning-owned config changes
+        // queues anything for the bot to apply.
+        const applyState = deriveLearningApplyState(finding.proposed_rule, finding.config_changes, finding);
+        const approveLabel = applyState.isAdvisory
+            ? '✓ Acknowledge (record only — applies nothing)'
+            : '✓ Approve — queue config change';
         return `
         <div class="finding-card">
             <div class="finding-header">
@@ -377,8 +384,8 @@ function renderFindings(findings) {
             </div>
 
             <div class="actions" style="display: flex; gap: 10px; margin-top: 15px; flex-wrap: wrap;">
-                <button class="dash-btn dash-btn-success" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'approved')">
-                    ✓ Acknowledge (record decision)
+                <button class="dash-btn dash-btn-success" title="${applyState.isAdvisory ? 'Records your decision only — this card has no learning-owned change to apply' : 'Queues this card\u2019s learning-owned config changes for the bot governance refresh'}" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'approved')">
+                    ${escapeHtml(approveLabel)}
                 </button>
                 <button class="dash-btn dash-btn-secondary" onclick="handleDecision('${escapeHtml(finding.finding_id)}', 'modified')">
                     ✎ Request Modification
@@ -865,7 +872,7 @@ async function handleDecision(findingId, decision) {
     if (decision === 'approved') {
         const finding = (allFindings || []).find(f => f.finding_id === findingId) || {};
         const state = deriveLearningApplyState(finding.proposed_rule, finding.config_changes, finding);
-        let message = 'Are you sure you want to approve this change? It will be applied to the trading strategy.';
+        let message = 'Approve this change? It will be queued for the bot governance refresh (profit-factor gated, revert-on-regression) — not written to config files directly.';
         if (state.isAdvisory) {
             const owners = [...new Set(state.escalations.map(e => e.owner).filter(Boolean))];
             message = owners.length
