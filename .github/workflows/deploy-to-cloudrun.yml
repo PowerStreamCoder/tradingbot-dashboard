@@ -98,6 +98,10 @@ jobs:
 
       - name: Deploy to Cloud Run
         run: |
+          # Audit C-1: direct VPC egress is pinned explicitly so a deploy can
+          # never silently drop the attachment (BOT_CONTROL_API_URL is the
+          # VM's internal IP; requires compute.networkUser on the subnet for
+          # the Cloud Run service account — granted 2026-12-23).
           gcloud run deploy ${{ env.SERVICE_NAME }} \
             --source . \
             --platform managed \
@@ -107,6 +111,9 @@ jobs:
             --cpu 1 \
             --max-instances 10 \
             --min-instances 0 \
+            --network default \
+            --subnet default \
+            --vpc-egress private-ranges-only \
             --timeout 300
 
       - name: Get service URL
@@ -155,7 +162,13 @@ jobs:
       - name: Smoke test - Bot Control Profile Proxy (Issue #97 / #113)
         run: |
           echo "Testing bot-control proxy at ${{ steps.service_url.outputs.url }}/api/bot-control/current-profile..."
-          HTTP_STATUS=$(curl -s -o /tmp/profile_resp.json -w "%{http_code}" "${{ steps.service_url.outputs.url }}/api/bot-control/current-profile")
+          # Audit H-3: current-profile is no longer session-exempt, so the smoke
+          # test authenticates with the machine API key. Requires
+          # roles/secretmanager.secretAccessor on BOT_CONTROL_API_KEY for the
+          # github-actions-deploy service account (one-time grant, see PR #254).
+          BOT_CONTROL_API_KEY=$(gcloud secrets versions access latest --secret=BOT_CONTROL_API_KEY)
+          HTTP_STATUS=$(curl -s -o /tmp/profile_resp.json -w "%{http_code}" -H "X-API-Key: $BOT_CONTROL_API_KEY" "${{ steps.service_url.outputs.url }}/api/bot-control/current-profile")
+          unset BOT_CONTROL_API_KEY
           echo "HTTP Status: $HTTP_STATUS"
           echo "Response body:"
           cat /tmp/profile_resp.json

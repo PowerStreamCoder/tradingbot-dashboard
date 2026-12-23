@@ -12,6 +12,14 @@ from fastapi.testclient import TestClient
 
 from main import app, dashboard_data, authenticated_sessions
 
+
+def _authed_client(session_id="bot-selector-session"):
+    """TestClient with a registered dashboard session (audit H-3)."""
+    client = TestClient(app)
+    authenticated_sessions[session_id] = datetime.now() + timedelta(hours=2)
+    client.cookies.set("dashboard_session", session_id)
+    return client
+
 TEMPLATES_DIR = Path(__file__).parent.parent / "templates"
 STATIC_DIR = Path(__file__).parent.parent / "static"
 
@@ -44,7 +52,7 @@ def test_bot_focus_css_has_status_pill_styles():
 
 def test_bot_configs_merges_live_bot_status_paused():
     """Verify that /api/bot-configs merges is_trading=False into paused=True and status='paused'."""
-    client = TestClient(app)
+    client = _authed_client()
 
     mock_doc = MagicMock()
     mock_doc.id = "iwm"
@@ -78,7 +86,7 @@ def test_bot_configs_merges_live_bot_status_paused():
 
 def test_bot_configs_merges_live_bot_status_active():
     """Verify that /api/bot-configs merges is_trading=True into paused=False and status='active'."""
-    client = TestClient(app)
+    client = _authed_client()
 
     mock_doc = MagicMock()
     mock_doc.id = "nvda"
@@ -112,7 +120,7 @@ def test_bot_configs_merges_live_bot_status_active():
 
 def test_bot_configs_stale_heartbeat_marks_offline():
     """Verify that /api/bot-configs marks a bot with stale heartbeat (> 300s) as offline."""
-    client = TestClient(app)
+    client = _authed_client()
 
     mock_doc = MagicMock()
     mock_doc.id = "nvda"
@@ -147,7 +155,7 @@ def test_bot_configs_stale_heartbeat_marks_offline():
 
 def test_bot_configs_disabled_override_marks_disabled():
     """Verify that /api/bot-configs marks a bot with enabled=False as disabled."""
-    client = TestClient(app)
+    client = _authed_client()
 
     mock_rt_doc = MagicMock()
     mock_rt_doc.id = "afrm_sma"
@@ -192,7 +200,7 @@ def test_bot_configs_disabled_override_marks_disabled():
 
 def test_bot_configs_firestore_exceptions_handled():
     """Verify that /api/bot-configs handles exceptions during Firestore queries gracefully."""
-    client = TestClient(app)
+    client = _authed_client()
     mock_db = MagicMock()
     mock_col = MagicMock()
     mock_col.stream.side_effect = RuntimeError("Firestore failure")
@@ -207,7 +215,7 @@ def test_bot_configs_firestore_exceptions_handled():
 
 def test_restart_bots_updates_status_docs():
     """Verify /api/bot-control/restart marks is_trading: True in bot_status on success."""
-    client = TestClient(app)
+    client = _authed_client()
     session_id = "test-status-restart-session"
     authenticated_sessions[session_id] = datetime.now() + timedelta(hours=1)
     client.cookies.set("dashboard_session", session_id)
@@ -238,7 +246,7 @@ def test_restart_bots_updates_status_docs():
 
 def test_restart_bots_handles_status_update_exception():
     """Verify /api/bot-control/restart still returns success if Firestore status update fails."""
-    client = TestClient(app)
+    client = _authed_client()
     session_id = "test-status-restart-err-session"
     authenticated_sessions[session_id] = datetime.now() + timedelta(hours=1)
     client.cookies.set("dashboard_session", session_id)
@@ -266,7 +274,7 @@ def test_restart_bots_handles_status_update_exception():
 
 def test_trade_history_all_doc_and_seq_mapping():
     """Verify doc_id, analysis_metadata trade_id, and seqNum mapping in /api/trade-history/all."""
-    client = TestClient(app)
+    client = _authed_client()
     session_id = "test-trades-map-session"
     authenticated_sessions[session_id] = datetime.now() + timedelta(hours=1)
     client.cookies.set("dashboard_session", session_id)
@@ -358,7 +366,7 @@ def test_bot_focus_js_mode_and_port_dynamic_sync():
 
 def test_bot_configs_missing_bot_status_marks_offline_when_fleet_has_statuses():
     """Enabled bots absent from non-empty bot_status (e.g. newly provisioned bots) should report offline."""
-    client = TestClient(app)
+    client = _authed_client()
 
     mock_doc = MagicMock()
     mock_doc.id = "nvda"

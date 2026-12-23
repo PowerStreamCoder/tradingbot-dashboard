@@ -722,8 +722,8 @@ def test_main_remaining_branches(auth_client):
         assert client.post("/api/bot-control/stop").status_code == 502
         assert client.post("/api/bot-control/restart").status_code == 502
 
-        mock_post.side_effect = Exception("reset unknown err")
-        assert client.post("/api/bot-control/reset/nvda").status_code == 500
+        # Audit C-2: reset is retired (410) and no longer calls the VM.
+        assert client.post("/api/bot-control/reset/nvda").status_code == 410
 
     # Switch profile branches: verify fail-closed on missing doc & success on flat doc
     mock_db_sp = MagicMock()
