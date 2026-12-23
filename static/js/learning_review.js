@@ -95,13 +95,17 @@ function renderTierAndBacktest(finding) {
         `;
     }
 
-    // Natural-language macro brief (#269 Pillar 4).
+    // Natural-language macro brief (#269 Pillar 4). Rows persisted before
+    // GEMINI_API_KEY was provisioned on the VM carry the old deterministic
+    // template (it always starts "Macro Diagnostic Brief:") — that is a
+    // placeholder, not a synthesis, so suppress it like a missing brief.
     let macroHtml = '';
-    if (finding.macro_context) {
+    const macroContext = (finding.macro_context || '').trim();
+    if (macroContext && !macroContext.startsWith('Macro Diagnostic Brief:')) {
         macroHtml = `
             <div class="macro-brief">
                 <span class="macro-icon">🧠</span>
-                <div class="macro-body"><strong>Macro brief:</strong> ${escapeHtml(finding.macro_context)}</div>
+                <div class="macro-body"><strong>Macro brief:</strong> ${escapeHtml(macroContext)}</div>
             </div>
         `;
     }
