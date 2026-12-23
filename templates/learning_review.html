@@ -16,20 +16,20 @@
                 <h1>
                     <span class="bot-icon">🧠</span>
                     Learning &amp; Analysis Dashboard
-                    <span class="statement-account-pill">Continuous Optimization</span>
+                    <span class="statement-account-pill">Nightly Digest</span>
                 </h1>
                 <div class="bot-metadata">
-                    <div class="metadata-pill-badge purpose-badge" title="Review, evaluate, and approve bot learning insights, parameter adaptations, and trade pattern evolutions">
+                    <div class="metadata-pill-badge purpose-badge" title="Nightly digest of learning-engine observations and advisories for human review. Decisions recorded here do not, by themselves, change bot configuration.">
                         <span class="badge-icon">🎯</span>
                         <span class="label">Scope:</span>
-                        <span class="value">Insight Validation &amp; Adaptations</span>
-                        <span class="badge-tooltip-icon" tabindex="0" role="tooltip" aria-label="Learning review purpose" title="Review and approve bot learning insights, regime detection, and parameter adaptations">ℹ️</span>
+                        <span class="value">Nightly Observation Digest</span>
+                        <span class="badge-tooltip-icon" tabindex="0" role="tooltip" aria-label="Learning review purpose" title="Nightly digest of learning-engine observations and advisories. Recording a decision here does not auto-apply any configuration change.">ℹ️</span>
                     </div>
                     <span class="metadata-separator">|</span>
-                    <div class="metadata-pill-badge status-badge" title="Automated learning and regime classification pipeline">
+                    <div class="metadata-pill-badge status-badge" title="Nightly learning digest at 23:00 ET — observations and advisories for human review">
                         <span class="badge-icon">⚡</span>
                         <span class="label">Engine:</span>
-                        <span class="value">ML Alpha Pipeline</span>
+                        <span class="value">Nightly Digest · 23:00 ET</span>
                     </div>
                 </div>
             </div>
@@ -97,18 +97,18 @@
             </div>
         </div>
 
-        <!-- Tier 3 Human-in-the-Loop Guidance Banner -->
+        <!-- Nightly Digest guidance: decisions are recorded, not applied -->
         <div class="learning-hint-banner" style="background: rgba(46, 204, 113, 0.1); border-left: 4px solid #2ecc71; border-radius: var(--border-radius); padding: 12px 16px; font-size: 13px; color: var(--text-secondary); margin-bottom: 20px; line-height: 1.5;">
             <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 4px;">
-                🧠 <strong>Tier 3: Strategic Learning &amp; Human-in-the-Loop Approval Gate</strong>
+                🧠 <strong>Nightly digest — decisions are recorded, not applied</strong>
             </div>
             <div>
-                Nightly batch learning scans 30-day trade patterns, slippage, and macro regime disconnects. Unlike <strong>Tier 1 &amp; Tier 2</strong> (which adjust sizing &amp; thresholds autonomously), <strong>Tier 3 structural changes require your explicit decision</strong>:
+                The learning engine runs nightly (23:00 ET) over the last 30 days of trades and publishes what it found. This page is a <strong>review digest, not an apply gate</strong>:
             </div>
             <ul style="margin: 6px 0 0 0; padding-left: 20px;">
-                <li>Click <strong>✓ Acknowledge (record decision)</strong> to accept a candidate. The dashboard records the decision only — no strategy config is applied automatically; apply-eligible changes are routed to their owning authority.</li>
-                <li>For exit-surface cards, use the structured <strong>Keep as is</strong>, <strong>Backtest buffer</strong>, or <strong>Fix telemetry</strong> buttons to record why. These decisions are audit-only: no threshold changes and no telemetry rewrites are applied.</li>
-                <li>Click <strong>✗ Reject</strong> to discard candidates that conflict with your broader macro thesis.</li>
+                <li>Most cards are <strong>observations or advisories</strong> (regime, entry-hour, bucket, portfolio, config-drift, audit). Unless a card explicitly lists learning-owned changes under “configuration changes to apply on approval”, acknowledging it <strong>applies nothing</strong> — it records your decision and routes the advisory to the owning surface.</li>
+                <li><strong>✓ Acknowledge</strong>, <strong>✗ Reject</strong>, Archive and Expire record the decision (with your notes and a UTC stamp) only. The exception: a card that does carry learning-owned <code>config_changes</code> emits them to the bot governance refresh on approval (profit-factor gated, revert-on-regression). Advisory and no-change cards emit nothing.</li>
+                <li>For exit-surface cards, <strong>Keep as is</strong>, <strong>Backtest buffer</strong> and <strong>Fix telemetry</strong> likewise record the review outcome only — no threshold changes and no telemetry rewrites are applied.</li>
             </ul>
         </div>
 
@@ -196,6 +196,6 @@
     <!-- Configuration (must load before other scripts) -->
     <script src="/static/js/config.js?v=2.0.0"></script>
 
-    <script src="/static/js/learning_review.js?v=2.3.0"></script>
+    <script src="/static/js/learning_review.js?v=2.4.0"></script>
 </body>
 </html>
