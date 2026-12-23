@@ -1035,13 +1035,9 @@ async function deleteTrade(timestamp) {
 function initializeBotControls() {
     const stopBtn = document.getElementById('stopBotsBtn');
     const restartBtn = document.getElementById('restartBotsBtn');
-    const resetNvdaBtn = document.getElementById('resetNvdaBotBtn');
-    const resetMsftBtn = document.getElementById('resetMsftBotBtn');
 
     stopBtn.addEventListener('click', stopBots);
     restartBtn.addEventListener('click', restartBots);
-    resetNvdaBtn.addEventListener('click', () => showResetConfirmation('nvda'));
-    resetMsftBtn.addEventListener('click', () => showResetConfirmation('msft'));
 
     // Add hover effects
     stopBtn.addEventListener('mouseover', () => stopBtn.style.backgroundColor = '#c0392b');
@@ -1050,14 +1046,6 @@ function initializeBotControls() {
     restartBtn.addEventListener('mouseover', () => restartBtn.style.backgroundColor = '#229954');
     restartBtn.addEventListener('mouseout', () => restartBtn.style.backgroundColor = '#27ae60');
 
-    resetNvdaBtn.addEventListener('mouseover', () => resetNvdaBtn.style.backgroundColor = '#d35400');
-    resetNvdaBtn.addEventListener('mouseout', () => resetNvdaBtn.style.backgroundColor = '#e67e22');
-
-    resetMsftBtn.addEventListener('mouseover', () => resetMsftBtn.style.backgroundColor = '#d35400');
-    resetMsftBtn.addEventListener('mouseout', () => resetMsftBtn.style.backgroundColor = '#e67e22');
-
-    // Initialize reset modal controls
-    initializeResetModal();
 }
 
 async function stopBots() {
@@ -1142,106 +1130,6 @@ async function updateBotStatus() {
         console.error('Error fetching bot status:', error);
     }
 }
-
-/**
- * Initialize reset modal controls
- */
-function initializeResetModal() {
-    const resetModal = document.getElementById('resetBotModal');
-    const resetCancelBtn = document.getElementById('resetBotCancelBtn');
-    const resetConfirmBtn = document.getElementById('resetBotConfirmBtn');
-    const resetProgressModal = document.getElementById('resetProgressModal');
-    const resetProgressCloseBtn = document.getElementById('resetProgressCloseBtn');
-
-    // Cancel button - close confirmation modal
-    resetCancelBtn.addEventListener('click', () => {
-        resetModal.style.display = 'none';
-    });
-
-    // Confirm button - execute reset
-    resetConfirmBtn.addEventListener('click', () => {
-        const botName = resetConfirmBtn.getAttribute('data-bot-name');
-        resetModal.style.display = 'none';
-        executeResetBot(botName);
-    });
-
-    // Close progress modal when done
-    resetProgressCloseBtn.addEventListener('click', () => {
-        resetProgressModal.style.display = 'none';
-        updateBotStatus(); // Refresh bot status
-        loadDashboardData(); // Refresh dashboard data
-    });
-}
-
-/**
- * Show reset confirmation modal
- */
-function showResetConfirmation(botName) {
-    const botUpper = botName.toUpperCase();
-    const resetModal = document.getElementById('resetBotModal');
-    const resetBotNameSpan = document.getElementById('resetBotName');
-    const resetConfirmBtn = document.getElementById('resetBotConfirmBtn');
-
-    resetBotNameSpan.textContent = botUpper;
-    resetConfirmBtn.setAttribute('data-bot-name', botName);
-
-    resetModal.style.display = 'flex';
-}
-
-/**
- * Execute bot reset
- */
-async function executeResetBot(botName) {
-    const botUpper = botName.toUpperCase();
-    const progressModal = document.getElementById('resetProgressModal');
-    const progressBotName = document.getElementById('resetProgressBotName');
-    const progressLog = document.getElementById('resetProgressLog');
-    const progressCloseBtn = document.getElementById('resetProgressCloseBtn');
-
-    // Show progress modal
-    progressBotName.textContent = botUpper;
-    progressLog.textContent = `Initializing ${botUpper} bot reset...\n`;
-    progressCloseBtn.style.display = 'none';
-    progressModal.style.display = 'flex';
-
-    try {
-        progressLog.textContent += `Sending reset request to server...\n`;
-
-        const response = await fetch(`${API_BASE_URL}/bot-control/reset/${botName}`, {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' }
-        });
-
-        const result = await response.json();
-
-        if (response.ok && result.status === 'success') {
-            // Display reset log
-            progressLog.textContent = result.log.join('\n') + '\n';
-            progressLog.textContent += `\n✅ ${botUpper} BOT RESET COMPLETE!\n`;
-            progressLog.style.color = '#155724';
-            progressLog.style.backgroundColor = '#d4edda';
-        } else {
-            // Display error
-            const errorLog = result.log ? result.log.join('\n') : result.message;
-            progressLog.textContent = errorLog + '\n';
-            progressLog.textContent += `\n❌ RESET FAILED\n`;
-            progressLog.style.color = '#721c24';
-            progressLog.style.backgroundColor = '#f8d7da';
-        }
-
-        // Show close button
-        progressCloseBtn.style.display = 'block';
-
-    } catch (error) {
-        console.error('Error resetting bot:', error);
-        progressLog.textContent += `\n❌ ERROR: ${error.message}\n`;
-        progressLog.style.color = '#721c24';
-        progressLog.style.backgroundColor = '#f8d7da';
-        progressCloseBtn.style.display = 'block';
-    }
-}
-
 
 // Export functions for external use
 window.dashboardAPI = {

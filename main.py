@@ -34,6 +34,8 @@ import hmac
 import hashlib
 import tempfile
 import uuid
+import ipaddress
+from urllib.parse import urlparse
 
 try:
     from dotenv import load_dotenv
@@ -102,8 +104,11 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# Bot Control API endpoint URL (default to VM IP)
-BOT_CONTROL_API_URL = os.environ.get("BOT_CONTROL_API_URL", "http://34.46.214.78:8080")
+# Bot Control API endpoint URL. Audit C-1: no hardcoded public-IP fallback —
+# an unset value means loopback (local dev/tests; the Cloud Run deploy asserts
+# the env var), and _bot_control_base_url() rejects cleartext http to any
+# public address so the shared API key never crosses the internet unencrypted.
+BOT_CONTROL_API_URL = os.environ.get("BOT_CONTROL_API_URL", "")
 BOT_CONTROL_API_KEY = os.environ.get("BOT_CONTROL_API_KEY", "")
 
 # Registered strategy names (bots#730 registry in tradingbot-bots
@@ -137,6 +142,35 @@ def _bot_control_headers() -> Dict[str, str]:
     if BOT_CONTROL_API_KEY:
         headers["X-API-Key"] = BOT_CONTROL_API_KEY
     return headers
+
+
+def _is_private_or_loopback_host(hostname: Optional[str]) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip().lower()
+    if host == "localhost" or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def _bot_control_base_url() -> str:
+    """Validated VM bot-control base URL (audit C-1), fail-closed on abuse."""
+    raw = (BOT_CONTROL_API_URL or "").strip().rstrip("/")
+    if not raw:
+        return "http://127.0.0.1:8080"
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=502, detail="BOT_CONTROL_API_URL is not a valid http(s) URL")
+    if parsed.scheme == "http" and not _is_private_or_loopback_host(parsed.hostname):
+        raise HTTPException(
+            status_code=502,
+            detail="BOT_CONTROL_API_URL must use https or a private/loopback address",
+        )
+    return raw
 
 
 # Session storage for authenticated users (Firestore-backed for persistence)
@@ -954,22 +988,20 @@ def get_login_page():
 async def check_access_code(request: Request, call_next):
     """Check if user has valid access code (today's date in ddmmyy format)"""
 
-    # Skip authentication for static files, authentication endpoint, health check, bot POST requests, and logs API
+    # Skip authentication only for static files, the authentication endpoint,
+    # health check, and token-checked machine writes. Audit H-3: the former
+    # GET exemptions (bot-configs, bot-params, historical-bars, logs,
+    # option-events, current-profile, verify-flatness) let any unauthenticated
+    # caller read live trading state and trigger IB Gateway queries through
+    # the API-key proxy; all frontend callers are post-auth and send the
+    # session cookie, so they now require a session or the machine API key.
     if (request.url.path.startswith("/static") or
         request.url.path == "/authenticate" or
         request.url.path == "/api/health" or
-        request.url.path == "/api/bot-configs" or  # Allow bot configs for dashboard initialization
-        request.url.path.startswith("/api/bot-params") or  # Allow bot parameter inspection
-        request.url.path.startswith("/api/historical-bars/") or  # Allow historical bars for charts
-        request.url.path == "/api/logs" or  # Allow logs API for frontend
-        request.url.path.startswith("/api/option-events/") or  # Allow option events API for modal
-        request.url.path == "/api/bot-control/current-profile" or  # Allow read-only profile inspection
-        request.url.path.startswith("/api/bot-control/verify-flatness/") or  # Allow read-only flatness inspection
-        request.url.path.startswith("/api/verify-flatness/") or  # Allow read-only flatness inspection
         request.url.path in MACHINE_WRITE_PATHS or  # Allow bot-internal writes (see MACHINE_WRITE_PATHS)
         request.url.path in SENTINEL_INTERNAL_PATHS or  # Token-checked in the handler (bots#214)
         (request.method in ("OPTIONS",))):  # Allow CORS preflight
-        # Allow bot POST requests, health checks, logs, option events, and bot control without authentication.
+        # Health checks and token-checked machine writes pass without a session.
         # Learning-candidates endpoints are NOT bypassed (Phase 4): they require a browser session.
         return await call_next(request)
 
@@ -3190,7 +3222,7 @@ async def stop_bots():
         # Call VM API to stop bots
         async with httpx.AsyncClient(timeout=15.0) as client:
             response = await client.post(
-                f'{BOT_CONTROL_API_URL}/stop-bots',
+                f'{_bot_control_base_url()}/stop-bots',
                 headers=_bot_control_headers()
             )
             if response.is_success:
@@ -3230,7 +3262,7 @@ async def restart_bots():
         # Call VM API to restart bots
         async with httpx.AsyncClient(timeout=15.0) as client:
             response = await client.post(
-                f'{BOT_CONTROL_API_URL}/restart-bots',
+                f'{_bot_control_base_url()}/restart-bots',
                 headers=_bot_control_headers()
             )
             if response.is_success:
@@ -3279,35 +3311,20 @@ async def restart_bots():
 @app.post("/api/bot-control/reset/{bot_name}")
 async def reset_bot(bot_name: str):
     """
-    Reset a specific bot: close positions, backup state, delete state, restart bot.
+    Legacy per-bot reset — retired (audit C-2).
 
-    Args:
-        bot_name: Bot symbol in lowercase (e.g., 'nvda')
-
-    Sends HTTP request to Flask API running on VM (port 8080).
-    The VM API will execute the full reset script.
-
-    Returns:
-        JSON with status and detailed log of reset steps
+    The VM-side implementation executed a script from /tmp and restarted
+    per-bot systemd units that no longer exist under the bot_manager model;
+    the VM endpoint now returns 410 as well. Use
+    POST /api/bot-control/bots/{bot_name}/reset-override instead.
     """
-    # Validate bot name format (lowercase alphanumeric)
     if not bot_name or not bot_name.isalnum():
         raise HTTPException(status_code=400, detail=f"Invalid bot name format: {bot_name}")
+    raise HTTPException(
+        status_code=410,
+        detail="Legacy reset-bot is retired; use reset-override / enable / disable under /api/bot-control/bots/<bot_name>/.",
+    )
 
-    try:
-        # Call VM API to reset bot
-        async with httpx.AsyncClient(timeout=120.0) as client:  # 2 minute timeout for reset
-            response = await client.post(
-                f'{BOT_CONTROL_API_URL}/reset-bot/{bot_name}',
-                headers=_bot_control_headers()
-            )
-            response.raise_for_status()
-            data = response.json()
-            return data
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=500, detail=f"Failed to communicate with bot control API: {str(e)}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/close-position")
 async def close_position(request: Request):
@@ -3539,7 +3556,7 @@ async def get_current_profile():
 
     Flow:
     1. Dashboard frontend calls this endpoint
-    2. Cloud Run backend proxies to VM (BOT_CONTROL_API_URL, default 34.46.214.78:8080)
+    2. Cloud Run backend proxies to VM (BOT_CONTROL_API_URL; https or private/loopback only)
     3. VM reads /home/i030983/.trading_profile file
     4. Returns profile to dashboard
 
@@ -3555,7 +3572,7 @@ async def get_current_profile():
 
         async with httpx.AsyncClient(timeout=5.0) as client:
             response = await client.get(
-                f'{BOT_CONTROL_API_URL}/current-profile',
+                f'{_bot_control_base_url()}/current-profile',
                 headers=_bot_control_headers()
             )
             response.raise_for_status()
@@ -3643,7 +3660,7 @@ async def switch_profile(request: Request):
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 current_response = await client.get(
-                    f'{BOT_CONTROL_API_URL}/current-profile',
+                    f'{_bot_control_base_url()}/current-profile',
                     headers=_bot_control_headers()
                 )
                 if current_response.status_code == 200:
@@ -3802,7 +3819,7 @@ async def switch_profile(request: Request):
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(
-                f'{BOT_CONTROL_API_URL}/switch-profile',
+                f'{_bot_control_base_url()}/switch-profile',
                 json={'profile': profile},
                 headers=_bot_control_headers()
             )
@@ -3943,7 +3960,7 @@ async def _proxy_to_bot_control(
     Raises HTTPException(502) if VM is unreachable (Issue #97 / AC2) or forwards
     the VM's status code and error details.
     """
-    base_url = BOT_CONTROL_API_URL.rstrip('/')
+    base_url = _bot_control_base_url()
     target_url = f"{base_url}{path}"
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -6228,7 +6245,7 @@ async def provision_bot_from_pick(request: Request):
             default_profile = bots_config.get("defaults", {}).get("default_profile", "paper")
             async with httpx.AsyncClient(timeout=8.0) as client:
                 vm_resp = await client.post(
-                    f"{BOT_CONTROL_API_URL}/provision-bot",
+                    f"{_bot_control_base_url()}/provision-bot",
                     json={
                         "bot_id": bot_id,
                         "client_id": next_id,

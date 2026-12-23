@@ -252,22 +252,18 @@ class TestAuthMiddlewareAndPages:
         assert res.json() == {"detail": "Authentication required"}
 
     def test_unauthenticated_bypass_routes(self):
+        # Audit H-3: former GET exemptions now require a session/API key.
         client = TestClient(app)
-        # static
+        # static stays public
         res = client.get("/static/nonexistent.css")
         assert res.status_code in (404, 200)
 
-        # /api/bot-configs
-        res = client.get("/api/bot-configs")
-        assert res.status_code == 200
-
-        # /api/bot-params
-        res = client.get("/api/bot-params/NVDA")
-        assert res.status_code == 200
-
-        # /api/logs
-        res = client.get("/api/logs")
-        assert res.status_code == 200
+        assert client.get("/api/bot-configs").status_code == 401
+        assert client.get("/api/bot-params/NVDA").status_code == 401
+        assert client.get("/api/logs").status_code == 401
+        assert client.get("/api/bot-control/current-profile").status_code == 401
+        assert client.get("/api/bot-control/verify-flatness/NVDA").status_code == 401
+        assert client.get("/api/historical-bars/NVDA").status_code == 401
 
     def test_session_cookie_expiry_and_firestore_fallback(self):
         client = TestClient(app)
@@ -370,6 +366,9 @@ class TestAuthMiddlewareAndPages:
 class TestBotConfigsHealthAndMetrics:
     def test_get_bot_configs_api(self):
         client = TestClient(app)
+        session_id = "cov98-authed-session"
+        authenticated_sessions[session_id] = datetime.now() + timedelta(hours=2)
+        client.cookies.set("dashboard_session", session_id)
         res = client.get("/api/bot-configs")
         assert res.status_code == 200
         data = res.json()
@@ -378,6 +377,9 @@ class TestBotConfigsHealthAndMetrics:
 
     def test_get_bot_params_endpoints(self):
         client = TestClient(app)
+        session_id = "cov98-authed-session"
+        authenticated_sessions[session_id] = datetime.now() + timedelta(hours=2)
+        client.cookies.set("dashboard_session", session_id)
         mock_empty_db = MagicMock()
         mock_empty_db.collection.return_value.where.return_value.limit.return_value.stream.return_value = []
         mock_picks_ref = MagicMock()
@@ -487,6 +489,9 @@ class TestBotConfigsHealthAndMetrics:
 
     def test_get_logs(self):
         client = TestClient(app)
+        session_id = "cov98-authed-session"
+        authenticated_sessions[session_id] = datetime.now() + timedelta(hours=2)
+        client.cookies.set("dashboard_session", session_id)
         dashboard_data.logs = {
             "1": [
                 "2026-10-10 12:00:00 | INFO | System started",
@@ -672,11 +677,13 @@ class TestPostApiRequiresAuthentication:
         assert client.post("/api/bot-control/switch-profile", json={}).status_code == 401
 
     def test_readonly_bot_control_exemptions_still_open(self):
-        # current-profile is read-only and drives the UI's initial render;
-        # it must stay reachable without a session (as before this change).
+        # Audit H-3: current-profile/verify-flatness are NO LONGER exempt —
+        # unauthenticated callers get 401 (the UI is post-auth and sends the
+        # session cookie; verify-flatness also triggers live IBKR queries).
         client = TestClient(app)
-        res = client.get("/api/bot-control/current-profile")
-        assert res.status_code != 401
+        assert client.get("/api/bot-control/current-profile").status_code == 401
+        assert client.get("/api/bot-control/verify-flatness/NVDA").status_code == 401
+        assert client.get("/api/verify-flatness/NVDA").status_code == 401
 
     def test_readonly_learning_listing_exemptions_still_open(self):
         # Phase 4: the unauthenticated listing/stats exemptions were removed.
@@ -916,9 +923,9 @@ class TestBotControlEndpoints:
             res = client.post("/api/bot-control/restart")
             assert res.status_code == 200
 
-            # Reset bot valid name
+            # Audit C-2: legacy reset retired (410, never reaches the VM)
             res = client.post("/api/bot-control/reset/nvda")
-            assert res.status_code == 200
+            assert res.status_code == 410
 
             # Reset bot invalid format
             res_bad = client.post("/api/bot-control/reset/nvda_sma!")
@@ -928,7 +935,7 @@ class TestBotControlEndpoints:
             mock_post.side_effect = httpx.HTTPError("vm error")
             assert client.post("/api/bot-control/stop").status_code == 500
             assert client.post("/api/bot-control/restart").status_code == 500
-            assert client.post("/api/bot-control/reset/nvda").status_code == 500
+            assert client.post("/api/bot-control/reset/nvda").status_code == 410
 
     def test_close_position(self, auth_client):
         client, _ = auth_client
@@ -1235,6 +1242,9 @@ class TestBotControlEndpoints:
 
     def test_get_current_profile(self):
         client = TestClient(app)
+        session_id = "cov98-authed-session"
+        authenticated_sessions[session_id] = datetime.now() + timedelta(hours=2)
+        client.cookies.set("dashboard_session", session_id)
         import httpx
 
         # Success
@@ -1581,6 +1591,9 @@ class TestLearningAndGovernanceEndpoints:
 
     def test_historical_bars_and_option_events(self):
         client = TestClient(app)
+        session_id = "cov98-authed-session"
+        authenticated_sessions[session_id] = datetime.now() + timedelta(hours=2)
+        client.cookies.set("dashboard_session", session_id)
 
         # Historical bars exists
         mock_coll = MagicMock()
