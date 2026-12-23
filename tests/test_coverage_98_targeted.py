@@ -477,18 +477,14 @@ class TestMainDashboardGaps:
             res_other = client.post("/api/bot-control/restart")
             assert res_other.status_code == 500
 
-        # 3. Reset bot endpoint
+        # 3. Reset bot endpoint (audit C-2: retired — 410, never calls VM)
         res_bad = client.post("/api/bot-control/reset/bad-name!")
         assert res_bad.status_code == 400
 
         with patch("httpx.AsyncClient.post") as mock_post:
-            mock_post.return_value = MagicMock(status_code=200, json=lambda: {"status": "success"}, raise_for_status=lambda: None)
             res_ok = client.post("/api/bot-control/reset/nvda")
-            assert res_ok.status_code == 200
-
-            mock_post.side_effect = httpx.ConnectError("conn fail")
-            res_err = client.post("/api/bot-control/reset/nvda")
-            assert res_err.status_code == 500
+            assert res_ok.status_code == 410
+            mock_post.assert_not_called()
 
     def test_switch_profile_branches(self, auth_client):
         client, _ = auth_client
