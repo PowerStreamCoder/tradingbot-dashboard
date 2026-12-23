@@ -20,6 +20,7 @@ import os
 import sys
 import json
 import logging
+import threading
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
 from google.cloud import firestore
@@ -361,7 +362,7 @@ def merge_review_state(
 # MAIN RUNNER
 # =============================================================================
 
-def run_stockpicker() -> Optional[Dict[str, Any]]:
+def run_stockpicker(background_feedback: bool = False) -> Optional[Dict[str, Any]]:
     """
     Main entry point for StockPicker execution.
 
@@ -717,22 +718,34 @@ def run_stockpicker() -> Optional[Dict[str, Any]]:
 
         # Step 8: Run closed-loop feedback engine
         logger.info("Step 8: Running closed-loop feedback engine...")
-        try:
-            feedback_results = run_feedback_loop(
-                db,
-                include_alpha_audit=True,
-                include_factor_ic=True,
-                include_execution_summary=True,
-                include_rejection_analysis=True,
-                include_cleanup=True,
-            )
-            result_payload['feedback_loop'] = {
-                'run_at': feedback_results.get('run_at'),
-                'components_run': list(feedback_results.get('components', {}).keys()),
-            }
-            logger.info(f"✓ Feedback engine completed: {list(feedback_results.get('components', {}).keys())}")
-        except Exception as fb_err:
-            logger.warning(f"Feedback engine encountered an error (non-fatal): {fb_err}")
+
+        def _run_feedback():
+            try:
+                feedback_results = run_feedback_loop(
+                    db,
+                    include_alpha_audit=True,
+                    include_factor_ic=True,
+                    include_execution_summary=True,
+                    include_rejection_analysis=True,
+                    include_cleanup=True,
+                )
+                result_payload['feedback_loop'] = {
+                    'run_at': feedback_results.get('run_at'),
+                    'components_run': list(feedback_results.get('components', {}).keys()),
+                }
+                logger.info(f"✓ Feedback engine completed: {list(feedback_results.get('components', {}).keys())}")
+            except Exception as fb_err:
+                logger.warning(f"Feedback engine encountered an error (non-fatal): {fb_err}")
+
+        if background_feedback:
+            # Results are already persisted above; feedback is bookkeeping.
+            # Inline it took ~18s of a 114s run (Cloud Run logs 2026-12-23),
+            # leaving the dashboard spinner waiting on work the user cannot
+            # see and nearly exhausting the request timeout.
+            threading.Thread(target=_run_feedback, name="stockpicker-feedback", daemon=True).start()
+            logger.info("Step 8 deferred: feedback engine running in background thread")
+        else:
+            _run_feedback()
 
         logger.info("=" * 60)
         logger.info("✅ StockPicker state-aware run completed successfully!")
