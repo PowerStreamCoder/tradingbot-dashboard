@@ -158,7 +158,15 @@ def test_is_rth_open_and_closed_directions():
 
 def test_is_us_holiday_fixed_and_weekday_rules():
     assert is_us_holiday(et(2026, 7, 4, 12, 0)) is True       # Independence Day
-    assert is_us_holiday(et(2026, 12, 25, 12, 0)) is True    # Christmas
+    assert is_us_holiday(et(2026, 7, 3, 12, 0)) is True       # Observed Fri (Jul 4 Sat)
+    assert is_us_holiday(et(2027, 7, 5, 12, 0)) is True       # Observed Mon (Jul 4 Sun)
+    assert is_us_holiday(et(2026, 12, 25, 12, 0)) is True     # Christmas
+    assert is_us_holiday(et(2027, 12, 24, 12, 0)) is True     # Observed Fri (Dec 25 Sat)
+    assert is_us_holiday(et(2026, 12, 24, 12, 0)) is False    # Thu Christmas Eve (early close)
+    assert is_us_holiday(et(2026, 1, 2, 12, 0)) is False      # Fri Jan 2 (not observed)
+    assert is_us_holiday(et(2023, 1, 2, 12, 0)) is True       # Mon Jan 2 (Jan 1 Sun)
+    assert is_us_holiday(et(2022, 12, 26, 12, 0)) is True     # Mon Dec 26 (Dec 25 Sun)
+    assert is_us_holiday(et(2026, 12, 26, 12, 0)) is False    # Sat Dec 26 (not observed)
     # Veterans Day (Nov 11) is deliberately not in this calendar — the bots'
     # hand-rolled rules omit it, and the vendored copy must agree.
     assert is_us_holiday(et(2026, 11, 11, 12, 0)) is False

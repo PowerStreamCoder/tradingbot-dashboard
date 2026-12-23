@@ -81,16 +81,14 @@ def warn_if_early_close_table_expiring(now: Optional[date] = None) -> bool:
     return False
 
 
-# Fixed US holidays as (month, day)
+# Fixed US holidays as (month, day) — actual calendar dates only.
+# Weekend observed shifts are gated by weekday in is_us_holiday() so normal
+# weekdays (e.g. Thursday 2026-12-24, an early-close session) are never
+# mistaken for full holiday closures.
 _US_HOLIDAYS_FIXED = {
     (1, 1),   # New Year's Day
-    (1, 2),   # New Year's Day observed (when Jan 1 is Sunday)
-    (7, 3),   # Independence Day observed (when Jul 4 is Saturday)
     (7, 4),   # Independence Day
-    (7, 5),   # Independence Day observed (when Jul 4 is Sunday)
-    (12, 24), # Christmas Eve observed (when Dec 25 is Saturday)
     (12, 25), # Christmas Day
-    (12, 26), # Christmas Day observed (when Dec 25 is Sunday)
 }
 
 # Fixed EU holidays as (month, day)
@@ -106,6 +104,21 @@ def is_us_holiday(ts: datetime) -> bool:
     """Return True if ts falls on a US stock market holiday."""
     md = (ts.month, ts.day)
     if md in _US_HOLIDAYS_FIXED:
+        return True
+    # Observed weekend shifts for fixed US holidays:
+    # - New Year's Day (Jan 1): Mon Jan 2 when Jan 1 is Sunday.
+    #   (NYSE does not observe Jan 1 on Fri Dec 31 when Jan 1 is Saturday.)
+    if md == (1, 2) and ts.weekday() == 0:
+        return True
+    # - Independence Day (Jul 4): Fri Jul 3 if Saturday, Mon Jul 5 if Sunday.
+    if md == (7, 3) and ts.weekday() == 4:
+        return True
+    if md == (7, 5) and ts.weekday() == 0:
+        return True
+    # - Christmas Day (Dec 25): Fri Dec 24 if Saturday, Mon Dec 26 if Sunday.
+    if md == (12, 24) and ts.weekday() == 4:
+        return True
+    if md == (12, 26) and ts.weekday() == 0:
         return True
     # MLK Day: 3rd Monday of January
     if ts.month == 1 and ts.weekday() == 0 and 15 <= ts.day <= 21:
