@@ -54,9 +54,12 @@ def test_logging_helper(caplog):
 
 
 def test_early_close_guards_cover_holiday_and_fallback_friday():
-    # 2026-12-24 is in the table but is also a fixed holiday tuple.
-    assert mh.is_us_holiday(et_et(2026, 12, 24)) is True
-    assert mh.is_us_early_close(et_et(2026, 12, 24)) is False
+    # 2026-12-24 is Thursday (Dec 25 is Friday): 13:00 ET early-close session.
+    assert mh.is_us_holiday(et_et(2026, 12, 24)) is False
+    assert mh.is_us_early_close(et_et(2026, 12, 24)) is True
+    # 2027-12-24 is Friday (Dec 25 is Saturday): observed Christmas holiday closure.
+    assert mh.is_us_holiday(et_et(2027, 12, 24)) is True
+    assert mh.is_us_early_close(et_et(2027, 12, 24)) is False
     # 2025-11-28 is the Friday after Thanksgiving but outside the versioned table.
     assert mh.is_us_early_close(et_et(2025, 11, 28)) is True
 
