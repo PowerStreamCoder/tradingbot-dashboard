@@ -170,7 +170,8 @@ async function runStockPickerNow() {
                 <td colspan="8" class="sp-table-loading" style="padding: 48px 16px; text-align: center;">
                     <div class="sp-spinner"></div>
                     <div style="margin-top: 14px; font-weight: 600; font-size: 1.1em; color: #38bdf8;">🔄 Scanning dual-track markets with live data feeds...</div>
-                    <div style="margin-top: 6px; font-size: 0.88em; color: #94a3b8;">Analyzing SEC EDGAR filings, Finnhub fundamentals & live options chains. Results will update automatically.</div>
+                    <div style="margin-top: 6px; font-size: 0.88em; color: #94a3b8;">Analyzing SEC EDGAR filings, Finnhub fundamentals &amp; live options chains. Results will update automatically.</div>
+                    <div id="sp-run-elapsed" style="margin-top: 6px; font-size: 0.88em; color: #94a3b8;">⏱️ Elapsed 0s · typical scan 1–3 minutes</div>
                 </td>
             </tr>
         `;
@@ -180,6 +181,15 @@ async function runStockPickerNow() {
     showToast('🔄 Scanning dual-track markets with Gemini Flash & alternative data...', 'info');
 
     let succeeded = false;
+    // Elapsed counter so the spinner visibly progresses during the 1-3 min
+    // scan instead of looking frozen ("runs forever, no results").
+    const runStartedAt = Date.now();
+    const elapsedEl = document.getElementById('sp-run-elapsed');
+    const elapsedTimer = setInterval(() => {
+        if (elapsedEl) {
+            elapsedEl.textContent = `⏱️ Elapsed ${Math.floor((Date.now() - runStartedAt) / 1000)}s · typical scan 1–3 minutes`;
+        }
+    }, 1000);
     try {
         const response = await fetch('/api/stock-picks/run', {
             method: 'POST',
@@ -236,6 +246,7 @@ async function runStockPickerNow() {
         console.error('Failed to run StockPicker:', error);
         showToast(`❌ Failed to run StockPicker: ${error.message}`, 'error');
     } finally {
+        clearInterval(elapsedTimer);
         isRunningStockPicker = false;
         if (runButton) {
             runButton.disabled = false;

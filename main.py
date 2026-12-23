@@ -5546,7 +5546,7 @@ async def run_stock_picker(request: Request):
     Features:
     - Concurrency control (only one run at a time globally)
     - Rate limiting (10 runs per hour per user)
-    - Timeout (120 seconds max)
+    - Timeout (180 seconds max)
     - Invalidates cache after successful run
 
     Returns:
@@ -5623,7 +5623,13 @@ async def run_stock_picker(request: Request):
         from stockpicker.runner import run_stockpicker
 
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(_stockpicker_executor, run_stockpicker)
+        # Feedback engine is bookkeeping after Firestore write; run it in the
+        # runner's own background thread so this request returns as soon as
+        # picks are persisted (saves ~18s; see runner Step 8).
+        future = loop.run_in_executor(
+            _stockpicker_executor,
+            lambda: run_stockpicker(background_feedback=True),
+        )
     except Exception:
         # Could not even start the run - release the slot we just claimed,
         # otherwise every subsequent run would be rejected with 409 forever.
@@ -5641,12 +5647,13 @@ async def run_stock_picker(request: Request):
     try:
         logger.info(f"Manual StockPicker run triggered by session: {session_id[:10]}...")
 
-        # Run in thread pool with 120-second timeout.
+        # Run in thread pool with 180-second timeout (a 2026-12-23 run took
+        # 114s against the old 120s limit; Cloud Run request timeout is 300s).
         # asyncio.shield() prevents wait_for() from cancelling the underlying
         # future, keeping the done-callback tied to real thread completion.
         picks = await asyncio.wait_for(
             asyncio.shield(future),
-            timeout=120.0
+            timeout=180.0
         )
 
         duration = round(time.time() - start_time, 2)
@@ -5691,13 +5698,13 @@ async def run_stock_picker(request: Request):
     except asyncio.TimeoutError:
         # Timeout after 2 minutes
         duration = round(time.time() - start_time, 2)
-        logger.error(f"StockPicker run exceeded 120-second timeout (ran for {duration}s)")
+        logger.error(f"StockPicker run exceeded 180-second timeout (ran for {duration}s)")
 
         return {
             'status': 'error',
             'picks': [],
             'pick_count': 0,
-            'message': f'StockPicker run exceeded 2-minute timeout (ran for {duration}s). '
+            'message': f'StockPicker run exceeded 3-minute timeout (ran for {duration}s). '
                       'This may indicate an issue with external APIs.',
             'duration_seconds': duration
         }
@@ -5717,7 +5724,7 @@ async def run_stock_picker(request: Request):
 
     # NOTE: no `finally` clause here. _stockpicker_running is released by the
     # done-callback registered above, i.e. only once the runner thread has
-    # genuinely finished (including after a 120s timeout, where the thread
+    # genuinely finished (including after a 180s timeout, where the thread
     # keeps running in the background and must keep holding the slot).
 
 
