@@ -155,7 +155,13 @@ jobs:
       - name: Smoke test - Bot Control Profile Proxy (Issue #97 / #113)
         run: |
           echo "Testing bot-control proxy at ${{ steps.service_url.outputs.url }}/api/bot-control/current-profile..."
-          HTTP_STATUS=$(curl -s -o /tmp/profile_resp.json -w "%{http_code}" "${{ steps.service_url.outputs.url }}/api/bot-control/current-profile")
+          # Audit H-3: current-profile is no longer session-exempt, so the smoke
+          # test authenticates with the machine API key. Requires
+          # roles/secretmanager.secretAccessor on BOT_CONTROL_API_KEY for the
+          # github-actions-deploy service account (one-time grant, see PR #254).
+          BOT_CONTROL_API_KEY=$(gcloud secrets versions access latest --secret=BOT_CONTROL_API_KEY)
+          HTTP_STATUS=$(curl -s -o /tmp/profile_resp.json -w "%{http_code}" -H "X-API-Key: $BOT_CONTROL_API_KEY" "${{ steps.service_url.outputs.url }}/api/bot-control/current-profile")
+          unset BOT_CONTROL_API_KEY
           echo "HTTP Status: $HTTP_STATUS"
           echo "Response body:"
           cat /tmp/profile_resp.json
