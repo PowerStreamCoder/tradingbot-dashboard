@@ -38,6 +38,8 @@ const ALLOWED_AUTO_REFRESH_MS = [0, 30000, 60000, 300000]; // Off / 30s / 1m / 5
 let autoRefreshTimer = null;
 let autoRefreshMs = DEFAULT_AUTO_REFRESH_MS;
 let isLoading = false; // in-flight guard: never stack overlapping requests
+let perfAbortController = null; // aborted by the safety timeout so isLoading can never wedge
+const PERF_FETCH_TIMEOUT_MS = 30000;
 
 // =============================================================================
 // PERFORMANCE SECTION & TILE LOADING INDICATOR SYSTEM
@@ -186,15 +188,21 @@ function beginPerformanceLoading(reason = 'initial') {
     // 4. Set table and container placeholders
     setPerformanceLoadingPlaceholders();
 
-    // 5. Safety timeout to prevent any indicator from staying stuck indefinitely
+    // 5. Safety timeout to prevent any indicator from staying stuck
+    // indefinitely. Aligned with the fetch abort timeout: aborting the
+    // in-flight request guarantees isLoading resets via finally, so the
+    // auto-refresh guard can never wedge on a hung request.
     setTimeout(() => {
         if (activeLoadToken === currentToken && pendingPerfSections.size > 0) {
             pendingPerfSections.forEach(secKey => {
                 completePerfSectionLoading(secKey, true);
             });
             finishProgressBar();
+            if (perfAbortController) {
+                perfAbortController.abort();
+            }
         }
-    }, 15000);
+    }, PERF_FETCH_TIMEOUT_MS);
 
     return currentToken;
 }
@@ -673,7 +681,18 @@ async function loadPerformanceData(force = false, isSilent = false, reason = '')
             url += `&force=1&_t=${Date.now()}`;
             opts.cache = 'no-store';
         }
-        const res = await fetch(url, opts);
+        perfAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let fetchTimeoutId = null;
+        if (perfAbortController) {
+            opts.signal = perfAbortController.signal;
+            fetchTimeoutId = setTimeout(() => perfAbortController.abort(), PERF_FETCH_TIMEOUT_MS);
+        }
+        let res;
+        try {
+            res = await fetch(url, opts);
+        } finally {
+            if (fetchTimeoutId) clearTimeout(fetchTimeoutId);
+        }
         if (!res.ok) throw new Error(`HTTP error ${res.status}`);
         const data = await res.json();
         lastPerformanceData = data;
@@ -701,7 +720,7 @@ async function loadPerformanceData(force = false, isSilent = false, reason = '')
         renderBenchmarkChart(data.scorecard);
         completePerfSectionLoading('radar');
 
-        updateBenchmarkBadge(data.executive_kpis);
+        updateBenchmarkBadge(data.executive_kpis, data.machinery);
         renderFreshness(data);
 
         if (syncStatus) syncStatus.innerText = 'Live Feed Connected';
@@ -782,12 +801,33 @@ function refreshPerformance() {
     loadPerformanceData(true);
 }
 
-function updateBenchmarkBadge(kpis) {
+function updateBenchmarkBadge(kpis, machinery) {
     const badge = document.getElementById('buyHoldBadge');
-    if (!badge || !kpis) return;
-    const basis = (kpis.metrics_basis && kpis.metrics_basis['capital.benchmark_mdd']) || 'unavailable';
-    const suffix = basis === 'measured' ? '' : ' (no history)';
-    badge.innerText = `${currentBenchmark} Benchmark${suffix}`;
+    if (badge && kpis) {
+        const basis = (kpis.metrics_basis && kpis.metrics_basis['capital.benchmark_mdd']) || 'unavailable';
+        const suffix = basis === 'measured' ? '' : ' (no history)';
+        badge.innerText = `${currentBenchmark} Benchmark${suffix}`;
+    }
+    // Machinery verdicts are only as representative as the telemetry actually
+    // sampled — surface its real window and order sample on the badge instead
+    // of implying full-period coverage.
+    const machBadge = document.getElementById('machineryScopeBadge');
+    if (machBadge && machinery) {
+        machBadge.innerText = machinery.scope_note || machBadge.innerText;
+        const fmtDay = (iso) => {
+            if (!iso) return null;
+            const d = new Date(iso);
+            return isNaN(d.getTime()) ? null : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+        };
+        const startDay = fmtDay(machinery.window_start);
+        const endDay = fmtDay(machinery.window_end);
+        const parts = [];
+        if (startDay && endDay) parts.push(`Telemetry ${startDay} – ${endDay}`);
+        if (machinery.order_count != null) parts.push(`${machinery.order_count} orders`);
+        if (machinery.interval_count != null) parts.push(`${machinery.interval_count} intervals`);
+        if (parts.length) machBadge.innerText = `${machBadge.innerText} · ${parts.join(' · ')}`;
+        machBadge.title = machinery.scope_note || '';
+    }
 }
 
 function renderScorecard(scorecard) {
@@ -904,7 +944,7 @@ function renderBenchmarkTable(tableId, list) {
                 <div style="font-weight: 600; color: #f8fafc;">${escapeHtml(m.name)}</div>
                 <div style="font-size: 0.75rem; color: #94a3b8; margin-top: 0.2rem;">${escapeHtml(m.description)}</div>
             </td>
-            <td class="font-mono" style="font-weight: 700; color: ${valueColor};">${m.engine_formatted ? escapeHtml(m.engine_formatted) : NOT_AVAILABLE}</td>
+            <td class="font-mono" style="font-weight: 700; color: ${valueColor};">${m.engine_formatted ? escapeHtml(m.engine_formatted) : NOT_AVAILABLE}${m.sample_size != null ? ` <span style="font-size:0.72rem; color:#94a3b8; font-weight:400;" title="Effective sample behind this value">(n=${escapeHtml(m.sample_size)})</span>` : ''}</td>
             <td class="font-mono" style="color: #94a3b8;">${m.benchmark_formatted ? escapeHtml(m.benchmark_formatted) : NOT_AVAILABLE}</td>
             <td>
                 <span class="status-pill status-${escapeHtml(status)}">${escapeHtml(m.status)}</span>

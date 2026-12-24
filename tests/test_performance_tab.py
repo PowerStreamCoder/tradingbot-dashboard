@@ -1458,10 +1458,11 @@ def test_calculate_engine_performance_without_execution_metrics_defaults():
     assert sec_metrics["Order Fill Rate"].status == "UNMEASURED"
     assert sec_metrics["Order Fill Rate"].data_basis == "unavailable"
 
-    # Machinery report is unmeasured
+    # Machinery report is unmeasured (7 legacy rows, with tick-to-trade split
+    # into signal-age + execution-duration informational rows = 8)
     assert res.machinery.is_available is False
     assert res.machinery.data_basis == "unavailable"
-    assert len(res.machinery.metrics) == 7
+    assert len(res.machinery.metrics) == 8
     for m in res.machinery.metrics:
         assert m.status == "UNMEASURED"
         assert m.engine_formatted == "--"
@@ -1547,25 +1548,33 @@ def test_calculate_engine_performance_with_populated_execution_metrics():
     )
 
     # 1. E/Q: Eff spread = 2 * (0.01 + 0.02 + 0.05) = 0.16. Quoted = 0.04 + 0.06 + 0.05 = 0.15. Ratio = (0.16 / 0.15) * 100 = 106.7%
+    # With only 3 orders the values are still measured and displayed, but the
+    # basis is insufficient_sample and no BEATING/LAGGING verdict is issued
+    # (MIN_EXECUTION_ORDERS_FOR_VERDICT) — a handful of orders cannot fail an
+    # institutional standard.
     assert res.executive_kpis.effective_over_quoted_ratio_pct == 106.7
-    assert res.executive_kpis.metrics_basis["execution.effective_over_quoted"] == "measured"
+    assert res.executive_kpis.metrics_basis["execution.effective_over_quoted"] == "insufficient_sample"
 
     # 2. Rejection rate: 1 failed out of 3 = 33.33%
     assert res.executive_kpis.rejection_rate_pct == 33.33
-    assert res.executive_kpis.metrics_basis["execution.rejection_rate"] == "measured"
+    assert res.executive_kpis.metrics_basis["execution.rejection_rate"] == "insufficient_sample"
 
     # 3. Fill rate: 2 succeeded out of 3 = 66.67%
     assert res.executive_kpis.fill_rate_pct == 66.67
-    assert res.executive_kpis.metrics_basis["execution.fill_rate"] == "measured"
+    assert res.executive_kpis.metrics_basis["execution.fill_rate"] == "insufficient_sample"
 
-    # SEC Rule 605 table has measured metrics
+    # SEC Rule 605 table has measured-but-insufficient metrics at this sample size
     sec_metrics = {m.name: m for m in res.benchmarks.sec_rule_605}
-    assert sec_metrics["Effective-over-Quoted (E/Q) Spread Ratio"].data_basis == "measured"
+    assert sec_metrics["Effective-over-Quoted (E/Q) Spread Ratio"].data_basis == "insufficient_sample"
     assert sec_metrics["Effective-over-Quoted (E/Q) Spread Ratio"].engine_formatted == "106.7%"
-    assert sec_metrics["Order Rejection Rate"].data_basis == "measured"
+    assert sec_metrics["Effective-over-Quoted (E/Q) Spread Ratio"].status == "UNMEASURED"
+    assert sec_metrics["Effective-over-Quoted (E/Q) Spread Ratio"].sample_size == 3
+    assert sec_metrics["Order Rejection Rate"].data_basis == "insufficient_sample"
     assert sec_metrics["Order Rejection Rate"].engine_formatted == "33.33%"
-    assert sec_metrics["Order Fill Rate"].data_basis == "measured"
+    assert sec_metrics["Order Rejection Rate"].status == "UNMEASURED"
+    assert sec_metrics["Order Fill Rate"].data_basis == "insufficient_sample"
     assert sec_metrics["Order Fill Rate"].engine_formatted == "66.7%"
+    assert sec_metrics["Order Fill Rate"].status == "UNMEASURED"
 
     # Machinery section is measured and populated
     assert res.machinery.is_available is True
@@ -1580,10 +1589,13 @@ def test_calculate_engine_performance_with_populated_execution_metrics():
     assert res.machinery.reconciliation_events == 0
     assert res.machinery.broker_quote_calls == 0
     assert res.machinery.cascade_evaluations == 120
-    assert len(res.machinery.metrics) == 7
+    # Tick-to-trade split into two informational rows (no DMA SLA verdict).
+    assert len(res.machinery.metrics) == 8
 
     mach_dict = {m.name: m for m in res.machinery.metrics}
-    assert mach_dict["Tick-to-Trade Latency"].data_basis == "measured"
+    assert mach_dict["Signal Age (Entry Confirmation Delay)"].data_basis == "measured"
+    assert mach_dict["Signal Age (Entry Confirmation Delay)"].status == "UNMEASURED"
+    assert mach_dict["Execution Duration (Limit-Escalation Dwell)"].data_basis == "measured"
     assert mach_dict["Tail Latency & Jitter (p99)"].data_basis == "measured"
     assert mach_dict["Adverse Selection / Markout (+30s)"].data_basis == "measured"
     assert mach_dict["Order-State Reconciliation Lag"].status == "BEATING"
@@ -1668,7 +1680,7 @@ def test_strategy_lock_hold_absent_without_probe():
         period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
         execution_metrics_data=metrics,
     )
-    assert len(res.machinery.metrics) == 7
+    assert len(res.machinery.metrics) == 8
     assert not any(m.name == "Strategy Lock Hold (F5)" for m in res.machinery.metrics)
 
 
@@ -1945,7 +1957,9 @@ def test_cascade_phase_breakdown_names_the_f5_tail():
 
 
 def test_cascade_phase_budget_is_microseconds_not_milliseconds():
-    """Issue #146 F5: 600 µs phase p99 must be LAGGING under a 500 µs budget."""
+    """F5 gate alignment: a phase p99 above the whole-cascade 500 ms budget
+    is LAGGING; the old 500 µs per-phase budget was a 1000x units error
+    against the bots' own cascade_f5_gate.py (p99 <= 500 ms)."""
     def _phase(p99_ns):
         return [{
             "type": "interval",
@@ -1970,12 +1984,12 @@ def test_cascade_phase_budget_is_microseconds_not_milliseconds():
         return next(m for m in res.machinery.metrics
                     if m.name == "Cascade Phase · Option Mark Refresh")
 
-    over = _row(600_000)  # 600 µs
-    under = _row(400_000)  # 400 µs
+    over = _row(600_000_000)  # 600 ms phase p99 alone exceeds the F5 budget
+    under = _row(400_000_000)  # 400 ms phase p99 within the F5 budget
     assert over.status == "LAGGING"
     assert under.status == "BEATING"
-    assert over.benchmark_formatted == "< 500 µs p99"
-    assert over.benchmark_value == 500.0
+    assert over.benchmark_formatted == "≤ 500 ms p99 (F5)"
+    assert over.benchmark_value == 500_000.0
 
     # A scope with no phased latency series adds zero phase rows.
     # Clear the module cache first: the call above cached a NVDA/1M response.
@@ -2485,6 +2499,8 @@ def test_cold_read_scoping_superset_reuse_and_delta_refresh(test_client):
             main._execution_metrics_cache['timestamp'][(1200, "")] = datetime.now() - timedelta(seconds=999)
         em_doc_new = MagicMock(exists=True)
         em_doc_new.to_dict.return_value = {"symbol": "NVDA", "ts": "2026-10-21T14:00:00Z", "snapshot": {}}
+        # Stratified loader: where(ts>=).where(ts<).order_by().limit().stream()
+        mock_em_ref.where.return_value.where.return_value.order_by.return_value.limit.return_value.stream.return_value = [em_doc_new]
         mock_em_ref.where.return_value.order_by.return_value.limit.return_value.stream.return_value = [em_doc_new]
         refreshed_em = main._get_execution_metrics_cached(limit=1200, start_ts=None)
         assert len(refreshed_em) == 3
@@ -2564,7 +2580,7 @@ def test_performance_routes_disable_browser_cache_and_bump_js_version(test_clien
     page = test_client.get("/performance")
     assert page.status_code == 200
     assert "no-store" in page.headers.get("cache-control", "")
-    assert "performance.js?v=2.0.1" in page.text
+    assert "performance.js?v=2.0.2" in page.text
 
     async def fake_history(days=60, response=None):
         return {"trades": _make_adequate_trades(n=14, days=12)}
@@ -2576,3 +2592,202 @@ def test_performance_routes_disable_browser_cache_and_bump_js_version(test_clien
         api = test_client.get("/api/engine-performance?period=YTD&mode=all&bot=ALL&benchmark=SPY")
     assert api.status_code == 200
     assert "no-store" in api.headers.get("cache-control", "")
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: performance-tab lagging-bug investigation (2026-12-24)
+# ---------------------------------------------------------------------------
+
+def test_return_series_trimmed_to_first_trade_period_invariant():
+    """Identical trades must not score differently under YTD vs ALL.
+
+    Pre-fix, the daily series zero-filled from the *period* start (2020 for
+    ALL) with the risk-free rate subtracted on every idle day, so ALL showed
+    Sharpe -8.00 for the same trades that scored -4.12 under YTD.
+    """
+    trades = _make_adequate_trades(n=30, days=30)
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 50000.0}]
+    res_ytd = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="YTD", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    pe.clear_performance_cache()
+    res_all = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="ALL", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    assert res_ytd.executive_kpis.annualized_sharpe is not None
+    assert res_all.executive_kpis.annualized_sharpe == res_ytd.executive_kpis.annualized_sharpe
+    assert res_all.executive_kpis.sortino_ratio == res_ytd.executive_kpis.sortino_ratio
+
+
+def test_broker_quote_calls_sums_interval_deltas_not_cumulative_max():
+    """broker_quote_calls_total is cumulative; the old max() reported the
+    all-time total identically in every period/mode window."""
+    metrics = {"intervals": [
+        {
+            "symbol": "NVDA", "ts": "2026-10-20T14:00:00Z",
+            "counters": {},
+            "latency": {},
+            "broker_quote_calls_total": 100,
+            "broker_quote_calls_interval": 30,
+        },
+        {
+            "symbol": "NVDA", "ts": "2026-10-20T15:00:00Z",
+            "counters": {},
+            "latency": {},
+            "broker_quote_calls_total": 148,
+            "broker_quote_calls_interval": 48,
+        },
+    ]}
+    res = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[],
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+        execution_metrics_data=metrics,
+    )
+    assert res.machinery.broker_quote_calls == 78  # 30 + 48, not max(total)=148
+
+
+def test_absent_counter_is_unmeasured_not_zero():
+    """A counter absent from every snapshot must not fabricate a measured 0."""
+    metrics = {"intervals": [{
+        "symbol": "NVDA", "ts": "2026-10-20T14:00:00Z",
+        "snapshot": {
+            "symbol": "NVDA",
+            "counters": {"cascade_evaluations": 5},  # no reconciliation_events
+            "latency": {"cascade_ns": {"count": 5, "mean": 1000.0, "p99": 2000.0}},
+        },
+    }]}
+    res = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[],
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+        execution_metrics_data=metrics,
+    )
+    assert res.machinery.reconciliation_events is None
+    row = next(m for m in res.machinery.metrics if m.name == "Order-State Reconciliation Lag")
+    assert row.status == "UNMEASURED"
+
+
+def test_execution_metrics_mode_filtering():
+    """Paper-stamped telemetry must not appear in a live-mode view."""
+    metrics = {"intervals": [{
+        "symbol": "NVDA", "ts": "2026-10-20T14:00:00Z", "trading_mode": "paper",
+        "snapshot": {
+            "symbol": "NVDA", "trading_mode": "paper",
+            "counters": {"cascade_evaluations": 50, "orders_submitted": 30, "flush_errors": 0},
+            "latency": {"cascade_ns": {"count": 50, "mean": 1000.0, "p99": 2000.0}},
+        },
+    }]}
+    res_live = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[],
+        period="1M", bot_scope="ALL", mode="live", now=FIXED_NOW,
+        execution_metrics_data=metrics,
+    )
+    assert res_live.machinery.is_available is False
+    assert res_live.executive_kpis.fill_rate_pct is None
+
+    pe.clear_performance_cache()
+    res_paper = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[],
+        period="1M", bot_scope="ALL", mode="paper", now=FIXED_NOW,
+        execution_metrics_data=metrics,
+    )
+    assert res_paper.machinery.is_available is True
+    assert res_paper.executive_kpis.fill_rate_pct == 100.0
+
+
+def _make_orders(n_success, n_failed, n_market_fallback_fills=0, n_pre_submit=0):
+    orders = []
+    for i in range(n_success):
+        orders.append({
+            "symbol": "NVDA", "ts": f"2026-10-20T14:{i:02d}:00Z",
+            "spread_at_execution": 0.04, "slippage": 0.01,
+            "success": True, "timeout": False, "market_fallback": False,
+        })
+    for i in range(n_market_fallback_fills):
+        orders.append({
+            "symbol": "NVDA", "ts": f"2026-10-20T15:{i:02d}:00Z",
+            "spread_at_execution": 0.04, "slippage": 0.01,
+            "success": True, "timeout": False, "market_fallback": True,
+        })
+    for i in range(n_failed):
+        orders.append({
+            "symbol": "NVDA", "ts": f"2026-10-20T16:{i:02d}:00Z",
+            "spread_at_execution": 0.04, "slippage": 0.01,
+            "success": False, "timeout": True, "market_fallback": False,
+            "broker_rejected": True,
+        })
+    for i in range(n_pre_submit):
+        orders.append({
+            "symbol": "NVDA", "ts": f"2026-10-20T17:{i:02d}:00Z",
+            "spread_at_execution": 0.04, "slippage": 0.01,
+            "success": False, "timeout": False, "market_fallback": False,
+            "pre_submit_failure": True,
+        })
+    return orders
+
+
+def test_order_metrics_measured_at_sufficient_sample():
+    """At >=20 submitted orders the SEC 605 verdicts are issued (basis measured)."""
+    orders = _make_orders(n_success=27, n_failed=1, n_market_fallback_fills=2)
+    res = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[],
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+        execution_metrics_data={"orders": orders},
+    )
+    assert res.machinery.order_count == 30
+    assert res.machinery.eq_sample_size == 30
+    assert res.executive_kpis.metrics_basis["execution.effective_over_quoted"] == "measured"
+    assert res.executive_kpis.metrics_basis["execution.fill_rate"] == "measured"
+    sec = {m.name: m for m in res.benchmarks.sec_rule_605}
+    assert sec["Effective-over-Quoted (E/Q) Spread Ratio"].data_basis == "measured"
+    assert sec["Effective-over-Quoted (E/Q) Spread Ratio"].sample_size == 30
+    # E/Q = 2*|0.01| / 0.04 = 50% -> BEATING vs the <100% standard
+    assert sec["Effective-over-Quoted (E/Q) Spread Ratio"].status == "BEATING"
+    # Fill 29/30 = 96.7% -> LAGGING vs >98%, rejection 1/30 -> LAGGING vs <0.10%
+    assert sec["Order Fill Rate"].status == "LAGGING"
+    assert sec["Order Rejection Rate"].status == "LAGGING"
+
+
+def test_rejection_excludes_pre_submit_and_market_fallback_fills():
+    """Market-fallback fills are fills; pre-submit failures never reached the
+    broker and leave both denominators."""
+    orders = _make_orders(
+        n_success=26, n_failed=1, n_market_fallback_fills=2, n_pre_submit=1,
+    )
+    res = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[],
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+        execution_metrics_data={"orders": orders},
+    )
+    # Denominator 29 (30 - 1 pre-submit); filled 28, rejected 1.
+    assert res.executive_kpis.fill_rate_pct == round(28 / 29 * 100.0, 2)
+    assert res.executive_kpis.rejection_rate_pct == round(1 / 29 * 100.0, 2)
+
+
+def test_negative_cost_drag_does_not_earn_perfect_cost_score():
+    """Favourable slippage (negative drag) clamps to zero drag for scoring."""
+    assert score_execution_quality(None, None, -31.3) == score_execution_quality(None, None, 0.0)
+    assert pe._cap_score_without_risk(93, None) == 77
+    assert pe._cap_score_without_risk(93, 50) == 93
+    assert pe._cap_score_without_risk(None, None) is None
+
+
+def test_standalone_execution_orders_stream_supplies_order_sample():
+    """Orders from the standalone execution_orders stream (not embedded in
+    sampled interval docs) drive the SEC 605 order metrics, de-duplicated
+    against embedded copies."""
+    embedded = _make_orders(n_success=2, n_failed=0)
+    standalone = _make_orders(n_success=27, n_failed=1, n_market_fallback_fills=2)
+    # First two standalone records are the same orders as the embedded ones.
+    standalone = [dict(o) for o in standalone]
+    standalone[0] = dict(embedded[0])
+    standalone[1] = dict(embedded[1])
+    res = calculate_engine_performance(
+        trades=[], bot_overview_data={}, bot_configs=[],
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+        execution_metrics_data={"orders": embedded},
+        execution_orders_data=standalone,
+    )
+    assert res.machinery.order_count == 30
+    assert res.executive_kpis.metrics_basis["execution.fill_rate"] == "measured"
