@@ -893,7 +893,10 @@ def _extract_quantity(trade: Dict[str, Any]) -> Optional[float]:
 def _is_fill_confirmed(trade: Dict[str, Any]) -> Optional[bool]:
     """Return whether the exit price is backed by a real IBKR execution.
 
-    ``True``  -> explicit ``ibkr_execution`` provenance (confirmed).
+    ``True``  -> explicit ``ibkr_execution`` provenance (confirmed), or
+    ``reconciled_ibkr_execution`` (price corrected from broker executions
+    after the fact — broker-verified, so confirmed despite a stale
+    ``unconfirmedFill`` flag from the original booking).
     ``False`` -> explicitly flagged as a signal-price fallback (unconfirmed).
     ``None``  -> no provenance recorded (legacy trade / unmeasured).
 
@@ -901,15 +904,18 @@ def _is_fill_confirmed(trade: Dict[str, Any]) -> Optional[bool]:
     confirmed would fabricate a 100% fill-confirmation rate for trades the
     engine cannot actually verify (Issue #146 F2).
     """
-    if trade.get("unconfirmedFill") is True:
-        return False
     meta = trade.get("analysis_metadata")
-    if isinstance(meta, dict) and meta.get("unconfirmed_fill") is True:
-        return False
-
     source = trade.get("exitPriceSource")
     if source is None and isinstance(meta, dict):
         source = meta.get("exit_price_source")
+    if source == "reconciled_ibkr_execution":
+        return True
+
+    if trade.get("unconfirmedFill") is True:
+        return False
+    if isinstance(meta, dict) and meta.get("unconfirmed_fill") is True:
+        return False
+
     if source == "signal_price" or source == "signal_fallback":
         return False
     if source == "ibkr_execution":

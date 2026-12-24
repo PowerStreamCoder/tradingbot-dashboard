@@ -299,6 +299,15 @@ def test_is_fill_confirmed_variants():
     assert _is_fill_confirmed({"exitPriceSource": "signal_price"}) is False
     assert _is_fill_confirmed({"exitPriceSource": "ibkr_execution"}) is True
     assert _is_fill_confirmed({"analysis_metadata": {"exit_price_source": "ibkr_execution"}}) is True
+    # Broker-verified repairs count confirmed even though the original
+    # booking left unconfirmedFill=True on the document.
+    assert _is_fill_confirmed({"exitPriceSource": "reconciled_ibkr_execution"}) is True
+    assert _is_fill_confirmed({
+        "exitPriceSource": "reconciled_ibkr_execution", "unconfirmedFill": True,
+    }) is True
+    assert _is_fill_confirmed({
+        "analysis_metadata": {"exit_price_source": "reconciled_ibkr_execution"},
+    }) is True
 
 
 def test_fill_confirmation_unmeasured_without_provenance():
