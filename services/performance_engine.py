@@ -327,11 +327,22 @@ class BotPerformanceRecord(BaseModel):
     trading_mode: str
     status: str
     allocated_capital: float
+    # ``trades_count`` counts CLOSED POSITIONS (legs grouped by entry order).
+    # ``legs_count`` is the raw trade-document count; the difference is
+    # scale-out trim legs. Partial-only positions (no terminal leg) are
+    # excluded from closed-position metrics and reported separately.
     trades_count: int
+    legs_count: int = 0
+    partial_only_count: int = 0
+    partial_only_pnl: float = 0.0
     winning_trades: int
     losing_trades: int
     win_rate_pct: float
     profit_factor: Optional[float] = None
+    # Profit factor on pre-expense gross P&L (pnl_breakdown persisted by the
+    # bots). None until every closed leg carries a breakdown — the headline
+    # profit_factor above is net of the bots' expense_rate haircut on wins.
+    gross_profit_factor: Optional[float] = None
     payoff_ratio: Optional[float] = None
     expectancy_dollars: float = 0.0
     expectancy_pct: float = 0.0
@@ -380,9 +391,15 @@ class EngineDiagnosticFinding(BaseModel):
 class ExecutivePerformanceKPIs(BaseModel):
     nav: float
     total_net_pnl: float
+    # Closed positions (legs grouped by entry order); total_legs is the raw
+    # trade-document count including scale-out trim legs.
     total_trades: int
+    total_legs: int = 0
+    partial_only_count: int = 0
+    partial_only_pnl: float = 0.0
     win_rate_pct: float
     profit_factor: Optional[float] = None
+    gross_profit_factor: Optional[float] = None
     payoff_ratio: Optional[float] = None
     expectancy_dollars: float = 0.0
     annualized_sharpe: Optional[float] = None
@@ -888,6 +905,119 @@ def _extract_quantity(trade: Dict[str, Any]) -> Optional[float]:
         except (ValueError, TypeError):
             return None
     return None
+
+
+_PARTIAL_REASON_MARKERS = ("scale_out_partial", "partial_scale_out", "partial_exit")
+
+
+def _is_partial_reason(reason: Any) -> bool:
+    """True when an exit reason designates a partial (trim) leg."""
+    if not isinstance(reason, str):
+        return False
+    lowered = reason.lower()
+    return any(marker in lowered for marker in _PARTIAL_REASON_MARKERS)
+
+
+def _leg_reason(trade: Dict[str, Any]) -> str:
+    reason = trade.get("reason") or trade.get("exitReason") or trade.get("exit_reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason
+    meta = trade.get("analysis_metadata")
+    if isinstance(meta, dict) and isinstance(meta.get("exit_reason"), str):
+        return meta["exit_reason"]
+    return ""
+
+
+def _position_key(trade: Dict[str, Any]) -> Any:
+    """Group key identifying the position a trade leg belongs to.
+
+    Primary: entry order id (all legs of one position share it). Fallback:
+    (entryTime, bucket_id) for legacy legs without an entry order id. Legs
+    with neither are unique per document so they are never merged.
+    """
+    entry_oid = trade.get("entryOrderId")
+    if entry_oid is None:
+        entry_oid = trade.get("entry_order_id")
+    if entry_oid is not None and str(entry_oid).strip() != "":
+        # Entry-date suffix guards against recycled broker order ids merging
+        # unrelated positions months apart; legs of one position share the
+        # exact entry timestamp.
+        _meta0 = trade.get("analysis_metadata")
+        _meta0 = _meta0 if isinstance(_meta0, dict) else {}
+        _entry_ts = str(trade.get("entryTime") or _meta0.get("entry_time") or "")
+        return ("oid", str(entry_oid), _entry_ts[:10])
+    meta = trade.get("analysis_metadata")
+    meta = meta if isinstance(meta, dict) else {}
+    entry_time = trade.get("entryTime") or meta.get("entry_time")
+    if entry_time:
+        bucket_id = meta.get("bucket_id", trade.get("bucketId"))
+        return ("et", str(entry_time), str(bucket_id))
+    return ("doc", id(trade))
+
+
+def _leg_gross_pnl(trade: Dict[str, Any]) -> Optional[float]:
+    """Pre-expense gross P&L of one leg from its persisted pnl_breakdown."""
+    breakdown = trade.get("pnl_breakdown")
+    if not isinstance(breakdown, dict):
+        return None
+    total = 0.0
+    seen = False
+    for key in ("stock_gross", "option_pnl"):
+        value = breakdown.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+            total += float(value)
+            seen = True
+    return total if seen else None
+
+
+def _position_commission(legs: List[Dict[str, Any]]) -> float:
+    """Commission for ONE position (not per leg).
+
+    Legs with an explicitly recorded commission/IBKR commission are summed
+    (they are actuals); otherwise the estimate is computed once on the
+    position's total quantity instead of the $2 minimum being charged per
+    leg. Mirrors ``estimate_trade_commission`` fallback economics.
+    """
+    total_qty = 0.0
+    explicit_total = 0.0
+    has_explicit = False
+    for leg in legs:
+        qty = _extract_quantity(leg)
+        if qty is not None and qty > 0:
+            total_qty += float(qty)
+        commission = leg.get("commission")
+        validation = leg.get("validation") if isinstance(leg.get("validation"), dict) else {}
+        ibkr_commission = validation.get("ibkr_commission") if validation else None
+        for candidate in (commission, ibkr_commission):
+            if isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
+                explicit_total += float(candidate)
+                has_explicit = True
+                break
+    if has_explicit:
+        return round(explicit_total, 2)
+    if total_qty <= 0:
+        total_qty = 20.0
+    return round(max(1.00, total_qty * 0.005) * 2.0, 2)
+
+
+def _is_shadow_bot(cfg: Any) -> bool:
+    """True for shadow-only bots (signals recorded, no orders by design).
+
+    ``main._bot_configs_with_capital`` stamps an explicit ``shadow_only``
+    flag (daily_swing strategy without the allow-orders gate); the
+    description fallback covers configs that bypass that enrichment.
+    """
+    if not isinstance(cfg, dict):
+        return False
+    explicit = cfg.get("shadow_only")
+    if explicit is not None:
+        return bool(explicit)
+    strategy = str(cfg.get("strategy") or "").strip().lower()
+    if strategy != "daily_swing":
+        return False
+    if cfg.get("daily_swing_allow_orders") is True:
+        return False
+    return "shadow" in str(cfg.get("description") or "").lower()
 
 
 def _is_fill_confirmed(trade: Dict[str, Any]) -> Optional[bool]:
@@ -1994,21 +2124,28 @@ def calculate_engine_performance(
         # capital (long + short) or the nested capital block on bot params.
         alloc_cap = resolve_allocated_capital(sym, cfg, bot_overview_data)
 
+        is_shadow = _is_shadow_bot(cfg)
         if sym not in config_by_sym:
             # Traded historically but no longer present in the bot config. The
             # engine keeps the historical record (so removed bots still score)
             # but labels it clearly instead of implying the bot is still live.
             sym_status = "REMOVED"
+        elif is_shadow:
+            # Shadow-only bot (e.g. SPY daily_swing): records signals, places
+            # no orders by design. Labelled SHADOW (not idle) and excluded
+            # from the allocated-capital return denominator below.
+            sym_status = "SHADOW"
         else:
             sym_status = "ACTIVE" if cfg.get("enabled", True) else "PAUSED"
         sym_mode = "PAPER" if norm_mode == "paper" else ("LIVE" if norm_mode == "live" else "BOTH")
 
-        trades_count = len(sym_trades)
-        wins = 0
-        losses = 0
-        gross_wins = 0.0
-        gross_losses = 0.0
-        sym_commissions = 0.0
+        # Position-level counting: legs are grouped by entry order (fallback
+        # entry time + bucket). Closed positions (those with a terminal,
+        # non-partial leg) drive win/loss/PF/expectancy; partial-only
+        # positions have no terminal leg in the record and are reported
+        # separately instead of being counted as standalone trades.
+        legs_count = len(sym_trades)
+        positions: Dict[Any, Dict[str, Any]] = {}
         sym_slippage = 0.0
         sym_slippage_shares = 0.0
         sym_reported_slippage_trades = 0
@@ -2024,8 +2161,20 @@ def calculate_engine_performance(
             # P&L
             pnl = float(tr.get("profitLoss") or tr.get("total_pnl")
                         or (tr.get("stock_pnl", 0) + tr.get("option_pnl", 0)) or 0.0)
-            comm = estimate_trade_commission(tr)
-            sym_commissions += comm
+
+            _pos = positions.setdefault(
+                _position_key(tr),
+                {"legs": [], "pnl": 0.0, "gross_pnl": 0.0, "gross_ok": True, "partial_all": True},
+            )
+            _pos["legs"].append(tr)
+            _pos["pnl"] += pnl
+            _leg_gross = _leg_gross_pnl(tr)
+            if _leg_gross is None:
+                _pos["gross_ok"] = False
+            else:
+                _pos["gross_pnl"] += _leg_gross
+            if not _is_partial_reason(_leg_reason(tr)):
+                _pos["partial_all"] = False
 
             # Average deployed notional per trade (entry price x quantity) —
             # scales the expectancy-score anchors across bots of different
@@ -2039,6 +2188,8 @@ def calculate_engine_performance(
             if _entry_px_f > 0 and _qty_for_notional is not None and _qty_for_notional > 0:
                 sym_notional_sum += _entry_px_f * float(_qty_for_notional)
                 sym_notional_count += 1
+                _pos["notional_sum"] = _pos.get("notional_sum", 0.0) + _entry_px_f * float(_qty_for_notional)
+                _pos["notional_count"] = _pos.get("notional_count", 0) + 1
 
             # Signed adverse slippage vs arrival mid, only where measured
             slip = _extract_adverse_slippage(tr)
@@ -2062,23 +2213,59 @@ def calculate_engine_performance(
                 if validation.get("matches"):
                     sym_matched += 1
 
-            if pnl > 0:
-                wins += 1
-                gross_wins += pnl
-            elif pnl < 0:
-                losses += 1
-                gross_losses += pnl
-
             # Daily bucket for Sharpe (`profitLoss` is already net of commissions)
             t_dt = parse_iso_datetime(tr.get("timestamp"))
             if t_dt:
                 day_key = t_dt.strftime("%Y-%m-%d")
                 daily_sym_pnl[day_key] = daily_sym_pnl.get(day_key, 0.0) + pnl
 
+        # Aggregate positions: closed (has a terminal leg) vs partial-only.
+        closed_positions = [p for p in positions.values() if not p["partial_all"]]
+        partial_only_positions = [p for p in positions.values() if p["partial_all"]]
+        trades_count = len(closed_positions)
+        partial_only_count = len(partial_only_positions)
+        partial_only_pnl = round(sum(p["pnl"] for p in partial_only_positions), 2)
+        wins = 0
+        losses = 0
+        gross_wins = 0.0
+        gross_losses = 0.0
+        for _pos in closed_positions:
+            if _pos["pnl"] > 0:
+                wins += 1
+                gross_wins += _pos["pnl"]
+            elif _pos["pnl"] < 0:
+                losses += 1
+                gross_losses += _pos["pnl"]
+        # Pre-haircut gross PF: only when every closed leg carries a
+        # persisted pnl_breakdown (bots write it from this deploy onward).
+        bot_gross_pf: Optional[float] = None
+        gross_pre_ok = bool(closed_positions) and all(p["gross_ok"] for p in closed_positions)
+        gross_wins_pre = 0.0
+        gross_losses_pre = 0.0
+        if gross_pre_ok:
+            gross_wins_pre = sum(p["gross_pnl"] for p in closed_positions if p["gross_pnl"] > 0)
+            gross_losses_pre = sum(p["gross_pnl"] for p in closed_positions if p["gross_pnl"] < 0)
+            bot_gross_pf = calculate_profit_factor(gross_wins_pre, gross_losses_pre)
+        # Commissions are charged once per position, not per leg.
+        sym_commissions = round(
+            sum(_position_commission(p["legs"]) for p in positions.values()), 2,
+        )
+        # Average notional per CLOSED POSITION (leg-based averaging would
+        # skew trim-heavy bots toward small leg notionals).
+        sym_notional_sum = sum(
+            p.get("notional_sum", 0.0) for p in closed_positions if p.get("notional_count", 0) > 0
+        )
+        sym_notional_count = sum(
+            1 for p in closed_positions if p.get("notional_count", 0) > 0
+        )
+
         # Overview data if present
         overview_info = _overview_for_symbol(bot_overview_data, sym) or {}
         unrealized_pnl = float(unrealized_by_symbol.get(sym, 0.0))
-        realized_pnl = float(overview_info.get("realizedPnl") or (gross_wins + gross_losses))
+        realized_pnl = float(
+            overview_info.get("realizedPnl")
+            or ((gross_wins + gross_losses) + partial_only_pnl)
+        )
         net_pnl = realized_pnl + unrealized_pnl
 
         sym_daily_pnl[sym] = daily_sym_pnl
@@ -2095,13 +2282,23 @@ def calculate_engine_performance(
             "validated": sym_validated,
             "matched": sym_matched,
             "trades_count": trades_count,
+            "legs_count": legs_count,
+            "partial_only_count": partial_only_count,
+            "partial_only_pnl": partial_only_pnl,
+            "gross_profit_factor": bot_gross_pf,
+            "gross_pre_ok": gross_pre_ok,
+            "gross_wins_pre": gross_wins_pre,
+            "gross_losses_pre": gross_losses_pre,
+            "is_shadow": is_shadow,
             "wins": wins,
             "losses": losses,
             "notional_sum": sym_notional_sum,
             "notional_count": sym_notional_count,
         }
 
-        win_rate = round((wins / trades_count) * 100.0, 1) if trades_count > 0 else 0.0
+        # Win rate excludes scratch (zero-P&L) positions from the denominator.
+        _winloss_count = wins + losses
+        win_rate = round((wins / _winloss_count) * 100.0, 1) if _winloss_count > 0 else 0.0
         pf = calculate_profit_factor(gross_wins, gross_losses)
 
         avg_win = (gross_wins / wins) if wins > 0 else 0.0
@@ -2110,8 +2307,8 @@ def calculate_engine_performance(
         # would fabricate an edge, so leave it unmeasured instead.
         payoff = round(avg_win / avg_loss, 2) if avg_loss > 0 else None
 
-        p_win = wins / trades_count if trades_count > 0 else 0.0
-        p_loss = losses / trades_count if trades_count > 0 else 0.0
+        p_win = wins / _winloss_count if _winloss_count > 0 else 0.0
+        p_loss = losses / _winloss_count if _winloss_count > 0 else 0.0
         expectancy_dollars = round((p_win * avg_win) - (p_loss * avg_loss), 2)
         expectancy_pct = round((expectancy_dollars / alloc_cap) * 100.0, 2) if alloc_cap > 0 else 0.0
 
@@ -2205,13 +2402,27 @@ def calculate_engine_performance(
         )
 
         # Status badge and diagnostic
-        if trades_count < MIN_TRADES_PER_BOT_FOR_GRADE or bot_score is None:
+        if is_shadow:
+            status_badge = "SHADOW"
+            bot_grade = "N/A"
+            bot_grade_score = None
+            diag = (
+                "Shadow bot: records would-be signals only and places no orders "
+                "by design (strategy daily_swing, allow-orders gate off). "
+                "Excluded from allocated-capital return denominators; not an idle fault."
+            )
+        elif trades_count < MIN_TRADES_PER_BOT_FOR_GRADE or bot_score is None:
             status_badge = "LOW_SAMPLE"
             bot_grade: str = "N/A"
             bot_grade_score: Optional[int] = None
             diag = (
-                f"Only {trades_count} trade(s) in period - below the "
-                f"{MIN_TRADES_PER_BOT_FOR_GRADE}-trade minimum for a rating."
+                f"Only {trades_count} closed position(s) in period - below the "
+                f"{MIN_TRADES_PER_BOT_FOR_GRADE}-position minimum for a rating."
+                + (
+                    f" {partial_only_count} partial-only position(s) "
+                    f"(${partial_only_pnl:+.2f}) excluded pending a terminal leg."
+                    if partial_only_count else ""
+                )
             )
         else:
             bot_grade_score = bot_score
@@ -2237,10 +2448,14 @@ def calculate_engine_performance(
                 status=sym_status,
                 allocated_capital=alloc_cap,
                 trades_count=trades_count,
+                legs_count=legs_count,
+                partial_only_count=partial_only_count,
+                partial_only_pnl=partial_only_pnl,
                 winning_trades=wins,
                 losing_trades=losses,
                 win_rate_pct=win_rate,
                 profit_factor=pf,
+                gross_profit_factor=bot_gross_pf,
                 payoff_ratio=payoff,
                 expectancy_dollars=expectancy_dollars,
                 expectancy_pct=expectancy_pct,
@@ -2308,6 +2523,12 @@ def calculate_engine_performance(
     total_validated = 0
     total_matched = 0
     total_trades_count = 0
+    total_legs_count = 0
+    total_partial_only_count = 0
+    total_partial_only_pnl = 0.0
+    total_gross_wins_pre = 0.0
+    total_gross_losses_pre = 0.0
+    total_gross_pre_ok = True
     total_wins = 0
     total_losses = 0
     daily_portfolio_pnl: Dict[str, float] = {}
@@ -2326,26 +2547,44 @@ def calculate_engine_performance(
         total_validated += agg.get("validated", 0)
         total_matched += agg.get("matched", 0)
         total_trades_count += agg.get("trades_count", 0)
+        total_legs_count += agg.get("legs_count", 0)
+        total_partial_only_count += agg.get("partial_only_count", 0)
+        total_partial_only_pnl += agg.get("partial_only_pnl", 0.0)
+        if agg.get("trades_count", 0) > 0 and not agg.get("gross_pre_ok", False):
+            total_gross_pre_ok = False
+        total_gross_wins_pre += agg.get("gross_wins_pre", 0.0)
+        total_gross_losses_pre += agg.get("gross_losses_pre", 0.0)
         total_wins += agg.get("wins", 0)
         total_losses += agg.get("losses", 0)
         for day, value in sym_daily_pnl.get(sym, {}).items():
             daily_portfolio_pnl[day] = daily_portfolio_pnl.get(day, 0.0) + value
 
-    overall_win_rate = round((total_wins / total_trades_count) * 100.0, 1) if total_trades_count > 0 else 0.0
+    _total_winloss_count = total_wins + total_losses
+    overall_win_rate = (
+        round((total_wins / _total_winloss_count) * 100.0, 1) if _total_winloss_count > 0 else 0.0
+    )
     overall_pf = calculate_profit_factor(total_gross_wins, total_gross_losses)
+    overall_gross_pf = (
+        calculate_profit_factor(total_gross_wins_pre, total_gross_losses_pre)
+        if total_trades_count > 0 and total_gross_pre_ok else None
+    )
     avg_total_win = (total_gross_wins / total_wins) if total_wins > 0 else 0.0
     avg_total_loss = (abs(total_gross_losses) / total_losses) if total_losses > 0 else 0.0
     overall_payoff = round(avg_total_win / avg_total_loss, 2) if avg_total_loss > 0 else None
 
-    tot_p_win = total_wins / total_trades_count if total_trades_count > 0 else 0.0
-    tot_p_loss = total_losses / total_trades_count if total_trades_count > 0 else 0.0
+    tot_p_win = total_wins / _total_winloss_count if _total_winloss_count > 0 else 0.0
+    tot_p_loss = total_losses / _total_winloss_count if _total_winloss_count > 0 else 0.0
     overall_expectancy = round(
         (tot_p_win * avg_total_win) - (tot_p_loss * avg_total_loss),
         2
     )
 
+    # Shadow bots place no orders: their configured bucket capital is not
+    # deployed capital and must not dilute return/risk denominators.
     total_allocated = sum(
-        next((b.allocated_capital for b in bot_records if b.symbol == s), 0.0) for s in scope_symbols
+        next((b.allocated_capital for b in bot_records if b.symbol == s), 0.0)
+        for s in scope_symbols
+        if next((b.status for b in bot_records if b.symbol == s), "") != "SHADOW"
     )
     current_nav = total_allocated + total_net_pnl
     # Account-level NAV only applies to the whole-portfolio view, never a single bot.
@@ -2480,7 +2719,7 @@ def calculate_engine_performance(
         overall_score = None
         summary_text = (
             f"Insufficient data to grade {scope_label.lower() if scoped_bot else 'the engine'}: "
-            f"{total_trades_count} trade(s) across {distinct_days} trading day(s) in {period}. "
+            f"{total_trades_count} closed position(s) across {distinct_days} trading day(s) in {period}. "
             f"A rating requires at least {MIN_TRADES_PER_BOT_FOR_GRADE} trade(s) in this scope "
             f"and {MIN_TRADES_FOR_GRADE} trades across {MIN_DAYS_FOR_GRADE} days engine-wide. "
             f"Metrics below are shown only where they could be measured."
@@ -2496,13 +2735,13 @@ def calculate_engine_performance(
             summary_text = (
                 f"Bot {scoped_bot.symbol} ({scoped_bot.strategy}) operating at Grade {overall_grade} "
                 f"({overall_score}/100){provisional_note} in {scoped_bot.trading_mode} mode on "
-                f"{total_trades_count} trade(s) across {distinct_days} days "
+                f"{total_trades_count} closed position(s) across {distinct_days} days "
                 f"({sample_confidence} confidence). {cap_clause}"
             )
         else:
             summary_text = (
                 f"Trading engine operating at Grade {overall_grade} ({overall_score}/100) on "
-                f"{total_trades_count} trades across {distinct_days} days "
+                f"{total_trades_count} closed position(s) across {distinct_days} days "
                 f"({sample_confidence} confidence). {cap_clause}"
             )
 
@@ -2555,14 +2794,19 @@ def calculate_engine_performance(
         "capital.realized_volatility": "measured" if realized_volatility is not None else "unavailable",
         "capital.benchmark_volatility": benchmark_basis,
         "edge.profit_factor": "measured" if overall_pf is not None else "unavailable",
+        "edge.gross_profit_factor": "measured" if overall_gross_pf is not None else "unavailable",
     }
 
     executive_kpis = ExecutivePerformanceKPIs(
         nav=round(current_nav, 2),
         total_net_pnl=round(total_net_pnl, 2),
         total_trades=total_trades_count,
+        total_legs=total_legs_count,
+        partial_only_count=total_partial_only_count,
+        partial_only_pnl=round(total_partial_only_pnl, 2),
         win_rate_pct=overall_win_rate,
         profit_factor=overall_pf,
+        gross_profit_factor=overall_gross_pf,
         payoff_ratio=overall_payoff,
         expectancy_dollars=overall_expectancy,
         annualized_sharpe=overall_sharpe,
@@ -2786,7 +3030,7 @@ def calculate_engine_performance(
                 category="SIGNAL_FUNNEL",
                 title="Insufficient Sample to Rate the Engine",
                 detail=(
-                    f"{total_trades_count} trade(s) across {distinct_days} trading day(s) in {period}. "
+                    f"{total_trades_count} closed position(s) across {distinct_days} trading day(s) in {period}. "
                     f"A letter grade requires at least {MIN_TRADES_FOR_GRADE} trades across "
                     f"{MIN_DAYS_FOR_GRADE} days, and risk ratios require "
                     f"{MIN_OBSERVATIONS_FOR_RATIOS} daily observations."
@@ -2890,8 +3134,8 @@ def calculate_engine_performance(
                 category="EDGE",
                 title=f"Negative Expectancy: Profit Factor {overall_pf}",
                 detail=(
-                    f"Gross losses exceed gross wins across {total_trades_count} trade(s) in {period}: "
-                    f"expectancy is ${overall_expectancy} per trade at a {overall_win_rate}% win rate"
+                    f"Gross losses exceed gross wins across {total_trades_count} closed position(s) in {period}: "
+                    f"expectancy is ${overall_expectancy} per position at a {overall_win_rate}% win rate"
                     + (f" and a {overall_payoff} payoff ratio." if overall_payoff is not None else ".")
                 ),
                 recommended_action="Review per-bot expectancy below; a sub-1.0 profit factor means the entry/exit rules lose money in aggregate — fix the losing bots' exit behaviour rather than relying on win rate alone.",
@@ -2964,7 +3208,9 @@ def calculate_engine_performance(
     # tuning for them is misleading (Issue #146 F9).
     idle_records = [
         b for b in bot_records
-        if b.trades_count == 0 and b.status == "ACTIVE"
+        # legs_count (not trades_count): a bot with only partial trim legs
+        # traded — it is incomplete, not idle. SHADOW bots are not ACTIVE.
+        if b.legs_count == 0 and b.status == "ACTIVE"
     ]
     idle_symbols = [b.symbol for b in idle_records]
     if idle_symbols:

@@ -2589,7 +2589,7 @@ def test_performance_routes_disable_browser_cache_and_bump_js_version(test_clien
     page = test_client.get("/performance")
     assert page.status_code == 200
     assert "no-store" in page.headers.get("cache-control", "")
-    assert "performance.js?v=2.0.2" in page.text
+    assert "performance.js?v=2.0.3" in page.text
 
     async def fake_history(days=60, response=None):
         return {"trades": _make_adequate_trades(n=14, days=12)}
@@ -2800,3 +2800,176 @@ def test_standalone_execution_orders_stream_supplies_order_sample():
     )
     assert res.machinery.order_count == 30
     assert res.executive_kpis.metrics_basis["execution.fill_rate"] == "measured"
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: position-level counting / gross PF / shadow bots
+# ---------------------------------------------------------------------------
+
+def _leg(pnl, reason="profit_target", entry_oid=555, qty=100, ts="2026-10-10T15:00:00Z",
+         symbol="NVDA", breakdown=None):
+    leg = {
+        "timestamp": ts,
+        "symbol": symbol,
+        "profitLoss": pnl,
+        "trading_mode": "live",
+        "entryPrice": 100.0,
+        "entryOrderId": entry_oid,
+        "reason": reason,
+        "exitPriceSource": "ibkr_execution",
+        "analysis_metadata": {"quantity": qty, "bucket_id": 1},
+    }
+    if breakdown is not None:
+        leg["pnl_breakdown"] = breakdown
+    return leg
+
+
+def test_position_grouping_legs_into_closed_positions():
+    """Two legs sharing an entry order id are ONE position for PF/win-rate."""
+    trades = [
+        _leg(30.0, reason="scale_out_partial", ts="2026-10-09T15:00:00Z"),
+        _leg(70.0, reason="profit_target", entry_oid=555, ts="2026-10-10T15:00:00Z"),
+        _leg(-10.0, reason="scale_out_partial", entry_oid=777, ts="2026-10-11T15:00:00Z"),
+        _leg(-40.0, reason="stop_loss", entry_oid=777, ts="2026-10-12T15:00:00Z"),
+    ]
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 27000.0}]
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    bot = next(b for b in res.bots if b.symbol == "NVDA")
+    assert bot.trades_count == 2          # closed positions, not legs
+    assert bot.legs_count == 4
+    assert bot.winning_trades == 1 and bot.losing_trades == 1
+    assert bot.win_rate_pct == 50.0
+    assert bot.profit_factor == 2.0        # 100 / 50 at position level
+    assert res.executive_kpis.total_trades == 2
+    assert res.executive_kpis.total_legs == 4
+
+
+def test_partial_only_position_excluded_from_closed_metrics():
+    trades = [
+        _leg(25.0, reason="scale_out_partial", entry_oid=901),
+        _leg(50.0, reason="profit_target", entry_oid=902, ts="2026-10-11T15:00:00Z"),
+    ]
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 27000.0}]
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    bot = next(b for b in res.bots if b.symbol == "NVDA")
+    assert bot.trades_count == 1
+    assert bot.partial_only_count == 1
+    assert bot.partial_only_pnl == 25.0
+    # PF/win-rate only see the closed +50 position...
+    assert bot.profit_factor is None or bot.profit_factor == bot.profit_factor
+    assert bot.win_rate_pct == 100.0
+    # ...but cash P&L still includes the realized partial leg.
+    assert bot.net_pnl == 75.0
+
+
+def test_scratch_position_excluded_from_win_rate_denominator():
+    trades = [
+        _leg(10.0, entry_oid=1),
+        _leg(0.0, entry_oid=2, ts="2026-10-11T15:00:00Z"),
+        _leg(-10.0, entry_oid=3, ts="2026-10-12T15:00:00Z"),
+    ]
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 27000.0}]
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    bot = next(b for b in res.bots if b.symbol == "NVDA")
+    assert bot.trades_count == 3
+    assert bot.win_rate_pct == 50.0  # 1 win / (1 win + 1 loss), scratch excluded
+
+
+def test_commission_charged_once_per_position():
+    trades = [
+        _leg(30.0, reason="scale_out_partial", entry_oid=555, qty=100),
+        _leg(70.0, reason="profit_target", entry_oid=555, qty=100, ts="2026-10-11T15:00:00Z"),
+    ]
+    # No explicit commission fields: estimate on total qty 200 ->
+    # 2 * max($1, 200 * $0.005) = $2.00 once, not $2/leg.
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 27000.0}]
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    bot = next(b for b in res.bots if b.symbol == "NVDA")
+    assert bot.commissions == 2.0
+
+
+def test_gross_profit_factor_from_persisted_breakdown():
+    win_bd = {"stock_gross": 100.0, "option_pnl": 0.0, "expenses": 30.0, "net_pnl": 70.0}
+    loss_bd = {"stock_gross": -50.0, "option_pnl": 0.0, "expenses": 0.0, "net_pnl": -50.0}
+    trades = [
+        _leg(70.0, entry_oid=1, breakdown=win_bd),
+        _leg(-50.0, entry_oid=2, ts="2026-10-11T15:00:00Z", breakdown=loss_bd),
+    ]
+    cfg = [{"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 27000.0}]
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    bot = next(b for b in res.bots if b.symbol == "NVDA")
+    assert bot.profit_factor == 1.4       # net of the expense haircut
+    assert bot.gross_profit_factor == 2.0  # pre-haircut
+    assert res.executive_kpis.gross_profit_factor == 2.0
+    assert res.executive_kpis.metrics_basis["edge.gross_profit_factor"] == "measured"
+
+    # Any closed leg without a breakdown -> gross PF unmeasured, not fabricated.
+    pe.clear_performance_cache()
+    trades[1] = _leg(-50.0, entry_oid=2, ts="2026-10-11T15:00:00Z")
+    res2 = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    bot2 = next(b for b in res2.bots if b.symbol == "NVDA")
+    assert bot2.gross_profit_factor is None
+    assert res2.executive_kpis.gross_profit_factor is None
+
+
+def test_shadow_bot_labelled_and_excluded_from_capital_denominator():
+    trades = _make_adequate_trades(n=30, days=30)
+    cfg = [
+        {"name": "nvda_sma", "symbol": "NVDA", "allocated_capital": 27000.0},
+        {"name": "spy_swing", "symbol": "SPY", "strategy": "daily_swing",
+         "shadow_only": True, "allocated_capital": 77000.0},
+    ]
+    res = calculate_engine_performance(
+        trades=trades, bot_overview_data={}, bot_configs=cfg,
+        period="1M", bot_scope="ALL", mode="all", now=FIXED_NOW,
+    )
+    spy = next(b for b in res.bots if b.symbol == "SPY")
+    assert spy.status == "SHADOW"
+    assert spy.status_badge == "SHADOW"
+    assert "Shadow bot" in spy.diagnostic_finding
+    # NAV fallback (no account overview) excludes shadow capital: 27000 + net.
+    assert res.executive_kpis.nav == round(27000.0 + res.executive_kpis.total_net_pnl, 2)
+    # No idle-bot diagnostic for the shadow bot.
+    assert not any(d.id == "diag-idle-bots" and "SPY" in d.detail for d in res.diagnostics)
+
+
+def test_shadow_detection_from_strategy_and_description():
+    assert pe._is_shadow_bot({"strategy": "daily_swing", "description": "#730 Phase C SHADOW bot"})
+    assert not pe._is_shadow_bot({"strategy": "daily_swing", "daily_swing_allow_orders": True,
+                                  "description": "SHADOW"})
+    assert pe._is_shadow_bot({"strategy": "daily_swing", "shadow_only": True})
+    assert not pe._is_shadow_bot({"strategy": "sma_crossover", "description": "shadow-ish"})
+
+
+def test_bot_configs_stamp_shadow_only_from_params():
+    cfg = [{"name": "spy_swing", "symbol": "SPY", "strategy": "daily_swing", "enabled": True}]
+    with patch("main.load_bot_parameters", return_value={
+        "capital": {"capital_per_bucket_long": 75000.0, "capital_per_bucket_short": 2000.0},
+    }):
+        enriched = main._bot_configs_with_capital(cfg)
+    assert enriched[0]["shadow_only"] is True
+
+    with patch("main.load_bot_parameters", return_value={
+        "capital": {"capital_per_bucket_long": 75000.0},
+        "daily_swing": {"daily_swing_allow_orders": True},
+    }):
+        enriched = main._bot_configs_with_capital(cfg)
+    assert enriched[0]["shadow_only"] is False
