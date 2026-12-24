@@ -220,9 +220,18 @@ def test_calculate_trading_seconds_excludes_weekend_and_early_close():
     assert calculate_trading_seconds(end_10d, start_10d) == 0.0
 
 
-def test_market_hours_calculator_buffered_window():
-    calc = MarketHoursCalculator()
+def test_market_hours_calculator_buffered_window(monkeypatch):
+    import market_hours as mh
+
     inside = et(2026, 11, 10, 10, 0)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return inside if tz is None else inside.astimezone(tz)
+
+    monkeypatch.setattr(mh, "datetime", _FixedDatetime)
+    calc = MarketHoursCalculator()
     assert calc.is_trading_day(inside) is True
     assert calc.is_market_open(inside) is True
     assert calc.is_market_open(et(2026, 11, 10, 9, 0)) is True   # buffered pre-open
