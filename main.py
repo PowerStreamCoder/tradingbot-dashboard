@@ -1715,8 +1715,22 @@ async def get_pnl_statement(
         trade_res = await get_all_trade_history(days=365, response=None)
         trades_list = trade_res.get("trades", []) if isinstance(trade_res, dict) else []
 
-        # Load bot configs
-        configs = load_bot_configs().get("bots", [])
+        # Load bot configs (shallow-copy enriched with per-bot covered_calls so
+        # strategy summaries reflect runtime flags without mutating cache)
+        raw_configs = load_bot_configs().get("bots", [])
+        configs = []
+        for cfg in raw_configs:
+            cfg_copy = dict(cfg) if isinstance(cfg, dict) else cfg
+            if isinstance(cfg_copy, dict) and not isinstance(cfg_copy.get("covered_calls"), dict):
+                sym = cfg_copy.get("symbol")
+                if sym:
+                    try:
+                        params = load_bot_parameters(sym)
+                        if isinstance(params, dict) and isinstance(params.get("covered_calls"), dict):
+                            cfg_copy["covered_calls"] = params["covered_calls"]
+                    except Exception:
+                        pass
+            configs.append(cfg_copy)
 
         # Load bot overview data
         bot_overview_raw = dashboard_data._load_bot_data() or {}

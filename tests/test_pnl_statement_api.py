@@ -171,6 +171,51 @@ class TestPnLStatementAPI(unittest.TestCase):
         self.assertEqual(kpis["unrealized_pnl"], 737.75)
         self.assertEqual(kpis["total_net_pnl"], 475.44)
 
+    @patch("main.get_all_trade_history")
+    @patch("main.load_bot_configs")
+    @patch("main.load_bot_parameters")
+    @patch("main.dashboard_data._load_bot_data")
+    def test_pnl_statement_enriches_strategy_summary_without_mutating_cache(
+        self, mock_load_bot, mock_load_params, mock_configs, mock_trades
+    ):
+        cached_iwm = {
+            "name": "iwm_sma",
+            "symbol": "IWM",
+            "client_id": 3,
+            "strategy": "sma_crossover",
+            "strategy_track": "INCOME",
+            "description": "IWM SMA 5/20 crossover trader with tick execution",
+            "enabled": True,
+        }
+        cached_err = {
+            "name": "err_sma",
+            "symbol": "ERR",
+            "client_id": 99,
+            "strategy": "sma_crossover",
+            "strategy_track": "GROWTH",
+            "description": "ERR automated trader - GROWTH strategy",
+            "enabled": True,
+        }
+        mock_trades.return_value = {"trades": []}
+        mock_configs.return_value = {"bots": [cached_iwm, cached_err]}
+        mock_load_bot.return_value = {}
+
+        def _fake_params(sym):
+            if sym == "IWM":
+                return {"covered_calls": {"use_covered_calls": True, "cc_mode": "INCOME"}}
+            raise RuntimeError("boom")
+
+        mock_load_params.side_effect = _fake_params
+
+        res = self.client.get("/api/pnl-statement?period=YTD&bot=ALL&mode=all")
+        self.assertEqual(res.status_code, 200)
+        by_sym = {b["symbol"]: b for b in res.json()["bot_attribution"]}
+        self.assertEqual(by_sym["IWM"]["strategy"], cached_iwm["description"])
+        self.assertEqual(by_sym["IWM"]["strategy_summary"], "Income Mode · SMA 5/20 · CC · Tick")
+        self.assertEqual(by_sym["ERR"]["strategy_summary"], "Growth · SMA 5/20")
+        # Original cached config dict must not be mutated
+        self.assertNotIn("covered_calls", cached_iwm)
+
 
 if __name__ == '__main__':
     unittest.main()

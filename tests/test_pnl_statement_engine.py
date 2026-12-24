@@ -11,6 +11,7 @@ from services.pnl_statement_engine import (
     calculate_max_drawdown,
     estimate_trade_commission,
     get_period_start_date,
+    summarize_bot_strategy,
     PortfolioStatementResponse
 )
 
@@ -425,6 +426,138 @@ class TestPnLStatementEngine(unittest.TestCase):
         self.assertEqual(dep_list["IWM"], 1000.0)
 
         self.assertEqual(extract_bot_overview_metrics("invalid", self.mock_configs), ({}, {}))
+
+    def test_summarize_bot_strategy_keeps_key_parameters_concise(self):
+        cases = [
+            # Real bots with runtime covered_calls enriched from config/bots/*.json
+            (
+                {
+                    "strategy": "sma_crossover",
+                    "strategy_track": "TOTAL_RETURN",
+                    "covered_calls": {"use_covered_calls": True, "cc_mode": "TOTAL_RETURN"},
+                    "description": "NVDA SMA 5/20 crossover trader with covered calls",
+                },
+                "Total Return · SMA 5/20 · CC",
+            ),
+            (
+                {
+                    "strategy": "sma_crossover",
+                    "strategy_track": "GROWTH",
+                    "covered_calls": {"use_covered_calls": False, "cc_mode": "TOTAL_RETURN"},
+                    "description": "INSW automated trader - GROWTH strategy (Moderate risk)",
+                },
+                "Growth · SMA 5/20 · No CC · Mod. Risk",
+            ),
+            (
+                {
+                    "strategy": "sma_crossover",
+                    "strategy_track": "INCOME",
+                    "covered_calls": {"use_covered_calls": True, "cc_mode": "INCOME"},
+                    "description": "IWM SMA 5/20 crossover trader with tick execution",
+                },
+                "Income Mode · SMA 5/20 · CC · Tick",
+            ),
+            (
+                {
+                    "strategy": "sma_crossover",
+                    "strategy_track": "TOTAL_RETURN",
+                    "covered_calls": {"use_covered_calls": False, "cc_mode": "TOTAL_RETURN"},
+                    "description": "CAT growth: SMA 5/20 directional long AND short (short path bug fixed), no covered calls",
+                },
+                "Total Return · SMA 5/20 · No CC · Long/Short",
+            ),
+            (
+                {
+                    "strategy": "sma_crossover",
+                    "strategy_track": "INCOME",
+                    "covered_calls": {"use_covered_calls": True, "cc_mode": "INCOME"},
+                    "description": "QQQ income: SMA 5/20 long base + covered-call premium harvest (INCOME mode, no rolls); .5k clears the 100-share contract floor; shorts enabled 2026-12-11 (flag-only, $2k short bucket)",
+                },
+                "Income Mode · SMA 5/20 · CC · Shorts",
+            ),
+            (
+                {
+                    "strategy": "sma_crossover",
+                    "strategy_track": "TOTAL_RETURN",
+                    "covered_calls": {"use_covered_calls": False, "cc_mode": "TOTAL_RETURN"},
+                    "description": "AFRM growth: SMA 5/20 directional trader with covered calls disabled (TOTAL_RETURN strategy, moderate risk)",
+                },
+                "Total Return · SMA 5/20 · No CC · Mod. Risk",
+            ),
+            (
+                {
+                    "strategy": "daily_swing",
+                    "strategy_track": "GROWTH",
+                    "covered_calls": {"use_covered_calls": False, "cc_mode": "TOTAL_RETURN"},
+                    "description": "#730 Phase C SHADOW bot: daily Donchian/SMA200 plugin records signals only (no orders). Paper canary later, gated on shadow evidence + dashboard#228.",
+                },
+                "Growth · Donchian/SMA200 · Shadow · No CC",
+            ),
+            (
+                {
+                    "strategy": "sma_crossover",
+                    "strategy_track": "TOTAL_RETURN",
+                    "covered_calls": {"use_covered_calls": True, "cc_mode": "TOTAL_RETURN"},
+                    "description": "MSFT total-return: SMA 5/20 long + covered-call overlay; Opportunity Engine remains shadow-only pending label validation.",
+                },
+                "Total Return · SMA 5/20 · CC",
+            ),
+            # Structured cc_mode fallback when strategy_track is missing
+            ({"strategy": "sma_crossover", "covered_calls": {"cc_mode": "INCOME"}}, "Income Mode · SMA 5/20"),
+            ({"strategy": "sma_crossover", "covered_calls": {"cc_mode": "GROWTH"}}, "Growth · SMA 5/20"),
+            ({"strategy": "sma_crossover", "covered_calls": {"cc_mode": "TOTAL_RETURN"}}, "Total Return · SMA 5/20"),
+            # Negation-safe prose fallbacks (no structured track/cc_mode)
+            ({"description": "Non-income growth trader without covered calls"}, "Growth · No CC"),
+            ({"description": "Formerly income bot, now growth; no covered-call overlay"}, "Growth · No CC"),
+            ({"description": "Covered calls off, no shorts enabled"}, "No CC"),
+            ({"description": "Covered calls: false, shorts disabled"}, "No CC"),
+            ({"description": "Total-return strategy, no orders yet"}, "Total Return"),
+            # Critical flags never silently truncated even with 5+ signals
+            (
+                {
+                    "strategy": "sma_crossover",
+                    "strategy_track": "INCOME",
+                    "covered_calls": {"use_covered_calls": True, "cc_mode": "INCOME"},
+                    "description": "Shadow bot with shorts enabled and tick execution",
+                },
+                "Income Mode · SMA 5/20 · Shadow · CC · Shorts",
+            ),
+            # Other strategy names, Donchian without SMA200, and raw description fallback
+            ({"description": "Daily Donchian breakout"}, "Donchian"),
+            ({"strategy": "mean-reversion"}, "Mean Reversion"),
+            ({"description": "Custom note, with comma"}, "Custom note, with comma"),
+            ({"strategy": "sma_crossover"}, "SMA 5/20"),
+            ({}, "Automated Execution"),
+        ]
+        for cfg, expected in cases:
+            with self.subTest(cfg=cfg):
+                self.assertEqual(summarize_bot_strategy(cfg), expected)
+
+    def test_strategy_preserves_full_description_and_sets_summary(self):
+        long_desc = "QQQ income: SMA 5/20 long base + covered-call premium harvest (INCOME mode, no rolls); shorts enabled"
+        configs = [
+            {
+                "name": "qqq_sma",
+                "symbol": "QQQ",
+                "client_id": 7,
+                "strategy": "sma_crossover",
+                "strategy_track": "INCOME",
+                "covered_calls": {"use_covered_calls": True, "cc_mode": "INCOME"},
+                "enabled": True,
+                "description": long_desc,
+            }
+        ]
+        statement = aggregate_portfolio_pnl(
+            trades=[],
+            bot_overview_data={},
+            bot_configs=configs,
+            period="YTD",
+            bot_scope="ALL",
+            now=self.now,
+        )
+        qqq = statement.bot_attribution[0]
+        self.assertEqual(qqq.strategy, long_desc)
+        self.assertEqual(qqq.strategy_summary, "Income Mode · SMA 5/20 · CC · Shorts")
 
 
 if __name__ == '__main__':
