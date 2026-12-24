@@ -25,6 +25,15 @@ function getBotColor(symbol) {
     return BOT_COLORS[sym] || BOT_COLORS.DEFAULT;
 }
 
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 /**
  * Format currency with signs
  */
@@ -302,12 +311,24 @@ function renderBotAttributionTable(bots) {
         totalUnrealized += b.unrealized_pnl;
         totalNet += b.total_net_pnl;
 
+        const strategyLabel = b.strategy_summary || b.strategy || '';
+        const fullStrategy = b.strategy || '';
+        // Only attach a hover tooltip when full text adds detail beyond the summary
+        // (and skip bare internal slugs like "sma_crossover").
+        const strategyTooltip = fullStrategy && fullStrategy !== strategyLabel && fullStrategy.includes(' ')
+            ? ` title="${escapeHtml(fullStrategy)}"`
+            : '';
+
         html += `
         <tr>
-            <td class="sticky-col">
-                <span class="bot-tag-badge" style="background:${color};">${b.symbol}</span>
-                <strong>${b.bot_id}</strong>
-                <div style="font-size:11px;color:var(--text-muted);">${b.strategy}</div>
+            <td class="sticky-col"${strategyTooltip}>
+                <div class="bot-cell-content">
+                    <div class="bot-id-header">
+                        <span class="bot-tag-badge" style="background:${color};">${escapeHtml(b.symbol)}</span>
+                        <strong>${escapeHtml(b.bot_id)}</strong>
+                    </div>
+                    <div class="bot-strategy-desc">${escapeHtml(strategyLabel)}</div>
+                </div>
             </td>
             <td class="font-mono">${formatCurrency(b.allocated_capital)} (${b.allocation_pct}%)</td>
             <td><span class="stat-badge ${b.status === 'RUNNING' ? 'pos' : 'neutral'}">${b.status}</span></td>
@@ -623,6 +644,14 @@ function setBotScope(scope) {
     loadStatement(currentPeriod, scope, currentMode);
 }
 
+function csvCell(value) {
+    const str = String(value ?? '');
+    if (/[",\r\n]/.test(str)) {
+        return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+}
+
 function exportStatementCSV() {
     if (!currentStatementData) {
         alert('Statement data not yet loaded.');
@@ -655,14 +684,16 @@ function exportStatementCSV() {
         ]);
     });
 
-    const csvContent = "data:text/csv;charset=utf-8," + rows.map(e => e.join(",")).join("\n");
-    const encodedUri = encodeURI(csvContent);
+    const csvString = "\uFEFF" + rows.map(row => row.map(csvCell).join(",")).join("\n");
+    const blob = new Blob([csvString], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
+    link.setAttribute("href", url);
     link.setAttribute("download", `pnl_statement_${currentPeriod}_${currentMode}_${currentBotScope}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
 }
 
 // Auto-run on page load
