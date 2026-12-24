@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from threading import Lock
 import math
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,7 @@ class BotAttributionRecord(BaseModel):
     symbol: str
     client_id: Optional[int] = None
     strategy: str
+    strategy_summary: Optional[str] = None
     status: str
     trading_mode: str = "PAPER"  # PAPER, LIVE, or BOTH
     allocated_capital: float
@@ -456,6 +458,110 @@ def extract_bot_overview_metrics(
 # Core Aggregator Engine
 # ---------------------------------------------------------------------------
 
+_NEGATED_CC_RE = re.compile(
+    r"\b(?:no|without)\s+covered[\s-]calls?(?:\s+overlay)?\b"
+    r"|\bcovered[\s-]calls?(?:\s+overlay)?\s*(?:[:=]\s*)?(?:disabled|off|false|none)\b"
+    r"|\bdisabled\s+covered[\s-]calls?\b"
+)
+_POSITIVE_CC_RE = re.compile(r"\bcovered[\s-]calls?\b")
+_NEGATED_SHORTS_RE = re.compile(
+    r"\b(?:no|without)\s+shorts?\b"
+    r"|\bshorts?\s*(?:[:=]\s*)?(?:disabled|off|false|none)\b"
+)
+_LONG_AND_SHORT_RE = re.compile(r"\blong\s+(?:and|&|/)\s+short\b")
+_SHORTS_ENABLED_RE = re.compile(r"\bshorts?\s+enabled\b")
+_SHADOW_RE = re.compile(r"\bshadow\s+bot\b|\bsignals\s+only\b|\bno\s+orders\b(?!\s+yet)")
+_NEGATED_INCOME_RE = re.compile(r"\b(?:non[\s-]|no\s+|not\s+|without\s+|formerly\s+|former\s+)income\b")
+_NEGATED_GROWTH_RE = re.compile(r"\b(?:non[\s-]|no\s+|not\s+|without\s+|formerly\s+|former\s+)growth\b")
+
+
+def summarize_bot_strategy(cfg: Dict[str, Any]) -> str:
+    """Build a concise, few-word strategy summary highlighting key parameters.
+
+    Prefers structured config fields (``strategy_track``, ``covered_calls.cc_mode``,
+    ``covered_calls.use_covered_calls``) over free-text description parsing, and
+    applies negation-safe regex checks when falling back to ``description``.
+    Critical flags (``Shadow``, ``CC``/``No CC``, ``Long/Short``/``Shorts``) are
+    never silently truncated.
+    """
+    desc = (cfg.get("description") or "").strip()
+    desc_lower = desc.lower()
+    raw_strategy = (cfg.get("strategy") or "").strip().lower()
+    track = (cfg.get("strategy_track") or "").strip().upper()
+    cc_cfg = cfg.get("covered_calls") if isinstance(cfg.get("covered_calls"), dict) else {}
+    cc_mode = (cc_cfg.get("cc_mode") or "").strip().upper()
+    use_cc = cc_cfg.get("use_covered_calls")
+
+    parts: List[str] = []
+
+    # 1. Mode / track (structured fields first, then negation-safe prose)
+    mode_label = None
+    if track == "INCOME":
+        mode_label = "Income Mode"
+    elif track == "GROWTH":
+        mode_label = "Growth"
+    elif track == "TOTAL_RETURN":
+        mode_label = "Total Return"
+    elif cc_mode == "INCOME":
+        mode_label = "Income Mode"
+    elif cc_mode == "GROWTH":
+        mode_label = "Growth"
+    elif cc_mode == "TOTAL_RETURN":
+        mode_label = "Total Return"
+    else:
+        pos_desc = _NEGATED_GROWTH_RE.sub("", _NEGATED_INCOME_RE.sub("", desc_lower))
+        if re.search(r"\bincome\b", pos_desc):
+            mode_label = "Income Mode"
+        elif re.search(r"\bgrowth\b", pos_desc):
+            mode_label = "Growth"
+        elif re.search(r"\btotal[\s_-]?return\b", pos_desc):
+            mode_label = "Total Return"
+    if mode_label:
+        parts.append(mode_label)
+
+    # 2. Core signal / strategy
+    if "donchian" in desc_lower:
+        parts.append("Donchian/SMA200" if "sma200" in desc_lower else "Donchian")
+    elif "sma 5/20" in desc_lower or "sma5/20" in desc_lower or raw_strategy == "sma_crossover":
+        parts.append("SMA 5/20")
+    elif raw_strategy:
+        humanized = " ".join(
+            "SMA" if tok == "sma" else tok.capitalize()
+            for tok in raw_strategy.replace("-", "_").split("_")
+            if tok
+        )
+        if humanized:
+            parts.append(humanized)
+
+    # 3. Critical operational flags (never silently dropped)
+    if _SHADOW_RE.search(desc_lower):
+        parts.append("Shadow")
+
+    if isinstance(use_cc, bool):
+        parts.append("CC" if use_cc else "No CC")
+    elif _NEGATED_CC_RE.search(desc_lower):
+        parts.append("No CC")
+    elif _POSITIVE_CC_RE.search(desc_lower):
+        parts.append("CC")
+
+    shorts_cleaned = _NEGATED_SHORTS_RE.sub("", desc_lower)
+    if _LONG_AND_SHORT_RE.search(desc_lower):
+        parts.append("Long/Short")
+    elif _SHORTS_ENABLED_RE.search(shorts_cleaned):
+        parts.append("Shorts")
+
+    # 4. Secondary hints (only when summary is still compact)
+    if len(parts) < 4:
+        if "tick execution" in desc_lower:
+            parts.append("Tick")
+        elif "moderate risk" in desc_lower:
+            parts.append("Mod. Risk")
+
+    if parts:
+        return " · ".join(parts)
+    return desc or cfg.get("strategy") or "Automated Execution"
+
+
 def aggregate_portfolio_pnl(
     trades: List[Dict[str, Any]],
     bot_overview_data: Dict[str, Any],
@@ -675,6 +781,7 @@ def aggregate_portfolio_pnl(
                 symbol=sym,
                 client_id=cfg.get("client_id"),
                 strategy=cfg.get("description") or cfg.get("strategy") or "Automated Execution",
+                strategy_summary=summarize_bot_strategy(cfg),
                 status="RUNNING" if cfg.get("enabled", True) else "PAUSED",
                 trading_mode=bot_mode_tags.get(sym, "PAPER"),
                 allocated_capital=alloc_cap,
