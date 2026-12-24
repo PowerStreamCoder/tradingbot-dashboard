@@ -442,6 +442,12 @@
     border: 1px solid rgba(148, 163, 184, 0.3);
 }
 
+.bot-badge-tag.badge-shadow {
+    background: rgba(129, 140, 248, 0.15);
+    color: #a5b4fc;
+    border: 1px dashed rgba(129, 140, 248, 0.45);
+}
+
 .bot-badge-tag.badge-na {
     background: rgba(148, 163, 184, 0.15);
     color: #94a3b8;
