@@ -274,6 +274,22 @@ MIN_OBSERVATIONS_FOR_RATIOS = 20
 # "Adequate" sample thresholds (upper confidence band).
 ADEQUATE_TRADES = 30
 ADEQUATE_DAYS = 20
+# Minimum order samples before SEC 605 order-derived verdicts (E/Q, rejection,
+# fill rate) may be labelled BEATING/LAGGING. Below this the measured value is
+# still shown but the verdict is suppressed as UNMEASURED (basis
+# ``insufficient_sample``) so a handful of orders cannot fail an institutional
+# standard. Live evidence: 4 orders produced "75% rejection / 50% fill" and a
+# single order produced an E/Q of exactly 100.0%.
+MIN_EXECUTION_ORDERS_FOR_VERDICT = 20
+# Minimum samples before a latency/markout series verdict is labelled.
+MIN_SERIES_SAMPLES_FOR_VERDICT = 5
+# F5 cascade gate shared with the bots (tradingbot-bots/scripts/cascade_f5_gate.py):
+# cascade p50 <= 50 ms, p99 <= 500 ms, strategy-lock hold <= 2 s. The dashboard
+# previously compared cascade p90/phase p99 against 150/500 *microseconds* —
+# 1000x stricter than the engine's own gate — making every phase permanently
+# LAGGING. Budgets below are expressed in microseconds for latency rows.
+F5_CASCADE_P99_BUDGET_US = 500_000.0
+F5_CASCADE_P50_BUDGET_MS = 50.0
 
 
 # ---------------------------------------------------------------------------
@@ -289,8 +305,12 @@ class BenchmarkComparisonMetric(BaseModel):
     benchmark_value: Optional[float] = None
     benchmark_formatted: str = "N/A"
     status: str  # "BEATING", "MATCHING", "LAGGING", "UNMEASURED"
-    data_basis: str = "static_reference"  # measured | static_reference | unavailable
+    data_basis: str = "static_reference"  # measured | static_reference | unavailable | insufficient_sample
     description: str
+    # Effective sample behind ``engine_value`` (orders, evaluations or
+    # intervals). ``None`` when the row carries no sample concept. Verdicts
+    # are suppressed to UNMEASURED below the minimum-sample gates.
+    sample_size: Optional[int] = None
 
 
 class PublicBenchmarkReport(BaseModel):
@@ -401,6 +421,23 @@ class EngineMachineryReport(BaseModel):
     broker_quote_calls: Optional[int] = None
     cascade_p90_us: Optional[float] = None
     cascade_evaluations: Optional[int] = None
+    # Split latency components (formerly summed into a single tick-to-trade
+    # figure compared against an HFT SLA). Signal age includes the deliberate
+    # tick-confirmation dwell; execution duration includes patient
+    # limit-escalation dwell. Neither is a DMA latency; both are reported
+    # informationally. ``tick_to_trade_ms`` is retained for compatibility.
+    signal_age_ms: Optional[float] = None
+    execution_duration_ms: Optional[float] = None
+    # Honest coverage of the telemetry actually summarised: execution_metrics
+    # are flushed every few minutes per bot, so a newest-N query describes
+    # only the most recent hours/days regardless of the selected period.
+    window_start: Optional[str] = None
+    window_end: Optional[str] = None
+    interval_count: int = 0
+    # Effective order samples behind the SEC 605 order-derived metrics.
+    order_count: int = 0
+    eq_sample_size: int = 0
+    fill_sample_size: int = 0
     metrics: List[BenchmarkComparisonMetric] = Field(default_factory=list)
 
 
@@ -554,8 +591,12 @@ def score_execution_quality(
         reconciliation_rate_pct,
         [(99.0, 100.0), (95.0, 85.0), (90.0, 70.0), (75.0, 35.0), (50.0, 10.0)],
     )
+    # Favourable (negative) slippage is not a negative cost: clamp at zero so
+    # price improvement during patient limit escalation cannot earn a perfect
+    # cost score that masks sub-1.0 profit factors (observed live: drag
+    # -31% scored 100 while expectancy was -$14/trade).
     s_cost = _interp_at_most(
-        cost_drag_pct,
+        max(cost_drag_pct, 0.0) if cost_drag_pct is not None else None,
         [(10.0, 100.0), (18.0, 85.0), (25.0, 70.0), (50.0, 35.0), (100.0, 10.0)],
     )
     return _renormalized_score([(s_fill, 0.40), (s_rec, 0.30), (s_cost, 0.30)])
@@ -587,14 +628,26 @@ def score_expectancy_and_edge(
     win_rate_pct: float,
     payoff_ratio: Optional[float],
     expectancy_dollars: float,
+    average_notional: Optional[float] = None,
 ) -> Optional[int]:
-    """Score statistical edge and expectancy."""
+    """Score statistical edge and expectancy.
+
+    ``average_notional`` (mean entry price x quantity per trade) scales the
+    dollar-expectancy anchors so a 300-share bot and a 20-share bot are judged
+    on expectancy *per unit deployed*, not raw dollars. The $25 anchor was
+    calibrated against a ~$25k average position; the scale factor is clamped
+    to [0.25, 4] so tiny/huge notionals cannot explode the score.
+    """
     s_pf = _interp_at_least(
         profit_factor,
         [(2.0, 100.0), (1.6, 90.0), (1.3, 75.0), (1.0, 55.0), (0.6, 25.0), (0.2, 5.0)],
     )
+    scaled_expectancy = expectancy_dollars
+    if average_notional is not None and average_notional > 0:
+        factor = min(4.0, max(0.25, 25000.0 / float(average_notional)))
+        scaled_expectancy = expectancy_dollars * factor
     s_exp = _interp_at_least(
-        expectancy_dollars,
+        scaled_expectancy,
         [(25.0, 100.0), (0.0, 75.0), (-10.0, 50.0), (-30.0, 20.0), (-60.0, 5.0)],
     )
     s_wr = _interp_at_least(
@@ -710,6 +763,32 @@ def build_continuous_daily_returns(
         current += timedelta(days=1)
 
     return returns, len(pnl_by_session)
+
+
+def _series_start_for(daily_pnl: Dict[str, float], period_start: datetime) -> datetime:
+    """Start of the return-series window: the first traded session.
+
+    Zero-filling from the *period* start (e.g. Jan 1 for YTD, 2020 for ALL)
+    while subtracting the risk-free rate on every pre-trading idle day
+    systematically depresses Sharpe/Sortino — live evidence: identical trades
+    scored Sharpe -8.00 under ALL vs -4.12 under YTD, and profitable bots
+    (CAT +$1,146) showed negative Sharpe until the window was trimmed to
+    their first trade (+1.27). The benchmark side already trims to the first
+    traded session; the engine series now does the same. Quiet days *after*
+    the first trade remain zero-filled (Issue #146 F4 preserved).
+    """
+    first: Optional[date] = None
+    for key in daily_pnl:
+        try:
+            day = date.fromisoformat(key)
+        except (TypeError, ValueError):
+            continue
+        if first is None or day < first:
+            first = day
+    if first is None:
+        return period_start
+    first_dt = datetime(first.year, first.month, first.day, tzinfo=timezone.utc)
+    return max(period_start, first_dt)
 
 
 def _trade_side(trade: Dict[str, Any]) -> str:
@@ -862,31 +941,84 @@ def _compare_status(engine_value: Optional[float], benchmark_value: Optional[flo
     return "BEATING" if engine_value <= benchmark_value else "LAGGING"
 
 
+def _gated_status(engine_value: Optional[float], benchmark_value: Optional[float],
+                  higher_is_better: bool, sample_size: Optional[int],
+                  min_samples: int) -> str:
+    """BEATING/LAGGING only when the effective sample clears the gate.
+
+    A measured value from a handful of orders/evaluations is still displayed,
+    but no institutional verdict is attached until ``min_samples`` samples
+    back it (see ``MIN_EXECUTION_ORDERS_FOR_VERDICT``).
+    """
+    if sample_size is not None and sample_size < min_samples:
+        return "UNMEASURED"
+    return _compare_status(engine_value, benchmark_value, higher_is_better)
+
+
+def _sample_basis(value: Optional[float], sample_size: Optional[int],
+                  min_samples: int) -> str:
+    """Metrics-basis label honouring the minimum-sample gates."""
+    if value is None:
+        return "unavailable"
+    if sample_size is not None and sample_size < min_samples:
+        return "insufficient_sample"
+    return "measured"
+
+
+def _cap_score_without_risk(score: Optional[int],
+                            risk_score: Optional[int]) -> Optional[int]:
+    """Cap a grade-bearing score at the top of the B band (77) when the
+    risk-adjusted pillar could not be measured.
+
+    Renormalizing pillars away previously let a bot with PF < 1 and negative
+    expectancy grade A/B+ purely on execution + drawdown (drawdown itself
+    flattered by idle capital). An unmeasured risk pillar must not be
+    silently treated as neutral evidence for a top grade.
+    """
+    if score is None:
+        return None
+    if risk_score is None:
+        return min(score, 77)
+    return score
+
+
 def _build_empty_machinery_report() -> EngineMachineryReport:
     empty_metrics = [
         BenchmarkComparisonMetric(
-            name="Tick-to-Trade Latency",
+            name="Signal Age (Entry Confirmation Delay)",
             category="LATENCY",
             engine_value=None,
             engine_formatted="--",
-            benchmark_name="Institutional Standard",
-            benchmark_value=150.0,
-            benchmark_formatted="< 150.0 ms",
+            benchmark_name="Informational (tick-confirmation queue)",
+            benchmark_value=None,
+            benchmark_formatted="—",
             status="UNMEASURED",
             data_basis="unavailable",
-            description="Signal detection to IBKR submit and fill confirmation delay (signal_age_s + total_execute_ns).",
+            description="Mean delay from crossover detection (signal_time) to order submit. Includes the deliberate tick-confirmation dwell, so it is reported informationally with no latency SLA.",
+        ),
+        BenchmarkComparisonMetric(
+            name="Execution Duration (Limit-Escalation Dwell)",
+            category="LATENCY",
+            engine_value=None,
+            engine_formatted="--",
+            benchmark_name="Informational (patient limit escalation)",
+            benchmark_value=None,
+            benchmark_formatted="—",
+            status="UNMEASURED",
+            data_basis="unavailable",
+            description="Mean ExecutionManager.execute duration. Includes intentional patient limit-escalation waiting for fills, so it is not comparable to DMA order latency.",
         ),
         BenchmarkComparisonMetric(
             name="Tail Latency & Jitter (p99)",
             category="TAIL_JITTER",
             engine_value=None,
             engine_formatted="--",
-            benchmark_name="Hedge Fund Execution SLA",
-            benchmark_value=500.0,
-            benchmark_formatted="Cascade < 500 µs | Queue < 50 ms",
+            benchmark_name="F5 Cascade Gate (bots)",
+            benchmark_value=F5_CASCADE_P99_BUDGET_US,
+            benchmark_formatted="Cascade p99 ≤ 500 ms | Queue < 50 ms",
             status="UNMEASURED",
             data_basis="unavailable",
-            description="p99 tail latency of exit condition check cascade and execution thread queue wait.",
+            description="Worst-interval p99 of the exit condition check cascade (F5 gate: ≤500 ms) and execution thread queue wait.",
         ),
         BenchmarkComparisonMetric(
             name="Adverse Selection / Markout (+30s)",
@@ -941,12 +1073,12 @@ def _build_empty_machinery_report() -> EngineMachineryReport:
             category="DECISION_COST",
             engine_value=None,
             engine_formatted="--",
-            benchmark_name="Sub-Millisecond Cascade (F5)",
-            benchmark_value=150.0,
-            benchmark_formatted="< 150.0 µs",
+            benchmark_name="F5 Cascade Gate (bots)",
+            benchmark_value=F5_CASCADE_P99_BUDGET_US,
+            benchmark_formatted="p99 ≤ 500 ms (F5)",
             status="UNMEASURED",
             data_basis="unavailable",
-            description="Exit condition check cascade duration (cascade_ns p90) and evaluation throughput.",
+            description="Worst-interval cascade p99 (cascade_ns) and evaluation throughput, judged against the bots' F5 gate (p99 ≤ 500 ms).",
         ),
     ]
     return EngineMachineryReport(
@@ -957,18 +1089,41 @@ def _build_empty_machinery_report() -> EngineMachineryReport:
     )
 
 
+def _item_mode(item: Any) -> Optional[str]:
+    """``trading_mode`` carried by a metrics/order record (or its snapshot)."""
+    if not isinstance(item, dict):
+        return None
+    for source in (item, item.get("snapshot") if isinstance(item.get("snapshot"), dict) else {}):
+        if not isinstance(source, dict):
+            continue
+        for key in ("trading_mode", "mode"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip().lower() in ("paper", "live"):
+                return value.strip().lower()
+    return None
+
+
 def _summarize_execution_metrics(
     raw_data: Any,
     bot_scope: str = "ALL",
     period_start: Optional[datetime] = None,
+    mode: str = "all",
+    orders_data: Any = None,
 ) -> Tuple[Optional[float], Optional[float], Optional[float], EngineMachineryReport]:
     """
     Summarize execution-metrics intervals and order records (Issue #300).
 
+    ``orders_data`` is the standalone ``execution_orders`` collection stream
+    (one document per order, written by the bots' metrics transport). Order
+    records embedded in interval snapshots are still honoured and de-duplicated
+    against the standalone stream. ``mode`` filters to telemetry stamped with
+    that mode; unstamped legacy records are excluded from a paper/live view
+    because their provenance cannot be established.
+
     Returns:
         (effective_over_quoted_ratio_pct, rejection_rate_pct, fill_rate_pct, machinery_report)
     """
-    if not raw_data:
+    if not raw_data and not orders_data:
         return None, None, None, _build_empty_machinery_report()
 
     raw_orders: List[Dict[str, Any]] = []
@@ -985,6 +1140,7 @@ def _summarize_execution_metrics(
 
         parent_ts = rec.get("ts") or rec.get("timestamp")
         parent_sym = rec.get("symbol")
+        parent_mode = _item_mode(rec)
 
         for order_key in ("orders", "order_records"):
             nested_orders = rec.get(order_key)
@@ -997,6 +1153,8 @@ def _summarize_execution_metrics(
                         item["ts"] = parent_ts
                     if not item.get("symbol") and parent_sym:
                         item["symbol"] = parent_sym
+                    if _item_mode(item) is None and parent_mode:
+                        item["trading_mode"] = parent_mode
                     raw_orders.append(item)
 
         snap = rec.get("snapshot")
@@ -1008,6 +1166,8 @@ def _summarize_execution_metrics(
                 iv["ts"] = parent_ts
             if not iv.get("symbol") and parent_sym:
                 iv["symbol"] = parent_sym
+            if _item_mode(iv) is None and parent_mode:
+                iv["trading_mode"] = parent_mode
             raw_intervals.append(iv)
         elif "counters" in rec or "latency" in rec or ("orders" not in rec and "order_records" not in rec):
             raw_intervals.append(rec)
@@ -1030,7 +1190,76 @@ def _summarize_execution_metrics(
         for rec in raw_data:
             _ingest_record(rec)
 
+    # Standalone per-order stream (execution_orders collection): flat order
+    # records, optionally nested under orders/order_records/records keys.
+    # These are the authoritative order sample for period windows — embedded
+    # copies exist only in whichever interval snapshots happen to be sampled.
+    def _ingest_orders_data(data: Any) -> None:
+        if isinstance(data, dict):
+            for key in ("orders", "order_records"):
+                value = data.get(key)
+                if isinstance(value, list):
+                    for rec in value:
+                        _ingest_record(rec)
+            records = data.get("records")
+            if isinstance(records, list):
+                for rec in records:
+                    _ingest_record(rec)
+            if "order_id" in data or "spread_at_execution" in data or "success" in data:
+                raw_orders.append(dict(data))
+        elif isinstance(data, list):
+            for rec in data:
+                if isinstance(rec, dict) and any(
+                    key in rec
+                    for key in (
+                        "success", "timeout", "market_fallback", "order_id",
+                        "total_execute_ns", "execution_time_seconds", "method",
+                        "action", "fill_price", "slippage", "spread_at_execution",
+                    )
+                ) and "snapshot" not in rec and "counters" not in rec:
+                    raw_orders.append(dict(rec))
+                else:
+                    _ingest_record(rec)
+
+    _ingest_orders_data(orders_data)
+
+    # De-duplicate orders seen both embedded and standalone. Keyed on broker
+    # order identity when present, else (symbol, ts, action, fill, execute ns).
+    _seen_orders = set()
+    _deduped_orders: List[Dict[str, Any]] = []
+    for _order in raw_orders:
+        _oid = _order.get("order_id")
+        _ots = str(_order.get("ts") or _order.get("timestamp") or "")
+        if _oid is not None:
+            _key = ("oid", str(_order.get("symbol") or "").upper(), _oid)
+        elif _ots:
+            _key = (
+                "sig",
+                str(_order.get("symbol") or "").upper(),
+                _ots,
+                str(_order.get("action") or ""),
+                str(_order.get("side") or ""),
+                str(_order.get("fill_price")),
+                str(_order.get("total_execute_ns")),
+                str(_order.get("spread_at_execution")),
+                str(_order.get("slippage")),
+                str(_order.get("success")),
+                str(_order.get("timeout")),
+                str(_order.get("method")),
+            )
+        else:
+            _key = None
+        if _key is not None:
+            if _key in _seen_orders:
+                continue
+            _seen_orders.add(_key)
+        _deduped_orders.append(_order)
+    raw_orders = _deduped_orders
+
     norm_scope = (bot_scope or "ALL").upper().strip()
+    norm_mode = (mode or "all").lower().strip()
+    if norm_mode == "both":
+        norm_mode = "all"
 
     def _match_scope(item: Dict[str, Any]) -> bool:
         if norm_scope == "ALL":
@@ -1049,11 +1278,34 @@ def _summarize_execution_metrics(
             return False
         return True
 
-    orders = [o for o in raw_orders if _match_scope(o) and _match_period(o)]
-    intervals = [i for i in raw_intervals if _match_scope(i) and _match_period(i)]
+    def _match_mode(item: Dict[str, Any]) -> bool:
+        if norm_mode not in ("paper", "live"):
+            return True
+        # Unstamped legacy records cannot be attributed to a mode; excluding
+        # them from a single-mode view is deliberate (they remain in "all").
+        return _item_mode(item) == norm_mode
+
+    orders = [
+        o for o in raw_orders
+        if _match_scope(o) and _match_period(o) and _match_mode(o)
+    ]
+    intervals = [
+        i for i in raw_intervals
+        if _match_scope(i) and _match_period(i) and _match_mode(i)
+    ]
 
     if not orders and not intervals:
         return None, None, None, _build_empty_machinery_report()
+
+    # Honest telemetry coverage: span of the records actually summarised.
+    _window_dts = [
+        dt for dt in (
+            parse_iso_datetime(item.get("ts") or item.get("timestamp"))
+            for item in (*orders, *intervals)
+        ) if dt
+    ]
+    telemetry_window_start = min(_window_dts).isoformat() if _window_dts else None
+    telemetry_window_end = max(_window_dts).isoformat() if _window_dts else None
 
     # Part A: The 3 execution metrics
     eq_ratio: Optional[float] = None
@@ -1069,25 +1321,35 @@ def _summarize_execution_metrics(
         if total_quoted > 0:
             eq_ratio = round((total_eff / total_quoted) * 100.0, 1)
 
+    # Rejection/fill denominators exclude pre-submit failures (validation,
+    # unhealthy connection, expired signal window — the order never reached
+    # the broker, so it is neither a broker rejection nor a fill attempt).
+    # A market-fallback order that filled is a fill, not a rejection; a
+    # timeout is captured via success=False. (Previously every
+    # market_fallback counted as rejected even when it filled.)
+    submitted_orders = [o for o in orders if o.get("pre_submit_failure") is not True]
+    eq_sample_size = len(valid_eq_orders)
+    fill_sample_size = len(submitted_orders)
+
     rejection_rate: Optional[float] = None
-    if orders:
+    if submitted_orders:
         rejected = sum(
-            1 for o in orders
-            if o.get("timeout") is True
-            or o.get("market_fallback") is True
+            1 for o in submitted_orders
+            if o.get("broker_rejected") is True
             or o.get("success") is False
         )
-        rejection_rate = round((rejected / len(orders)) * 100.0, 2)
+        rejection_rate = round((rejected / len(submitted_orders)) * 100.0, 2)
 
     fill_rate: Optional[float] = None
-    if orders:
-        filled = sum(1 for o in orders if o.get("success") is True)
-        fill_rate = round((filled / len(orders)) * 100.0, 2)
+    if submitted_orders:
+        filled = sum(1 for o in submitted_orders if o.get("success") is True)
+        fill_rate = round((filled / len(submitted_orders)) * 100.0, 2)
     elif intervals:
         submitted = sum((iv.get("snapshot") or iv).get("counters", {}).get("orders_submitted", 0) for iv in intervals)
         if submitted > 0:
             flush_errs = sum((iv.get("snapshot") or iv).get("counters", {}).get("flush_errors", 0) for iv in intervals)
             fill_rate = round(max(0.0, min(100.0, ((submitted - flush_errs) / submitted) * 100.0)), 2)
+            fill_sample_size = int(submitted)
 
     # Part B: Machinery aggregation helper functions
     def _get_series(series_name: str) -> Dict[str, Optional[float]]:
@@ -1141,7 +1403,17 @@ def _summarize_execution_metrics(
             if counter_name in counters:
                 found = True
                 total += int(counters.get(counter_name) or 0)
-        return total if found else 0
+        # Absent in every snapshot = unmeasured, not a measured zero. (The old
+        # ``else 0`` fabricated BEATING verdicts for counters older snapshots
+        # never carried.)
+        return total if found else None
+
+    def _counter_sample(counter_name: str) -> int:
+        """Number of intervals actually carrying ``counter_name``."""
+        return sum(
+            1 for iv in intervals
+            if counter_name in ((iv.get("snapshot") or iv).get("counters") or {})
+        )
 
     # 1. Tick-to-Trade Latency
     sig_age_info = _get_series("signal_age_s")
@@ -1149,11 +1421,17 @@ def _summarize_execution_metrics(
 
     exec_ns_vals = [float(o["total_execute_ns"]) for o in orders if o.get("total_execute_ns") is not None]
     exec_ms = (sum(exec_ns_vals) / len(exec_ns_vals)) / 1e6 if exec_ns_vals else None
+    exec_sample = len(exec_ns_vals)
     if exec_ms is None:
         exec_s_vals = [float(o["execution_time_seconds"]) for o in orders if o.get("execution_time_seconds") is not None]
         if exec_s_vals:
             exec_ms = (sum(exec_s_vals) / len(exec_s_vals)) * 1000.0
+            exec_sample = len(exec_s_vals)
 
+    # Retained for API compatibility only; the two components are now
+    # reported separately and informationally (see rows below). Summing a
+    # confirmation dwell and an escalation dwell and judging the total
+    # against a 150 ms DMA SLA was a category error.
     t2t_ms: Optional[float] = None
     if sig_age_ms is not None or exec_ms is not None:
         t2t_ms = round((sig_age_ms or 0.0) + (exec_ms or 0.0), 1)
@@ -1165,9 +1443,11 @@ def _summarize_execution_metrics(
     queue_p99_ms = round(queue_info["p99"] / 1e6, 2) if queue_info.get("p99") is not None else None
 
     # 3. Adverse Selection / Markout
+    m30_info = _get_series("markout_30s_bps")
     m1 = _get_series("markout_1s_bps").get("mean")
     m5 = _get_series("markout_5s_bps").get("mean")
-    m30 = _get_series("markout_30s_bps").get("mean")
+    m30 = m30_info.get("mean")
+    markout_sample = int(m30_info.get("count") or 0)
     m1_val = round(m1, 2) if m1 is not None else None
     m5_val = round(m5, 2) if m5 is not None else None
     m30_val = round(m30, 2) if m30 is not None else None
@@ -1179,22 +1459,25 @@ def _summarize_execution_metrics(
     exit_blocked = _get_counter("exit_blocked_by_entry")
     loop_errors = _get_counter("event_loop_errors")
 
-    # 6. Broker calls on hot path
-    broker_quotes = None
+    # 6. Broker calls on hot path. ``broker_quote_calls_total`` is a cumulative
+    # process counter: taking its max made the figure identical in every
+    # period/mode window (all-time total of the busiest bot). Sum the
+    # per-interval deltas instead; fall back to the legacy interval counter
+    # for snapshots predating the interval field.
+    broker_quotes: Optional[int] = None
+    broker_sample = 0
     if intervals:
-        broker_quotes = max(
-            (int((iv.get("snapshot") or iv).get("broker_quote_calls_total") or 0))
+        _interval_quotes = [
+            int((iv.get("snapshot") or iv).get("broker_quote_calls_interval") or 0)
             for iv in intervals
-        )
-        if broker_quotes == 0:
-            broker_quotes = sum(
-                (int((iv.get("snapshot") or iv).get("broker_quote_calls_interval") or 0))
-                for iv in intervals
-            )
-        if broker_quotes == 0:
-            counter_quotes = _get_counter("broker_quote_calls")
-            if counter_quotes:
-                broker_quotes = counter_quotes
+            if (iv.get("snapshot") or iv).get("broker_quote_calls_interval") is not None
+        ]
+        if _interval_quotes:
+            broker_quotes = sum(_interval_quotes)
+            broker_sample = len(_interval_quotes)
+        else:
+            broker_quotes = _get_counter("broker_quote_calls")
+            broker_sample = _counter_sample("broker_quote_calls")
 
 
     # 7. Decision-Path Cost
@@ -1206,29 +1489,51 @@ def _summarize_execution_metrics(
 
     metrics_list: List[BenchmarkComparisonMetric] = []
 
-    # 1. Tick-to-Trade
+    # 1a/1b. Signal age and execution duration, reported separately and
+    # informationally. Signal age includes the deliberate tick-confirmation
+    # dwell (signal_time -> submit); execution duration includes patient
+    # limit-escalation dwell. Neither is comparable to a DMA latency SLA, so
+    # neither carries a BEATING/LAGGING verdict.
     metrics_list.append(BenchmarkComparisonMetric(
-        name="Tick-to-Trade Latency",
+        name="Signal Age (Entry Confirmation Delay)",
         category="LATENCY",
-        engine_value=t2t_ms,
-        engine_formatted=f"{t2t_ms:.1f} ms" if t2t_ms is not None else "--",
-        benchmark_name="Institutional Standard",
-        benchmark_value=150.0,
-        benchmark_formatted="< 150.0 ms",
-        status=_compare_status(t2t_ms, 150.0, higher_is_better=False) if t2t_ms is not None else "UNMEASURED",
-        data_basis="measured" if t2t_ms is not None else "unavailable",
-        description="Signal detection to IBKR submit and fill confirmation delay (signal_age_s + total_execute_ns).",
+        engine_value=round(sig_age_ms, 1) if sig_age_ms is not None else None,
+        engine_formatted=f"{sig_age_ms:.0f} ms mean" if sig_age_ms is not None else "--",
+        benchmark_name="Informational (tick-confirmation queue)",
+        benchmark_value=None,
+        benchmark_formatted="—",
+        status="UNMEASURED",
+        data_basis="measured" if sig_age_ms is not None else "unavailable",
+        description="Mean delay from crossover detection (signal_time) to order submit (signal_age_s). Includes the deliberate tick-confirmation dwell; informational only.",
+        sample_size=int(sig_age_info.get("count") or 0) or None,
+    ))
+    metrics_list.append(BenchmarkComparisonMetric(
+        name="Execution Duration (Limit-Escalation Dwell)",
+        category="LATENCY",
+        engine_value=round(exec_ms, 1) if exec_ms is not None else None,
+        engine_formatted=f"{exec_ms:.0f} ms mean" if exec_ms is not None else "--",
+        benchmark_name="Informational (patient limit escalation)",
+        benchmark_value=None,
+        benchmark_formatted="—",
+        status="UNMEASURED",
+        data_basis="measured" if exec_ms is not None else "unavailable",
+        description="Mean ExecutionManager.execute duration (total_execute_ns). Includes intentional patient limit-escalation waiting for fills; informational only.",
+        sample_size=exec_sample or None,
     ))
 
-    # 2. Tail Latency
+    # 2. Tail Latency (F5 gate: worst-interval cascade p99 <= 500 ms)
     tail_str = "--"
     tail_status = "UNMEASURED"
     tail_basis = "unavailable"
+    cascade_count = int(cascade_info.get("count") or 0)
     if cascade_p99_us is not None or queue_p99_ms is not None:
-        casc_label = f"{cascade_p99_us:.1f} µs" if cascade_p99_us is not None else "N/A"
+        casc_label = f"{cascade_p99_us:,.0f} µs" if cascade_p99_us is not None else "N/A"
         q_label = f"{queue_p99_ms:.1f} ms" if queue_p99_ms is not None else "N/A"
         tail_str = f"Cascade: {casc_label} | Queue: {q_label}"
-        tail_status = "OPTIMAL" if (cascade_p99_us is None or cascade_p99_us <= 500.0) and (queue_p99_ms is None or queue_p99_ms <= 50.0) else "WARNING"
+        if cascade_count < MIN_SERIES_SAMPLES_FOR_VERDICT:
+            tail_status = "UNMEASURED"
+        else:
+            tail_status = "OPTIMAL" if (cascade_p99_us is None or cascade_p99_us <= F5_CASCADE_P99_BUDGET_US) and (queue_p99_ms is None or queue_p99_ms <= 50.0) else "WARNING"
         tail_basis = "measured"
 
     metrics_list.append(BenchmarkComparisonMetric(
@@ -1236,12 +1541,13 @@ def _summarize_execution_metrics(
         category="TAIL_JITTER",
         engine_value=cascade_p99_us,
         engine_formatted=tail_str,
-        benchmark_name="Hedge Fund Execution SLA",
-        benchmark_value=500.0,
-        benchmark_formatted="Cascade < 500 µs | Queue < 50 ms",
+        benchmark_name="F5 Cascade Gate (bots)",
+        benchmark_value=F5_CASCADE_P99_BUDGET_US,
+        benchmark_formatted="Cascade p99 ≤ 500 ms | Queue < 50 ms",
         status=tail_status,
         data_basis=tail_basis,
-        description="p99 tail latency of exit condition check cascade and execution thread queue wait.",
+        description="Worst-interval p99 of the exit condition check cascade (F5 gate ≤500 ms) and execution thread queue wait. Percentiles merge as the worst interval, so one bad interval governs the window.",
+        sample_size=cascade_count or None,
     ))
 
     # 3. Markout
@@ -1259,7 +1565,9 @@ def _summarize_execution_metrics(
         if m30_val is None:
             markout_status = "UNMEASURED"
         else:
-            markout_status = "BEATING" if m30_val >= 0.0 else "LAGGING"
+            markout_status = _gated_status(
+                m30_val, 0.0, True, markout_sample, MIN_SERIES_SAMPLES_FOR_VERDICT,
+            )
         markout_basis = "measured"
 
     metrics_list.append(BenchmarkComparisonMetric(
@@ -1273,6 +1581,7 @@ def _summarize_execution_metrics(
         status=markout_status,
         data_basis=markout_basis,
         description="Signed post-entry price move from fill price at +1s, +5s, +30s (+ = favorable, - = adverse).",
+        sample_size=markout_sample or None,
     ))
 
     # 4. Reconciliation
@@ -1287,6 +1596,7 @@ def _summarize_execution_metrics(
         status=("BEATING" if rec_events == 0 else "LAGGING") if rec_events is not None else "UNMEASURED",
         data_basis="measured" if rec_events is not None else "unavailable",
         description="Buckets entering post-submit broker reconciliation due to unconfirmed broker fills (F4).",
+        sample_size=_counter_sample("reconciliation_events") or None,
     ))
 
     # 5. Technical Concurrency
@@ -1311,6 +1621,10 @@ def _summarize_execution_metrics(
         status=conc_status,
         data_basis=conc_basis,
         description="Exits delayed behind blocking entries (F2) and asyncio/ib_insync event loop errors (F4).",
+        sample_size=max(
+            _counter_sample("exit_blocked_by_entry"),
+            _counter_sample("event_loop_errors"),
+        ) or None,
     ))
 
     # 6. Broker calls on hot path
@@ -1324,31 +1638,38 @@ def _summarize_execution_metrics(
         benchmark_formatted="0 calls",
         status=("BEATING" if broker_quotes == 0 else "LAGGING") if broker_quotes is not None else "UNMEASURED",
         data_basis="measured" if broker_quotes is not None else "unavailable",
-        description="Live broker quote round-trips executed on the critical tick evaluation path.",
+        description="Live broker quote round-trips executed on the critical tick evaluation path (sum of per-interval deltas).",
+        sample_size=broker_sample or None,
     ))
 
-    # 7. Decision-path cost
+    # 7. Decision-path cost — judged by the bots' F5 gate (worst-interval
+    # cascade p99 <= 500 ms), not by a sub-millisecond budget no Python tick
+    # handler doing broker/governance work inline could ever meet.
     dec_str = "--"
     dec_status = "UNMEASURED"
     dec_basis = "unavailable"
-    if cascade_p90_us is not None or (cascade_evals is not None and cascade_evals > 0):
-        c_p = f"{cascade_p90_us:.1f} µs (p90)" if cascade_p90_us is not None else "N/A"
+    if cascade_p99_us is not None or (cascade_evals is not None and cascade_evals > 0):
+        c_p = f"{cascade_p99_us:,.0f} µs p99" if cascade_p99_us is not None else "N/A"
         ev_s = f"{cascade_evals:,} evals" if cascade_evals is not None else "0 evals"
         dec_str = f"{c_p} | {ev_s}"
-        dec_status = "BEATING" if (cascade_p90_us is None or cascade_p90_us <= 150.0) else "LAGGING"
+        dec_status = _gated_status(
+            cascade_p99_us, F5_CASCADE_P99_BUDGET_US, False,
+            cascade_count, MIN_SERIES_SAMPLES_FOR_VERDICT,
+        ) if cascade_p99_us is not None else "UNMEASURED"
         dec_basis = "measured"
 
     metrics_list.append(BenchmarkComparisonMetric(
         name="Decision-Path Cost",
         category="DECISION_COST",
-        engine_value=cascade_p90_us,
+        engine_value=cascade_p99_us,
         engine_formatted=dec_str,
-        benchmark_name="Sub-Millisecond Cascade (F5)",
-        benchmark_value=150.0,
-        benchmark_formatted="< 150.0 µs",
+        benchmark_name="F5 Cascade Gate (bots)",
+        benchmark_value=F5_CASCADE_P99_BUDGET_US,
+        benchmark_formatted="p99 ≤ 500 ms (F5)",
         status=dec_status,
         data_basis=dec_basis,
-        description="Exit condition check cascade duration (cascade_ns p90) and evaluation throughput.",
+        description="Exit condition check cascade worst-interval p99 (cascade_ns; p90 retained on the report) and evaluation throughput, judged against the F5 gate.",
+        sample_size=cascade_count or None,
     ))
 
     # 7b. Cascade phase breakdown (#372 / F5 tail attribution).
@@ -1367,6 +1688,7 @@ def _summarize_execution_metrics(
         ("trail", "Cascade Phase · Trailing Stop", "Trailing-stop state update."),
         ("income", "Cascade Phase · Income Ratchet", "Income deferral / ratchet evaluation."),
         ("prep", "Cascade Phase · Card/Timestamp Prep", "Position-card, timestamp and bucket resolution."),
+        ("governance", "Cascade Phase · Exit Governance Refresh", "Exit-governance refresh (telemetry decode, Firestore mirror, PF gate) inside the cascade."),
         ("friday", "Cascade Phase · Friday Guard", "Weekend/Friday close guard."),
         ("guard", "Cascade Phase · Position Guard", "Position-card presence / zero-share guard."),
     ]
@@ -1380,24 +1702,29 @@ def _summarize_execution_metrics(
             f"{_p99_us:,.1f} µs p99"
             + (f" | {_mean_us:,.1f} µs mean" if _mean_us is not None else "")
         ) if _p99_us is not None else "--"
-        # Target mirrors the whole-cascade p99 budget of 500 µs. A single phase
-        # above it is, by construction, the one holding the tail. The value is
-        # already in microseconds (ns / 1000), so comparing against 500_000
-        # would be 1000x too lenient (Issue #146 F5).
+        # A single phase whose p99 alone exceeds the whole-cascade F5 budget
+        # (500 ms) is, by construction, the phase holding the tail. The old
+        # 500 µs per-phase budget was a units error: it condemned every phase
+        # of every healthy cascade (the bots' F5 gate is in milliseconds).
+        _phase_count = int(_info.get("count") or 0)
         _status = "UNMEASURED"
         if _p99_us is not None:
-            _status = "LAGGING" if _p99_us > 500.0 else "BEATING"
+            _status = _gated_status(
+                _p99_us, F5_CASCADE_P99_BUDGET_US, False,
+                _phase_count, MIN_SERIES_SAMPLES_FOR_VERDICT,
+            )
         metrics_list.append(BenchmarkComparisonMetric(
             name=_name,
             category="DECISION_COST",
             engine_value=_p99_us,
             engine_formatted=_val_str,
-            benchmark_name="Phase p99 within budget (F5)",
-            benchmark_value=500.0,
-            benchmark_formatted="< 500 µs p99",
+            benchmark_name="Phase p99 vs whole-cascade F5 budget",
+            benchmark_value=F5_CASCADE_P99_BUDGET_US,
+            benchmark_formatted="≤ 500 ms p99 (F5)",
             status=_status,
             data_basis="measured",
             description=_desc,
+            sample_size=_phase_count or None,
         ))
 
     # #495/D2 (F5): direct strategy-lock hold. `cascade_ns` is only the
@@ -1413,7 +1740,7 @@ def _summarize_execution_metrics(
             + (f" | {_lock_p99_ms:,.1f} ms p99" if _lock_p99_ms is not None else "")
         ) if _lock_max_ms is not None else "--"
         _lock_status = "UNMEASURED"
-        if _lock_max_ms is not None:
+        if _lock_max_ms is not None and int(_lock_info.get("count") or 0) >= MIN_SERIES_SAMPLES_FOR_VERDICT:
             _lock_status = "LAGGING" if _lock_max_ms > 2_000.0 else "BEATING"
         metrics_list.append(BenchmarkComparisonMetric(
             name="Strategy Lock Hold (F5)",
@@ -1430,14 +1757,26 @@ def _summarize_execution_metrics(
                 "(#495/D2). The gate also requires cascade p50 <= 50 ms / "
                 "p99 <= 500 ms / max <= 2,000 ms; see scripts/cascade_f5_gate.py."
             ),
+            sample_size=int(_lock_info.get("count") or 0) or None,
         ))
 
     has_measured = any(m.data_basis == "measured" for m in metrics_list)
+    _scope_note = "Live / Paper only (virtual clock in replay)"
+    if norm_mode in ("paper", "live"):
+        _scope_note += f" · filtered to {norm_mode} telemetry (mode-stamped records only)"
     machinery_report = EngineMachineryReport(
         is_available=has_measured,
         data_basis="measured" if has_measured else "unavailable",
-        scope_note="Live / Paper only (virtual clock in replay)",
+        scope_note=_scope_note,
         tick_to_trade_ms=t2t_ms,
+        signal_age_ms=round(sig_age_ms, 1) if sig_age_ms is not None else None,
+        execution_duration_ms=round(exec_ms, 1) if exec_ms is not None else None,
+        window_start=telemetry_window_start,
+        window_end=telemetry_window_end,
+        interval_count=len(intervals),
+        order_count=len(orders),
+        eq_sample_size=eq_sample_size,
+        fill_sample_size=fill_sample_size,
         cascade_p99_us=cascade_p99_us,
         queue_wait_p99_ms=queue_p99_ms,
         markout_1s_bps=m1_val,
@@ -1498,6 +1837,7 @@ def calculate_engine_performance(
     history_limit: Optional[int] = None,
     now: Optional[datetime] = None,
     execution_metrics_data: Optional[Any] = None,
+    execution_orders_data: Optional[Any] = None,
     include_manual: bool = False,
 ) -> EnginePerformanceResponse:
     """
@@ -1536,7 +1876,7 @@ def calculate_engine_performance(
     payload_key = _payload_fingerprint(
         trades, bot_overview_data, bot_configs, account_overview_data,
         benchmark_price_series, benchmark_series_dates, history_limit,
-        execution_metrics_data,
+        execution_metrics_data, execution_orders_data,
     )
     cache_key = (
         f"perf_{period}_{bot_scope}_{benchmark_symbol}_{norm_mode}_{include_manual}_{payload_key}"
@@ -1670,6 +2010,8 @@ def calculate_engine_performance(
         sym_fill_provenance_known = 0
         sym_validated = 0
         sym_matched = 0
+        sym_notional_sum = 0.0
+        sym_notional_count = 0
         daily_sym_pnl: Dict[str, float] = {}
 
         for tr in sym_trades:
@@ -1678,6 +2020,19 @@ def calculate_engine_performance(
                         or (tr.get("stock_pnl", 0) + tr.get("option_pnl", 0)) or 0.0)
             comm = estimate_trade_commission(tr)
             sym_commissions += comm
+
+            # Average deployed notional per trade (entry price x quantity) —
+            # scales the expectancy-score anchors across bots of different
+            # sizes. Only counted where both legs are recorded.
+            _entry_px = tr.get("entryPrice")
+            _qty_for_notional = _extract_quantity(tr)
+            try:
+                _entry_px_f = float(_entry_px) if _entry_px is not None else 0.0
+            except (TypeError, ValueError):
+                _entry_px_f = 0.0
+            if _entry_px_f > 0 and _qty_for_notional is not None and _qty_for_notional > 0:
+                sym_notional_sum += _entry_px_f * float(_qty_for_notional)
+                sym_notional_count += 1
 
             # Signed adverse slippage vs arrival mid, only where measured
             slip = _extract_adverse_slippage(tr)
@@ -1736,6 +2091,8 @@ def calculate_engine_performance(
             "trades_count": trades_count,
             "wins": wins,
             "losses": losses,
+            "notional_sum": sym_notional_sum,
+            "notional_count": sym_notional_count,
         }
 
         win_rate = round((wins / trades_count) * 100.0, 1) if trades_count > 0 else 0.0
@@ -1752,12 +2109,13 @@ def calculate_engine_performance(
         expectancy_dollars = round((p_win * avg_win) - (p_loss * avg_loss), 2)
         expectancy_pct = round((expectancy_dollars / alloc_cap) * 100.0, 2) if alloc_cap > 0 else 0.0
 
-        # Continuous daily series across the whole window (zero days included)
-        # so annualization uses the real number of sessions, not just the days
-        # that happened to contain a trade (Issue #146 F4). Mark open positions
-        # to market on the final session so NAV reflects unrealized P&L too.
+        # Continuous daily series from the first traded session (quiet days
+        # after it remain zero-filled so annualization uses the real number
+        # of sessions, Issue #146 F4; pre-trading idle months are trimmed via
+        # _series_start_for). Mark open positions to market on the final
+        # session so NAV reflects unrealized P&L too.
         sym_daily_returns, sym_active_days = build_continuous_daily_returns(
-            daily_sym_pnl, alloc_cap, period_start, now
+            daily_sym_pnl, alloc_cap, _series_start_for(daily_sym_pnl, period_start), now
         )
         if sym_daily_returns and unrealized_pnl:
             sym_daily_returns[-1] += unrealized_pnl / alloc_cap
@@ -1817,13 +2175,27 @@ def calculate_engine_performance(
                 ((abs(bot_benchmark_mdd) - abs(sym_mdd)) / abs(bot_benchmark_mdd)) * 100.0, 1
             )
 
-        # Bot rating score (renormalized over available pillars)
+        # Bot rating score (renormalized over available pillars, but capped
+        # at the top of the B band when the risk pillar is unmeasured —
+        # see _cap_score_without_risk).
         b_exec = score_execution_quality(fill_conf_rate, recon_rate, cost_drag)
         b_risk = score_risk_adjusted_returns(sym_sharpe, sym_sortino, sym_calmar)
-        b_exp = score_expectancy_and_edge(pf, win_rate, payoff, expectancy_dollars) if trades_count > 0 else None
+        sym_avg_notional = (
+            sym_notional_sum / sym_notional_count if sym_notional_count > 0 else None
+        )
+        b_exp = (
+            score_expectancy_and_edge(
+                pf, win_rate, payoff, expectancy_dollars,
+                average_notional=sym_avg_notional,
+            )
+            if trades_count > 0 else None
+        )
         b_cap = score_capital_preservation(sym_mdd, sym_mdd_reduction)
-        bot_score = _renormalized_score(
-            [(b_exec, 0.25), (b_risk, 0.25), (b_exp, 0.25), (b_cap, 0.25)]
+        bot_score = _cap_score_without_risk(
+            _renormalized_score(
+                [(b_exec, 0.25), (b_risk, 0.25), (b_exp, 0.25), (b_cap, 0.25)]
+            ),
+            b_risk,
         )
 
         # Status badge and diagnostic
@@ -1976,12 +2348,14 @@ def calculate_engine_performance(
         if resolved_nav is not None:
             current_nav = resolved_nav
 
-    # Continuous daily series across the whole window (zero days included),
-    # with open positions marked to market on the final session (#146 F4).
-    # ``distinct_days`` keeps its original meaning: calendar days that traded,
-    # used for sample confidence. Ratio gating uses the weekday-session count.
+    # Continuous daily series from the first traded session (quiet days
+    # after it zero-filled, #146 F4), with open positions marked to market on
+    # the final session. ``distinct_days`` keeps its original meaning:
+    # calendar days that traded, used for sample confidence. Ratio gating
+    # uses the weekday-session count.
     portfolio_daily_returns, active_sessions = build_continuous_daily_returns(
-        daily_portfolio_pnl, total_allocated, period_start, now
+        daily_portfolio_pnl, total_allocated,
+        _series_start_for(daily_portfolio_pnl, period_start), now,
     )
     distinct_days = len(daily_portfolio_pnl)
     if portfolio_daily_returns and total_unrealized:
@@ -2057,13 +2431,26 @@ def calculate_engine_performance(
     # -----------------------------------------------------------------------
     exec_score = score_execution_quality(overall_fill_confirmation, overall_reconciliation, portfolio_cost_drag)
     risk_score = score_risk_adjusted_returns(overall_sharpe, overall_sortino, overall_calmar)
+    _port_notional_sum = sum(
+        float(sym_aggregates.get(s, {}).get("notional_sum", 0.0) or 0.0) for s in scope_symbols
+    )
+    _port_notional_count = sum(
+        int(sym_aggregates.get(s, {}).get("notional_count", 0) or 0) for s in scope_symbols
+    )
+    portfolio_avg_notional = (
+        _port_notional_sum / _port_notional_count if _port_notional_count > 0 else None
+    )
     edge_score = score_expectancy_and_edge(
-        overall_pf, overall_win_rate, overall_payoff, overall_expectancy
+        overall_pf, overall_win_rate, overall_payoff, overall_expectancy,
+        average_notional=portfolio_avg_notional,
     ) if total_trades_count > 0 else None
     cap_score = score_capital_preservation(overall_mdd, mdd_reduction_pct)
 
-    overall_score = _renormalized_score(
-        [(exec_score, 0.25), (risk_score, 0.25), (edge_score, 0.25), (cap_score, 0.25)]
+    overall_score = _cap_score_without_risk(
+        _renormalized_score(
+            [(exec_score, 0.25), (risk_score, 0.25), (edge_score, 0.25), (cap_score, 0.25)]
+        ),
+        risk_score,
     )
 
     # Suppress a letter grade entirely when the sample is too thin. A scoped
@@ -2124,18 +2511,36 @@ def calculate_engine_performance(
         summary_assessment=summary_text,
     )
 
-    # Summarize execution metrics (Issue #300 / Wave 0)
+    # Summarize execution metrics (Issue #300 / Wave 0). Mode is honoured so a
+    # paper/live view never displays the other mode's machinery/order metrics.
     effective_over_quoted_ratio_pct, rejection_rate_pct, fill_rate_pct, machinery_report = _summarize_execution_metrics(
-        execution_metrics_data, bot_scope=resolved_scope, period_start=(None if period.upper() == "ALL" else period_start)
+        execution_metrics_data, bot_scope=resolved_scope,
+        period_start=(None if period.upper() == "ALL" else period_start),
+        mode=norm_mode, orders_data=execution_orders_data,
     )
 
     metrics_basis = {
-        "execution.fill_confirmation": "measured" if overall_fill_confirmation is not None else "unavailable",
-        "execution.reconciliation": "measured" if overall_reconciliation is not None else "unavailable",
+        "execution.fill_confirmation": _sample_basis(
+            overall_fill_confirmation, total_fill_provenance_known,
+            MIN_EXECUTION_ORDERS_FOR_VERDICT,
+        ),
+        "execution.reconciliation": _sample_basis(
+            overall_reconciliation, total_validated,
+            MIN_EXECUTION_ORDERS_FOR_VERDICT,
+        ),
         "execution.slippage": "measured" if avg_portfolio_slippage is not None else "unavailable",
-        "execution.effective_over_quoted": "measured" if effective_over_quoted_ratio_pct is not None else "unavailable",
-        "execution.rejection_rate": "measured" if rejection_rate_pct is not None else "unavailable",
-        "execution.fill_rate": "measured" if fill_rate_pct is not None else "unavailable",
+        "execution.effective_over_quoted": _sample_basis(
+            effective_over_quoted_ratio_pct, machinery_report.eq_sample_size,
+            MIN_EXECUTION_ORDERS_FOR_VERDICT,
+        ),
+        "execution.rejection_rate": _sample_basis(
+            rejection_rate_pct, machinery_report.fill_sample_size,
+            MIN_EXECUTION_ORDERS_FOR_VERDICT,
+        ),
+        "execution.fill_rate": _sample_basis(
+            fill_rate_pct, machinery_report.fill_sample_size,
+            MIN_EXECUTION_ORDERS_FOR_VERDICT,
+        ),
         "risk.sharpe": "measured" if overall_sharpe is not None else "unavailable",
         "risk.sortino": "measured" if overall_sortino is not None else "unavailable",
         "risk.calmar": "measured" if overall_calmar is not None else "unavailable",
@@ -2188,9 +2593,16 @@ def calculate_engine_performance(
                 benchmark_name="IBKR Execution-Backed Fill Standard",
                 benchmark_value=95.0,
                 benchmark_formatted="> 95.0%",
-                status=_compare_status(overall_fill_confirmation, 95.0, higher_is_better=True),
-                data_basis="measured" if overall_fill_confirmation is not None else "unavailable",
+                status=_gated_status(
+                    overall_fill_confirmation, 95.0, True,
+                    total_fill_provenance_known, MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ),
+                data_basis=_sample_basis(
+                    overall_fill_confirmation, total_fill_provenance_known,
+                    MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ),
                 description="Share of exits whose price came from a real IBKR execution rather than a signal-price fallback.",
+                sample_size=total_fill_provenance_known,
             ),
             BenchmarkComparisonMetric(
                 name="P&L Reconciliation Rate",
@@ -2200,9 +2612,16 @@ def calculate_engine_performance(
                 benchmark_name="Bot-vs-Broker Reconciliation Standard",
                 benchmark_value=99.0,
                 benchmark_formatted="> 99.0%",
-                status=_compare_status(overall_reconciliation, 99.0, higher_is_better=True),
-                data_basis="measured" if overall_reconciliation is not None else "unavailable",
+                status=_gated_status(
+                    overall_reconciliation, 99.0, True,
+                    total_validated, MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ),
+                data_basis=_sample_basis(
+                    overall_reconciliation, total_validated,
+                    MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ),
                 description="Share of validated trades whose bot-computed P&L matched the IBKR realized P&L.",
+                sample_size=total_validated,
             ),
             BenchmarkComparisonMetric(
                 name="Effective-over-Quoted (E/Q) Spread Ratio",
@@ -2212,9 +2631,16 @@ def calculate_engine_performance(
                 benchmark_name="SEC Rule 605 Industry Standard",
                 benchmark_value=100.0,
                 benchmark_formatted="< 100.0%",
-                status=_compare_status(effective_over_quoted_ratio_pct, 100.0, higher_is_better=False) if effective_over_quoted_ratio_pct is not None else "UNMEASURED",
-                data_basis="measured" if effective_over_quoted_ratio_pct is not None else "unavailable",
+                status=_gated_status(
+                    effective_over_quoted_ratio_pct, 100.0, False,
+                    machinery_report.eq_sample_size, MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ) if effective_over_quoted_ratio_pct is not None else "UNMEASURED",
+                data_basis=_sample_basis(
+                    effective_over_quoted_ratio_pct, machinery_report.eq_sample_size,
+                    MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ),
                 description="Ratio of effective spread to quoted spread at execution (SEC Rule 605). < 100% indicates execution inside the quote." if effective_over_quoted_ratio_pct is not None else "Requires per-order bid/ask quote capture, which the trade log does not currently store.",
+                sample_size=machinery_report.eq_sample_size,
             ),
             BenchmarkComparisonMetric(
                 name="Order Rejection Rate",
@@ -2224,9 +2650,16 @@ def calculate_engine_performance(
                 benchmark_name="Institutional DMA Benchmark",
                 benchmark_value=0.10,
                 benchmark_formatted="< 0.10%",
-                status=_compare_status(rejection_rate_pct, 0.10, higher_is_better=False) if rejection_rate_pct is not None else "UNMEASURED",
-                data_basis="measured" if rejection_rate_pct is not None else "unavailable",
-                description="Share of submitted orders resulting in timeout, market fallback, or rejection." if rejection_rate_pct is not None else "Requires broker order-reject events, which the trade log does not currently store.",
+                status=_gated_status(
+                    rejection_rate_pct, 0.10, False,
+                    machinery_report.fill_sample_size, MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ) if rejection_rate_pct is not None else "UNMEASURED",
+                data_basis=_sample_basis(
+                    rejection_rate_pct, machinery_report.fill_sample_size,
+                    MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ),
+                description="Share of submitted orders rejected by the broker or not filled (pre-submit failures excluded; market-fallback fills are fills)." if rejection_rate_pct is not None else "Requires broker order-reject events, which the trade log does not currently store.",
+                sample_size=machinery_report.fill_sample_size,
             ),
             BenchmarkComparisonMetric(
                 name="Order Fill Rate",
@@ -2236,9 +2669,16 @@ def calculate_engine_performance(
                 benchmark_name="Institutional Execution Standard",
                 benchmark_value=98.0,
                 benchmark_formatted="> 98.0%",
-                status=_compare_status(fill_rate_pct, 98.0, higher_is_better=True) if fill_rate_pct is not None else "UNMEASURED",
-                data_basis="measured" if fill_rate_pct is not None else "unavailable",
+                status=_gated_status(
+                    fill_rate_pct, 98.0, True,
+                    machinery_report.fill_sample_size, MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ) if fill_rate_pct is not None else "UNMEASURED",
+                data_basis=_sample_basis(
+                    fill_rate_pct, machinery_report.fill_sample_size,
+                    MIN_EXECUTION_ORDERS_FOR_VERDICT,
+                ),
                 description="Share of submitted orders successfully filled." if fill_rate_pct is not None else "Requires execution attempt records vs fills, which the trade log does not currently store.",
+                sample_size=machinery_report.fill_sample_size,
             ),
         ],
         institutional_cta=[
@@ -2427,7 +2867,7 @@ def calculate_engine_performance(
                 title=f"Annualized Sharpe of {overall_sharpe}",
                 detail=(
                     f"Measured over {len(portfolio_daily_returns)} sessions in {period} "
-                    f"({distinct_days} active trade day(s), zero-filled from the period start) "
+                    f"({distinct_days} active trade day(s), zero-filled from the first traded session) "
                     f"against a 4.5% risk-free hurdle. Returns are measured against allocated "
                     f"capital including undeployed allocations, so treat the magnitude as directional."
                 ),

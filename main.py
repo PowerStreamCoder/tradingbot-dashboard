@@ -333,6 +333,18 @@ _execution_metrics_cache = {
 }
 EXECUTION_METRICS_CACHE_TTL_SECONDS = 120
 
+# Cache for the standalone per-order stream (execution_orders collection: one
+# document per order). Orders embedded in interval snapshots are sampled by
+# newest-N queries and cannot represent a period window; the standalone
+# stream is queried directly by timestamp instead.
+_execution_orders_cache = {
+    'data': {},       # Keyed by (limit, start_ts or "")
+    'timestamp': {},  # Keyed by (limit, start_ts or "")
+    'lock': Lock(),
+}
+EXECUTION_ORDERS_CACHE_TTL_SECONDS = 120
+EXECUTION_ORDERS_ROW_CAP = 5000
+
 # Cache for stock picks to reduce Firestore reads
 _stock_picks_cache = {
     'data': None,
@@ -1136,6 +1148,7 @@ class DashboardData:
             self.logs_ref = self.db.collection('bot_logs')
             self.stock_picks_ref = self.db.collection('stock_picks')  # StockPicker integration
             self.execution_metrics_ref = self.db.collection('execution_metrics')
+            self.execution_orders_ref = self.db.collection('execution_orders')
 
             # Load data from Firestore on startup
             self.bot_data = self._load_bot_data()
@@ -1153,6 +1166,7 @@ class DashboardData:
             self.logs_ref = self.db.collection('bot_logs')
             self.stock_picks_ref = self.db.collection('stock_picks')
             self.execution_metrics_ref = self.db.collection('execution_metrics')
+            self.execution_orders_ref = self.db.collection('execution_orders')
             self.bot_data = {}
             self.trades = []
             self.logs = {}
@@ -1214,19 +1228,25 @@ class DashboardData:
     def _load_execution_metrics(
         self, limit: int = 500, start_ts: Optional[str] = None
     ) -> List[Dict]:
-        """Load execution metrics snapshots or records from Firestore if collection exists."""
+        """Load execution metrics snapshots or records from Firestore if collection exists.
+
+        When ``start_ts`` is given the window is sampled *stratified by time*
+        (20 buckets across [start_ts, now], newest docs per bucket) instead of
+        taking the newest ``limit`` documents overall. Bots flush an interval
+        document every few minutes per bot (~1,200/day fleet-wide), so a
+        newest-N query silently collapses any period window to the most
+        recent hours — the machinery/order metrics then describe only the
+        last hour or so while labelled YTD/1M. Stratification spreads the
+        same read budget across the whole window. The actual span of the
+        returned documents is reported back through the machinery report.
+        """
         try:
             if not hasattr(self, 'execution_metrics_ref') or self.execution_metrics_ref is None:
                 return []
             docs = None
             if start_ts:
                 try:
-                    docs = list(
-                        self.execution_metrics_ref.where('ts', '>=', start_ts)
-                        .order_by('ts', direction=firestore.Query.DESCENDING)
-                        .limit(limit)
-                        .stream()
-                    )
+                    docs = self._load_execution_metrics_stratified(limit, start_ts)
                 except Exception:
                     docs = None
             if docs is None:
@@ -1242,6 +1262,92 @@ class DashboardData:
             return results
         except Exception as e:
             logger.debug(f"Execution metrics not available in Firestore: {e}")
+            return []
+
+    def _load_execution_metrics_stratified(self, limit: int, start_ts: str) -> Optional[List]:
+        """Newest docs per time bucket across [start_ts, now], de-duplicated.
+
+        Returns ``None`` when the window cannot be parsed (caller falls back
+        to the legacy newest-N query). Bucket boundaries are formatted to the
+        same ``...Z`` string shape the bots write, so lexicographic Firestore
+        range comparisons align.
+        """
+        start_raw = str(start_ts).replace("Z", "+00:00")
+        try:
+            start_dt = datetime.fromisoformat(start_raw)
+        except ValueError:
+            return None
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=timezone.utc)
+        now_dt = datetime.now(timezone.utc)
+        if now_dt <= start_dt:
+            now_dt = start_dt + timedelta(hours=1)
+        bucket_count = 20
+        per_bucket = max(1, -(-int(limit) // bucket_count))
+        span = now_dt - start_dt
+
+        def _load_bucket(idx: int) -> List:
+            b_start = start_dt + span * idx / bucket_count
+            b_end = start_dt + span * (idx + 1) / bucket_count
+            return list(
+                self.execution_metrics_ref.where('ts', '>=', b_start.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                .where('ts', '<', b_end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                .order_by('ts', direction=firestore.Query.DESCENDING)
+                .limit(per_bucket)
+                .stream()
+            )
+
+        # Buckets are independent reads; run them concurrently so stratification
+        # does not multiply cold-load latency by the bucket count.
+        import concurrent.futures
+
+        seen_ids = set()
+        docs: List = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+            for bucket_docs in executor.map(_load_bucket, range(bucket_count)):
+                for doc in bucket_docs:
+                    doc_id = getattr(doc, "id", None)
+                    dedup_key = doc_id if doc_id is not None else id(doc)
+                    if dedup_key in seen_ids:
+                        continue
+                    seen_ids.add(dedup_key)
+                    docs.append(doc)
+        return docs
+
+    def _load_execution_orders(
+        self, limit: int = 500, start_ts: Optional[str] = None
+    ) -> List[Dict]:
+        """Load standalone per-order records (``execution_orders`` collection).
+
+        One document per order (written by the bots' metrics transport), so a
+        timestamp-filtered newest-N query genuinely covers the requested
+        period — unlike orders embedded in interval snapshots.
+        """
+        try:
+            ref = getattr(self, 'execution_orders_ref', None)
+            if ref is None:
+                return []
+            try:
+                if start_ts:
+                    docs = list(
+                        ref.where('ts', '>=', start_ts)
+                        .order_by('ts', direction=firestore.Query.DESCENDING)
+                        .limit(limit)
+                        .stream()
+                    )
+                else:
+                    docs = list(
+                        ref.order_by('ts', direction=firestore.Query.DESCENDING)
+                        .limit(limit)
+                        .stream()
+                    )
+            except Exception:
+                return []
+            results = [doc.to_dict() for doc in docs if doc.exists]
+            results.sort(key=lambda d: str(d.get("ts") or d.get("timestamp") or ""), reverse=True)
+            return results
+        except Exception as e:
+            logger.debug(f"Execution orders not available in Firestore: {e}")
             return []
 
     def _load_logs(self) -> Dict:
@@ -1471,7 +1577,7 @@ _benchmark_series_cache: Dict[str, Any] = {}
 _benchmark_series_dates_cache: Dict[str, Any] = {}
 _benchmark_series_lock = Lock()
 BENCHMARK_SERIES_TTL_SECONDS = 900  # 15 minutes for valid series
-BENCHMARK_FAILURE_TTL_SECONDS = 60  # Retry failed benchmark fetches quickly
+BENCHMARK_FAILURE_TTL_SECONDS = 300  # Failed fetches are slow (provider timeouts); don't retry every poll tick
 
 
 def _period_lookback_days(period: str) -> int:
@@ -1516,7 +1622,7 @@ def _fetch_benchmark_closes_fallback(
                 url,
                 params={"period1": p1, "period2": p2, "interval": "1d"},
                 headers=headers,
-                timeout=8,
+                timeout=4,
             )
             if resp.status_code != 200:
                 continue
@@ -1566,7 +1672,7 @@ def _fetch_benchmark_closes_fallback(
                 "i": "d",
             },
             headers=headers,
-            timeout=8,
+            timeout=4,
         )
         if resp.status_code == 200 and resp.text:
             lines = [ln.strip() for ln in resp.text.splitlines() if ln.strip()]
@@ -1609,7 +1715,9 @@ def _fetch_benchmark_price_series(
 
     Returns None on any failure - the engine treats missing benchmark data as
     "unavailable" rather than inventing values. Valid series are cached for
-    15 minutes; failed fetches use a short 60s TTL so transient errors recover.
+    15 minutes; failed fetches use a longer failure TTL so a blocked provider
+    cannot stall every poll. The yfinance call is time-boxed (it accepts no
+    timeout of its own and previously hung cold page loads indefinitely).
     """
     key = f"{symbol.upper()}_{period.upper()}"
     now = now or datetime.now(timezone.utc)
@@ -1624,13 +1732,22 @@ def _fetch_benchmark_price_series(
     fetched_dates: Optional[List[Any]] = None
     start = now - timedelta(days=_period_lookback_days(period) + 5)
     try:
+        import concurrent.futures
+
         import yfinance as yf
 
-        hist = yf.Ticker(symbol).history(
-            start=start.strftime("%Y-%m-%d"),
-            end=(now + timedelta(days=1)).strftime("%Y-%m-%d"),
-            interval="1d",
-        )
+        def _yf_history():
+            return yf.Ticker(symbol).history(
+                start=start.strftime("%Y-%m-%d"),
+                end=(now + timedelta(days=1)).strftime("%Y-%m-%d"),
+                interval="1d",
+            )
+
+        _yf_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            hist = _yf_executor.submit(_yf_history).result(timeout=10)
+        finally:
+            _yf_executor.shutdown(wait=False)
         if hist is not None and not hist.empty:
             # Filter out NaN/invalid closes, keeping dates aligned per close.
             # The date index is best-effort: histories without one degrade to
@@ -1812,6 +1929,30 @@ def _clear_execution_metrics_cache() -> None:
         _execution_metrics_cache['raw_count'].clear()
 
 
+def _clear_execution_orders_cache() -> None:
+    """Drop all cached execution_orders (standalone per-order stream)."""
+    with _execution_orders_cache['lock']:
+        _execution_orders_cache['data'].clear()
+        _execution_orders_cache['timestamp'].clear()
+
+
+def _get_execution_orders_cached(limit: int, start_ts: Optional[str] = None) -> List[Dict]:
+    """Load standalone order records with the same TTL pattern as snapshots."""
+    now = datetime.now()
+    cache_key = (limit, start_ts or "")
+    with _execution_orders_cache['lock']:
+        cached = _execution_orders_cache['data'].get(cache_key)
+        cached_ts = _execution_orders_cache['timestamp'].get(cache_key)
+        if cached is not None and cached_ts is not None:
+            if (now - cached_ts).total_seconds() < EXECUTION_ORDERS_CACHE_TTL_SECONDS:
+                return cached
+    fresh = dashboard_data._load_execution_orders(limit=limit, start_ts=start_ts)
+    with _execution_orders_cache['lock']:
+        _execution_orders_cache['data'][cache_key] = fresh
+        _execution_orders_cache['timestamp'][cache_key] = now
+    return fresh
+
+
 def _get_execution_metrics_cached(limit: int, start_ts: Optional[str] = None) -> List[Dict]:
     """Load execution_metrics with TTL caching, superset reuse, and delta refresh."""
     now = datetime.now()
@@ -1915,6 +2056,7 @@ async def get_engine_performance_endpoint(
                 _trade_history_cache['timestamp'].clear()
                 _trade_history_cache['ttl'].clear()
             _clear_execution_metrics_cache()
+            _clear_execution_orders_cache()
             with _benchmark_series_lock:
                 _benchmark_series_cache.clear()
                 _benchmark_series_dates_cache.clear()
@@ -1936,12 +2078,21 @@ async def get_engine_performance_endpoint(
             except Exception:
                 return None
 
+        def _load_exec_orders_safe():
+            try:
+                return _get_execution_orders_cached(
+                    limit=EXECUTION_ORDERS_ROW_CAP, start_ts=exec_start_ts,
+                )
+            except Exception:
+                return None
+
         # Run independent Firestore reads concurrently to minimize cold-load latency
-        trade_res, bot_overview_raw, account_overview, exec_metrics_list = await asyncio.gather(
+        trade_res, bot_overview_raw, account_overview, exec_metrics_list, exec_orders_list = await asyncio.gather(
             get_all_trade_history(days=trade_days, response=None),
             asyncio.to_thread(lambda: dashboard_data._load_bot_data() or {}),
             asyncio.to_thread(_load_account_overview),
             asyncio.to_thread(_load_exec_metrics_safe),
+            asyncio.to_thread(_load_exec_orders_safe),
         )
         trades_list = trade_res.get("trades", []) if isinstance(trade_res, dict) else []
         configs = _bot_configs_with_capital(load_bot_configs().get("bots", []))
@@ -1966,6 +2117,7 @@ async def get_engine_performance_endpoint(
             benchmark_series_dates=benchmark_series_dates,
             history_limit=trade_cap,
             execution_metrics_data=exec_metrics_list,
+            execution_orders_data=exec_orders_list,
             include_manual=include_manual,
         )
 
