@@ -890,6 +890,19 @@ function renderKPIs(kpis) {
     setVal('kpiCalmar', fmtNumber(kpis.calmar_ratio, 2));
 
     setVal('kpiProfitFactor', fmtNumber(kpis.profit_factor, 2));
+    // Headline PF is net of the bots' expense charge on winning legs. Show
+    // the pre-expense (gross) PF alongside it when the persisted
+    // pnl_breakdown covers the window; otherwise say so explicitly.
+    const pfSub = document.getElementById('kpiProfitFactorSub');
+    if (pfSub) {
+        if (kpis.gross_profit_factor != null) {
+            pfSub.innerText = `After expense charge · Gross PF ${fmtNumber(kpis.gross_profit_factor, 2)}`;
+        } else if (kpis.total_trades > 0) {
+            pfSub.innerText = 'After expense charge on wins (gross PF unavailable for pre-breakdown trades)';
+        } else {
+            pfSub.innerText = 'Gross wins / gross losses';
+        }
+    }
     setVal('kpiExpectancy', formatCurrency(kpis.expectancy_dollars, true));
     colorize('kpiExpectancy', kpis.expectancy_dollars);
 
@@ -976,7 +989,7 @@ function renderBots(bots) {
                     <span class="bot-badge-tag badge-${escapeHtml((b.status_badge || 'low_sample').toLowerCase())}">${escapeHtml(b.status_badge)}</span>
                 </td>
                 <td class="font-mono" style="font-weight: 700;">${escapeHtml(b.rating_grade)}${b.rating_score != null ? ` <span style="font-size: 0.75rem; color: #94a3b8;">(${escapeHtml(b.rating_score)})</span>` : ''}</td>
-                <td class="font-mono">${b.trades_count}</td>
+                <td class="font-mono">${b.trades_count}${b.legs_count != null && b.legs_count !== b.trades_count ? ` <span style="font-size:0.72rem; color:#94a3b8;" title="Raw trade legs incl. scale-out trims">(${b.legs_count} legs)</span>` : ''}${b.partial_only_count ? ` <span style="font-size:0.72rem; color:#fbbf24;" title="Partial-only positions (no terminal leg) excluded from closed-position metrics; P&L ${formatCurrency(b.partial_only_pnl, true)}">+${b.partial_only_count} partial-only</span>` : ''}</td>
                 <td class="font-mono">${b.win_rate_pct.toFixed(1)}%</td>
                 <td class="font-mono" style="color: ${b.net_pnl >= 0 ? '#34d399' : '#f87171'}; font-weight: 600;">
                     ${formatCurrency(b.net_pnl, true)}
@@ -1176,9 +1189,13 @@ function exportPerformanceCSV() {
     rows.push(['Section', 'Executive KPIs', '']);
     add('NAV', k.nav);
     add('Total Net P&L', k.total_net_pnl);
-    add('Total Trades', k.total_trades);
+    add('Total Closed Positions', k.total_trades);
+    add('Total Legs', k.total_legs);
+    add('Partial-only Positions', k.partial_only_count);
+    add('Partial-only P&L', k.partial_only_pnl);
     add('Win Rate %', k.win_rate_pct);
     add('Profit Factor', k.profit_factor);
+    add('Gross Profit Factor (pre-expense)', k.gross_profit_factor, 'edge.gross_profit_factor');
     add('Annualized Sharpe', k.annualized_sharpe, 'risk.sharpe');
     add('Sortino', k.sortino_ratio, 'risk.sortino');
     add('Calmar', k.calmar_ratio, 'risk.calmar');
@@ -1189,12 +1206,16 @@ function exportPerformanceCSV() {
     add(`Benchmark Max DD % (${currentBenchmark})`, k.benchmark_mdd_pct, 'capital.benchmark_mdd');
 
     rows.push(['Section', 'Per-Bot Attribution', '']);
-    rows.push(['Symbol', 'Grade', 'Score', 'Trades', 'WinRate %', 'NetPnL', 'ProfitFactor', 'Sharpe', 'MaxDD %', 'Slippage']);
+    rows.push(['Symbol', 'Grade', 'Score', 'ClosedPositions', 'Legs', 'PartialOnlyCount', 'PartialOnlyPnL', 'WinRate %', 'NetPnL', 'ProfitFactor', 'GrossProfitFactor', 'Sharpe', 'MaxDD %', 'Slippage']);
     (lastPerformanceData.bots || []).forEach(b => {
         rows.push([
             b.symbol, b.rating_grade, b.rating_score == null ? 'N/A' : b.rating_score,
-            b.trades_count, b.win_rate_pct, b.net_pnl,
+            b.trades_count, b.legs_count == null ? 'N/A' : b.legs_count,
+            b.partial_only_count == null ? 'N/A' : b.partial_only_count,
+            b.partial_only_pnl == null ? 'N/A' : b.partial_only_pnl,
+            b.win_rate_pct, b.net_pnl,
             b.profit_factor == null ? 'N/A' : b.profit_factor,
+            b.gross_profit_factor == null ? 'N/A' : b.gross_profit_factor,
             b.sharpe_ratio == null ? 'N/A' : b.sharpe_ratio,
             b.max_drawdown_pct == null ? 'N/A' : b.max_drawdown_pct,
             b.avg_slippage_per_share == null ? 'N/A' : b.avg_slippage_per_share

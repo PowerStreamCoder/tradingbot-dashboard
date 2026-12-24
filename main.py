@@ -622,6 +622,19 @@ def load_bot_parameters(symbol: str) -> Optional[dict]:
             return None
 
 
+def _params_allow_orders(params: Any) -> bool:
+    """True when bot params explicitly enable order placement for a
+    gated strategy (``daily_swing_allow_orders`` at top level or nested)."""
+    if not isinstance(params, dict):
+        return False
+    if params.get("daily_swing_allow_orders") is True:
+        return True
+    for value in params.values():
+        if isinstance(value, dict) and value.get("daily_swing_allow_orders") is True:
+            return True
+    return False
+
+
 def _bot_configs_with_capital(configs: list) -> list:
     """Attach per-symbol capital buckets to registry entries that lack them.
 
@@ -630,23 +643,31 @@ def _bot_configs_with_capital(configs: list) -> list:
     the nested ``capital`` block supplied here, so removed/idle bots that are
     absent from bot_overview still get a real denominator instead of N/A.
     Explicit values already present on a registry entry are never overwritten.
+
+    Also stamps ``shadow_only`` for daily_swing bots whose allow-orders gate
+    is off (SPY today): the performance engine labels them SHADOW and keeps
+    their configured capital out of return denominators instead of reporting
+    a healthy bot as idle with undeployed capital.
     """
     enriched = []
     for cfg in configs or []:
         entry = dict(cfg)
-        if entry.get("allocated_capital") or entry.get("capital"):
-            enriched.append(entry)
-            continue
         symbol = entry.get("symbol")
-        if not symbol:
-            enriched.append(entry)
-            continue
-        try:
-            params = load_bot_parameters(str(symbol))
-        except Exception:
-            params = None
-        if isinstance(params, dict) and isinstance(params.get("capital"), dict):
-            entry["capital"] = params["capital"]
+        params = None
+        if symbol and not (entry.get("allocated_capital") or entry.get("capital")):
+            try:
+                params = load_bot_parameters(str(symbol))
+            except Exception:
+                params = None
+            if isinstance(params, dict) and isinstance(params.get("capital"), dict):
+                entry["capital"] = params["capital"]
+        if str(entry.get("strategy") or "").strip().lower() == "daily_swing":
+            if params is None and symbol:
+                try:
+                    params = load_bot_parameters(str(symbol))
+                except Exception:
+                    params = None
+            entry["shadow_only"] = not _params_allow_orders(params)
         enriched.append(entry)
     return enriched
 
