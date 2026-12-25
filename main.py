@@ -6844,13 +6844,16 @@ async def agent_efficiency_page():
 
 
 @app.get("/api/agent-efficiency/summary")
-async def get_agent_efficiency_summary(response: Response = None):
+async def get_agent_efficiency_summary(response: Response = None, date: str = None):
     """
     Fleet-wide summary metrics, SLA compliance, and agent performance scorecard.
+    Optional ``date=YYYY-MM-DD`` (ET) selects the day for the
+    MarketForecastAgent daily situation (#873); invalid values fall back
+    to today inside the service.
     """
     try:
         service = get_agent_efficiency_service()
-        data = service.get_summary()
+        data = service.get_summary(date_str=date)
         if response:
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         return data

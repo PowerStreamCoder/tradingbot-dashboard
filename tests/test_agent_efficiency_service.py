@@ -150,7 +150,7 @@ class TestAgentEfficiencyService(unittest.TestCase):
         summary = self.service.get_summary()
         self.assertIn("timestamp", summary)
         self.assertEqual(summary["fleet_health"], "HEALTHY")
-        self.assertEqual(len(summary["agent_scores"]), 8)  # +1 MLExitArbitrator (#646)
+        self.assertEqual(len(summary["agent_scores"]), 9)  # +1 MLExitArbitrator (#646), +1 MarketForecastAgent (#873)
         self.assertIn("AgentOrchestrator", summary["agent_scores"])
         self.assertIn("MLExitArbitrator", summary["agent_scores"])
         self.assertIn("AdaptivePnLAgent", summary["agent_scores"])
@@ -321,8 +321,8 @@ class TestAgentEfficiencyService(unittest.TestCase):
             ],
         }
         summary = AgentEfficiencyService(db=_FakeDb(db_data)).get_summary()
-        self.assertEqual(summary["agent_count"], 8)
-        self.assertEqual(len(summary["agent_scores"]), 8)
+        self.assertEqual(summary["agent_count"], 9)
+        self.assertEqual(len(summary["agent_scores"]), 9)  # +1 MarketForecastAgent (#873)
 
         orch = summary["agent_scores"]["AgentOrchestrator"]["metrics"]
         self.assertEqual(orch["total_regime_checks"], 2)

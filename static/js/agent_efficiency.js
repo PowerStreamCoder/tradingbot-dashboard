@@ -5,6 +5,7 @@
 let currentSymbol = "ALL";
 let currentAgent = "all";
 let currentWindow = 7;
+let forecastDate = "";
 let lastAgentScores = {};
 let latestLoadId = 0;
 
@@ -15,6 +16,7 @@ let latencyChartInstance = null;
 const AGENT_ICONS = {
     "AgentOrchestrator": "🎯",
     "MLExitArbitrator": "🧮",
+    "MarketForecastAgent": "🔮",
     "AdaptiveEntryAgent": "🚪",
     "AdaptivePnLAgent": "🛡️",
     "AdaptiveCoveredCallAgent": "📜",
@@ -56,8 +58,11 @@ async function loadEfficiencyData() {
     setRefreshingState(true);
     let hadError = false;
     try {
+        const summaryUrl = forecastDate
+            ? `/api/agent-efficiency/summary?date=${encodeURIComponent(forecastDate)}`
+            : "/api/agent-efficiency/summary";
         const [summaryRes, alertsRes, histRes] = await Promise.all([
-            fetch("/api/agent-efficiency/summary").then(r => r.ok ? r.json() : null),
+            fetch(summaryUrl).then(r => r.ok ? r.json() : null),
             fetch("/api/agent-efficiency/alerts").then(r => r.ok ? r.json() : null),
             fetch(`/api/agent-efficiency/history?agent=${encodeURIComponent(currentAgent)}&window=${currentWindow}`).then(r => r.ok ? r.json() : null)
         ]);
@@ -352,6 +357,34 @@ function getAgentSubmetrics(agentName, metrics) {
                 { label: "Profit Heads", value: String(m.ml_exit_model_profit_head_count ?? 0) },
                 { label: "Validation", value: m.ml_exit_model_validation_approved ? "Approved" : "Not approved" },
                 { label: "Trained", value: trainedLabel }
+            ];
+        }
+        case "MarketForecastAgent": {
+            // #873 shadow situation card: never a bare "shadow" without the
+            // approval state — the shipped artifact is gate-unapproved, and
+            // the daily line is the pre-registered collection coverage.
+            const fcStatus = m.forecast_model_status;
+            const fcMode = m.forecast_mode || "off";
+            let fcValue;
+            if (fcStatus === "approved") {
+                fcValue = fcMode;
+            } else if (fcStatus) {
+                fcValue = `${fcMode} (${fcStatus})`;
+            } else {
+                fcValue = m.forecast_bots_reporting ? fcMode : "Not reporting";
+            }
+            const fcDailyDate = m.forecast_daily_date || "today";
+            const fcCoverage = m.forecast_daily_coverage_pct;
+            return [
+                { label: "Mode", value: fcValue },
+                { label: "Model", value: m.forecast_model_version || "—" },
+                { label: "Validation", value: m.forecast_model_approved ? "Approved" : "Not approved" },
+                { label: "Candidates Scored", value: formatCount(m.forecast_candidates_scored) },
+                { label: "Reporting Bots", value: String(m.forecast_bots_reporting ?? 0) },
+                { label: `Candidates ${fcDailyDate}`, value: `${m.forecast_daily_with_forecast ?? 0} / ${m.forecast_daily_total ?? 0}` },
+                { label: "Daily Coverage", value: (fcCoverage === null || fcCoverage === undefined) ? "—" : `${fcCoverage}%` },
+                { label: "Daily Mean p_up", value: formatPct(m.forecast_daily_mean_p_up) },
+                { label: "Daily Mean Exp. R", value: (m.forecast_daily_mean_expected_r === null || m.forecast_daily_mean_expected_r === undefined) ? "—" : Number(m.forecast_daily_mean_expected_r).toFixed(2) }
             ];
         }
         case "AdaptiveEntryAgent":
@@ -744,6 +777,16 @@ function onWindowFilterChange() {
     const select = document.getElementById("windowFilter");
     if (select) {
         currentWindow = parseInt(select.value, 10);
+        loadEfficiencyData();
+    }
+}
+
+function onForecastDateChange() {
+    // #873: pick the ET day for the MarketForecastAgent daily situation.
+    // Empty value = today (server default); summary refetches with ?date=.
+    const input = document.getElementById("forecastDateFilter");
+    if (input) {
+        forecastDate = input.value || "";
         loadEfficiencyData();
     }
 }

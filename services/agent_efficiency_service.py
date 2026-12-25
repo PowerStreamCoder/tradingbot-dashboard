@@ -1,9 +1,10 @@
 """
 Agent Efficiency Measurement & Regular Monitoring Service
 
-Computes quantitative efficiency metrics across all 8 autonomous agents:
+Computes quantitative efficiency metrics across all 9 autonomous agents:
 - AgentOrchestrator
 - MLExitArbitrator (#646 scorecard: model status/policy/invocations from bot_overview)
+- MarketForecastAgent (#873 scorecard: shadow status + per-day candidate coverage from bot_overview/opportunity_candidates)
 - AdaptiveEntryAgent
 - AdaptivePnLAgent
 - AdaptiveCoveredCallAgent
@@ -745,12 +746,12 @@ class AgentEfficiencyService:
                 for key, val in data.items():
                     if isinstance(val, dict):
                         expanded.append(dict(val))
-                    elif isinstance(key, str) and key.startswith(("mc_", "ml_")):
+                    elif isinstance(key, str) and key.startswith(("mc_", "ml_", "forecast_")):
                         legacy[key] = val
             else:
                 expanded.append(doc)
         if legacy and not any(
-            any(k.startswith(("mc_", "ml_")) for k in item) for item in expanded
+            any(k.startswith(("mc_", "ml_", "forecast_")) for k in item) for item in expanded
         ):
             expanded.append(legacy)
         return expanded
@@ -1254,12 +1255,134 @@ class AgentEfficiencyService:
     # Main Aggregate Methods
     # -----------------------------------------------------------------------
 
-    def get_summary(self) -> Dict[str, Any]:
+    @staticmethod
+    def _forecast_daily_summary(docs: List[Dict[str, Any]], date_et) -> Dict[str, Any]:
+        """Per-day MarketForecastAgent situation from candidate docs (#873).
+
+        Pure aggregation over ``opportunity_candidates`` docs whose
+        ``generated_at`` falls on ``date_et`` (America/New_York calendar
+        day): totals, forecast coverage, mean p_up/expected_r/uncertainty,
+        and the same split by symbol. Docs without a parseable
+        ``generated_at`` are ignored (never guessed into a day).
+        """
+        from zoneinfo import ZoneInfo
+
+        et_zone = ZoneInfo("America/New_York")
+        total = 0
+        with_forecast = 0
+        p_ups: List[float] = []
+        exp_rs: List[float] = []
+        uncerts: List[float] = []
+        by_symbol: Dict[str, Dict[str, Any]] = {}
+
+        def _num(value):
+            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+        for doc in docs or []:
+            if not isinstance(doc, dict):
+                continue
+            raw_ts = doc.get("generated_at")
+            if not isinstance(raw_ts, str) or not raw_ts:
+                continue
+            try:
+                parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            if parsed.astimezone(et_zone).date() != date_et:
+                continue
+            total += 1
+            symbol = str(doc.get("symbol") or "UNKNOWN").upper()
+            bucket = by_symbol.setdefault(
+                symbol, {"total": 0, "with_forecast": 0, "p_ups": []}
+            )
+            bucket["total"] += 1
+            features = doc.get("features") if isinstance(doc.get("features"), dict) else {}
+            forecast = features.get("market_forecast") if isinstance(features, dict) else None
+            if isinstance(forecast, dict):
+                with_forecast += 1
+                bucket["with_forecast"] += 1
+                for key, acc in (("p_up", p_ups), ("expected_r", exp_rs), ("uncertainty", uncerts)):
+                    val = _num(forecast.get(key))
+                    if val is not None:
+                        acc.append(val)
+                p_up = _num(forecast.get("p_up"))
+                if p_up is not None:
+                    bucket["p_ups"].append(p_up)
+
+        def _mean(vals):
+            return round(sum(vals) / len(vals), 4) if vals else None
+
+        return {
+            "date": date_et.isoformat(),
+            "total": total,
+            "with_forecast": with_forecast,
+            "coverage_pct": round(100.0 * with_forecast / total, 1) if total else None,
+            "mean_p_up": _mean(p_ups),
+            "mean_expected_r": _mean(exp_rs),
+            "mean_uncertainty": _mean(uncerts),
+            "by_symbol": {
+                sym: {
+                    "total": b["total"],
+                    "with_forecast": b["with_forecast"],
+                    "coverage_pct": (
+                        round(100.0 * b["with_forecast"] / b["total"], 1) if b["total"] else None
+                    ),
+                    "mean_p_up": _mean(b["p_ups"]),
+                }
+                for sym, b in sorted(by_symbol.items())
+            },
+        }
+
+    def _fetch_forecast_candidates_for_date(self, date_et, fallback_docs):
+        """Range-query candidates for one ET day; fail-open to fallback docs."""
+        from zoneinfo import ZoneInfo
+
+        try:
+            db = self._get_db()
+            et_zone = ZoneInfo("America/New_York")
+            start = datetime(date_et.year, date_et.month, date_et.day, tzinfo=et_zone)
+            end = start + timedelta(days=1)
+            start_iso = start.astimezone(timezone.utc).isoformat()
+            end_iso = end.astimezone(timezone.utc).isoformat()
+            stream = (
+                db.collection("opportunity_candidates")
+                .where("generated_at", ">=", start_iso)
+                .where("generated_at", "<", end_iso)
+                .limit(5000)
+                .stream()
+            )
+            docs = []
+            for doc in stream:
+                data = doc.to_dict() if hasattr(doc, "to_dict") else None
+                if isinstance(data, dict):
+                    data.setdefault("doc_id", getattr(doc, "id", None))
+                    docs.append(data)
+            return docs
+        except Exception as ex:
+            logger.debug(f"forecast daily range query failed ({ex}); using fetched population")
+            return list(fallback_docs or [])
+
+    def get_summary(self, date_str: Optional[str] = None) -> Dict[str, Any]:
         """
         Returns high-level fleet overview, health status, and KPI scorecard
-        across all 8 autonomous agents.
+        across all autonomous agents. ``date_str`` (YYYY-MM-DD, ET) selects
+        the day for the MarketForecastAgent daily situation (#873); invalid
+        or omitted values fall back to today (America/New_York).
         """
-        cached = self._get_from_cache("summary")
+        from zoneinfo import ZoneInfo
+
+        try:
+            _forecast_date = (
+                datetime.strptime(str(date_str), "%Y-%m-%d").date()
+                if date_str
+                else datetime.now(ZoneInfo("America/New_York")).date()
+            )
+        except (TypeError, ValueError):
+            _forecast_date = datetime.now(ZoneInfo("America/New_York")).date()
+        _summary_cache_key = "summary" if not date_str else f"summary:{_forecast_date.isoformat()}"
+        cached = self._get_from_cache(_summary_cache_key)
         if cached is not None:
             return cached
 
@@ -1442,6 +1565,75 @@ class AgentEfficiencyService:
             "mc_last_p_stop_hit": max(_mc_p_stop) if _mc_p_stop else None,
         }
 
+        # #873: fleet MarketForecastAgent status (bots#854 shadow test).
+        # Mode prefers the strongest any bot resolved to (off<shadow<
+        # advisory<live) so one live bot is never hidden behind shadow
+        # peers; approval requires any bot's published validation flag.
+        # The daily situation aggregates opportunity_candidates for the
+        # requested ET date — coverage is the week-1 plumbing check in #873.
+        _fc_modes = [
+            str(_b.get("forecast_mode"))
+            for _b in overview_docs
+            if _b.get("forecast_mode")
+        ]
+        _fc_rank = {"off": 0, "shadow": 1, "advisory": 2, "live": 3}
+        _fc_mode = (
+            max(_fc_modes, key=lambda m: _fc_rank.get(m, 0)) if _fc_modes else "off"
+        )
+        _fc_statuses = [
+            str(_b.get("forecast_model_status"))
+            for _b in overview_docs
+            if _b.get("forecast_model_status")
+        ]
+        _fc_approved = any(
+            bool(_b.get("forecast_model_approved", False)) for _b in overview_docs
+        )
+        if _fc_approved:
+            _fc_status = "approved"
+        elif _fc_statuses:
+            _fc_status = sorted(
+                _fc_statuses, key=lambda s: (-_fc_statuses.count(s), s)
+            )[0]
+        else:
+            _fc_status = None
+        _fc_versions = [
+            str(_b.get("forecast_model_version"))
+            for _b in overview_docs
+            if _b.get("forecast_model_version")
+        ]
+        _fc_version = (
+            sorted(_fc_versions, key=lambda s: (-_fc_versions.count(s), s))[0]
+            if _fc_versions
+            else None
+        )
+        _fc_daily_docs = (
+            self._fetch_forecast_candidates_for_date(_forecast_date, opportunity_candidates)
+            if date_str
+            else opportunity_candidates
+        )
+        _fc_daily = self._forecast_daily_summary(_fc_daily_docs, _forecast_date)
+        _fc_metrics = {
+            "forecast_mode": _fc_mode,
+            "forecast_model_version": _fc_version,
+            "forecast_model_status": _fc_status,
+            "forecast_model_approved": _fc_approved,
+            "forecast_candidates_scored": sum(
+                int(_b.get("forecast_candidates_scored") or 0)
+                if isinstance(_b.get("forecast_candidates_scored"), (int, float))
+                else 0
+                for _b in overview_docs
+            ),
+            "forecast_bots_reporting": len(_fc_modes),
+            "forecast_daily_date": _fc_daily["date"],
+            "forecast_daily_total": _fc_daily["total"],
+            "forecast_daily_with_forecast": _fc_daily["with_forecast"],
+            "forecast_daily_coverage_pct": _fc_daily["coverage_pct"],
+            "forecast_daily_mean_p_up": _fc_daily["mean_p_up"],
+            "forecast_daily_mean_expected_r": _fc_daily["mean_expected_r"],
+            "forecast_daily_mean_uncertainty": _fc_daily["mean_uncertainty"],
+            "forecast_daily_by_symbol": _fc_daily["by_symbol"],
+        }
+
         orchestrator_score = AgentScoreCard(
             agent_name="AgentOrchestrator",
             status="HEALTHY" if orchestrator_match_rate >= 0.8 else "DEGRADED",
@@ -1483,6 +1675,39 @@ class AgentEfficiencyService:
                 "fireable discretionary exits only; critical branches always "
                 f"bypass. Model status={_model_status or 'unknown'}, resolved "
                 f"policy={_resolved_policy}, invocations={_ml_metrics['ml_arbitration_invocations']}."
+            ),
+        )
+
+        # #873 visualization: MarketForecastAgent situation card. Shadow
+        # collection (unapproved artifact) is PAUSED, never a bare Enabled;
+        # load errors need operator action (DEGRADED), mirroring ML exit.
+        if not _fc_modes:
+            _fc_card_status = "PAUSED"
+            _fc_headline = "Not reporting"
+        elif _fc_status == "approved":
+            _fc_card_status = "HEALTHY"
+            _fc_headline = _fc_mode
+        elif _fc_status in ("load_error", "validation_revoked"):
+            _fc_card_status = "DEGRADED"
+            _fc_headline = _fc_mode
+        else:
+            _fc_card_status = "PAUSED"
+            _fc_headline = _fc_mode
+        forecast_score = AgentScoreCard(
+            agent_name="MarketForecastAgent",
+            status=_fc_card_status,
+            headline_metric_name="Forecast Mode",
+            headline_metric_value=_fc_headline,
+            metrics=dict(_fc_metrics),
+            summary=(
+                "Shadow-first market forecast (#854/#873): telemetry only in "
+                "shadow mode; offline experiment failed all promotion gates "
+                f"(finding F21). Mode={_fc_mode}, model={_fc_version or 'none'}, "
+                f"status={_fc_status or 'unknown'}, scored="
+                f"{_fc_metrics['forecast_candidates_scored']}, "
+                f"daily({ _fc_daily['date']}) coverage="
+                f"{_fc_daily['coverage_pct']}% "
+                f"({_fc_daily['with_forecast']}/{_fc_daily['total']} candidates)."
             ),
         )
 
@@ -1771,17 +1996,28 @@ class AgentEfficiencyService:
         agent_statuses = [
             orchestrator_score.status, ml_exit_score.status, entry_agent_score.status,
             pnl_agent_score.status, cc_agent_score.status, feedback_engine_score.status,
-            learning_score.status, auditor_score.status
+            learning_score.status, auditor_score.status, forecast_score.status
         ]
         if any(s == "DEGRADED" for s in agent_statuses) or sla_adaptive.sla_breaches > 0:
             fleet_health = "DEGRADED"
         else:
             fleet_health = "HEALTHY"
 
+        _agent_scores = {
+            "AgentOrchestrator": orchestrator_score.model_dump(),
+            "MLExitArbitrator": ml_exit_score.model_dump(),
+            "MarketForecastAgent": forecast_score.model_dump(),
+            "AdaptiveEntryAgent": entry_agent_score.model_dump(),
+            "AdaptivePnLAgent": pnl_agent_score.model_dump(),
+            "AdaptiveCoveredCallAgent": cc_agent_score.model_dump(),
+            "AdaptiveFeedbackEngine": feedback_engine_score.model_dump(),
+            "LearningEngine": learning_score.model_dump(),
+            "TradeLogAuditor": auditor_score.model_dump(),
+        }
         result = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "active_bots": ACTIVE_SYMBOLS,
-            "agent_count": 8,
+            "agent_count": len(_agent_scores),
             "fleet_health": fleet_health,
             "aggregate_alpha": {
                 "rolling_effectiveness": rolling_s,
@@ -1798,16 +2034,7 @@ class AgentEfficiencyService:
                 "raw_pnl_helped_actions": raw_helped_count,
                 "raw_pnl_hurt_actions": raw_hurt_count,
             },
-            "agent_scores": {
-                "AgentOrchestrator": orchestrator_score.model_dump(),
-                "MLExitArbitrator": ml_exit_score.model_dump(),
-                "AdaptiveEntryAgent": entry_agent_score.model_dump(),
-                "AdaptivePnLAgent": pnl_agent_score.model_dump(),
-                "AdaptiveCoveredCallAgent": cc_agent_score.model_dump(),
-                "AdaptiveFeedbackEngine": feedback_engine_score.model_dump(),
-                "LearningEngine": learning_score.model_dump(),
-                "TradeLogAuditor": auditor_score.model_dump(),
-            },
+            "agent_scores": _agent_scores,
             "sla_metrics": {
                 "cascade_phase_adaptive": sla_adaptive.model_dump(),
                 "cascade_phase_marks": sla_marks.model_dump(),
@@ -1818,7 +2045,7 @@ class AgentEfficiencyService:
             "operator_feedback": operator_feedback,
         }
 
-        self._set_in_cache("summary", result)
+        self._set_in_cache(_summary_cache_key, result)
         return result
 
     def get_bot_efficiency(self, symbol: str) -> Dict[str, Any]:
