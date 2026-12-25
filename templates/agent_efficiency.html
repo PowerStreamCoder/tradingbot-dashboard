@@ -157,6 +157,7 @@
                     <option value="all">All Agents</option>
                     <option value="AgentOrchestrator">AgentOrchestrator</option>
                     <option value="MLExitArbitrator">MLExitArbitrator</option>
+                    <option value="MarketForecastAgent">MarketForecastAgent</option>
                     <option value="AdaptiveEntryAgent">AdaptiveEntryAgent</option>
                     <option value="AdaptivePnLAgent">AdaptivePnLAgent</option>
                     <option value="AdaptiveCoveredCallAgent">AdaptiveCoveredCallAgent</option>
@@ -172,6 +173,10 @@
                     <option value="14">Last 14 Days</option>
                     <option value="30">Last 30 Days</option>
                 </select>
+            </div>
+            <div class="filter-group">
+                <label class="filter-label" for="forecastDateFilter">Forecast Day:</label>
+                <input type="date" id="forecastDateFilter" class="filter-select" onchange="onForecastDateChange()">
             </div>
         </div>
 
