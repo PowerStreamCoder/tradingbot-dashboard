@@ -249,6 +249,33 @@ class TestSessionExchange:
             assert res.status_code == 200
             assert "dashboard_session" in res.cookies
 
+    def test_oversized_body_rejected_413(self, firebase_env, monkeypatch):
+        _patch_verify(monkeypatch)
+        body = b'{"id_token":"' + b"x" * 20000 + b'"}'
+        res = TestClient(app).post(
+            "/api/auth/session", content=body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert res.status_code == 413
+
+    def test_missing_uid_claims_rejected_401(self, firebase_env, monkeypatch):
+        _patch_verify(monkeypatch, {"email": OPERATOR, "email_verified": True})
+        res = TestClient(app).post("/api/auth/session", json={"id_token": "good"})
+        assert res.status_code == 401
+        assert "dashboard_session" not in res.cookies
+
+    def test_malformed_allowlist_entries_do_not_block_valid_operator(
+        self, firebase_env, monkeypatch
+    ):
+        monkeypatch.setenv(
+            "DASHBOARD_AUTHORIZED_EMAILS", f"{OPERATOR},junk-no-at-sign,,"
+        )
+        _patch_verify(monkeypatch)
+        with patch.object(main.sessions_ref, "document") as mock_doc_fn:
+            mock_doc_fn.return_value = MagicMock()
+            res = TestClient(app).post("/api/auth/session", json={"id_token": "good"})
+            assert res.status_code == 200
+
     def test_session_endpoint_is_rate_limited(self, firebase_env, monkeypatch):
         def boom(token):
             raise ValueError("bad")
@@ -316,6 +343,50 @@ class TestLogout:
         mock_ref.delete.assert_called_once()
         assert revoked == ["uid-1"]
         assert "dashboard_session" in res.headers.get("set-cookie", "")
+
+    def test_logout_purges_other_sessions_for_same_uid(self, monkeypatch):
+        self._seed()
+        other_id = "logout-session-2"
+        authenticated_sessions[other_id] = datetime.now() + timedelta(hours=1)
+        revoked = []
+        monkeypatch.setattr(firebase_auth, "revoke_refresh_tokens", revoked.append)
+        current_ref = MagicMock()
+        current_ref.get.return_value.exists = True
+        current_ref.get.return_value.to_dict.return_value = {"uid": "uid-1"}
+        other_doc = types.SimpleNamespace(id=other_id)
+        query = MagicMock()
+        query.stream.return_value = [other_doc]
+        deleted = []
+
+        def doc_for(sid):
+            ref = MagicMock()
+            ref.get.return_value = current_ref.get.return_value
+            ref.delete.side_effect = lambda sid=sid: deleted.append(sid)
+            return ref
+
+        with patch.object(main.sessions_ref, "document", side_effect=doc_for), \
+                patch.object(main.sessions_ref, "where", return_value=query):
+            res = TestClient(app).post(
+                "/logout", cookies={"dashboard_session": self.SESSION_ID}
+            )
+        assert res.status_code == 200
+        assert self.SESSION_ID not in authenticated_sessions
+        assert other_id not in authenticated_sessions
+        assert set(deleted) == {self.SESSION_ID, other_id}
+        assert revoked == ["uid-1"]
+
+    def test_logout_cross_origin_rejected(self):
+        self._seed()
+        try:
+            res = TestClient(app).post(
+                "/logout",
+                cookies={"dashboard_session": self.SESSION_ID},
+                headers={"Origin": "https://evil.example"},
+            )
+            assert res.status_code == 403
+            assert self.SESSION_ID in authenticated_sessions
+        finally:
+            authenticated_sessions.pop(self.SESSION_ID, None)
 
     def test_logout_without_session_is_idempotent(self):
         res = TestClient(app).post("/logout")
@@ -404,3 +475,54 @@ class TestCookieCsrfGuard:
         assert main._cookie_csrf_rejected(
             FakeRequest("POST", "http://localhost:8080")
         ) is False
+
+
+# --------------------------------------------------------------------------- #
+# Startup load purges expired session documents
+# --------------------------------------------------------------------------- #
+class TestLoadSessionsPurge:
+    def test_expired_purged_valid_kept(self):
+        valid_id = "load-valid-session"
+        expired_id = "load-expired-session"
+        authenticated_sessions.pop(valid_id, None)
+
+        def fake_doc(doc_id, expiry):
+            return types.SimpleNamespace(
+                id=doc_id, to_dict=lambda: {"expiry": expiry}
+            )
+
+        docs = [
+            fake_doc(valid_id, datetime.now() + timedelta(hours=1)),
+            fake_doc(expired_id, datetime.now() - timedelta(hours=1)),
+        ]
+        deleted = []
+
+        def doc_for(sid):
+            return types.SimpleNamespace(
+                delete=lambda sid=sid: deleted.append(sid)
+            )
+
+        try:
+            with patch.object(main.sessions_ref, "stream", return_value=docs), \
+                    patch.object(main.sessions_ref, "document", side_effect=doc_for):
+                main.load_sessions_from_firestore()
+            assert valid_id in authenticated_sessions
+            assert deleted == [expired_id]
+        finally:
+            authenticated_sessions.pop(valid_id, None)
+
+    def test_expired_purge_failure_is_best_effort(self):
+        expired_id = "load-expired-undeletable"
+        docs = [types.SimpleNamespace(
+            id=expired_id,
+            to_dict=lambda: {"expiry": datetime.now() - timedelta(hours=1)},
+        )]
+
+        def bad_doc_for(sid):
+            ref = MagicMock()
+            ref.delete.side_effect = RuntimeError("delete failed")
+            return ref
+
+        with patch.object(main.sessions_ref, "stream", return_value=docs), \
+                patch.object(main.sessions_ref, "document", side_effect=bad_doc_for):
+            main.load_sessions_from_firestore()  # must not raise
