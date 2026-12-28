@@ -66,6 +66,16 @@
                         <span class="btn-icon">📥</span>
                         <span>Export CSV</span>
                     </button>
+                    <button class="btn btn-outline" id="logoutBtn" title="Sign out of the dashboard">
+                        <span class="btn-icon">⏏</span>
+                        <span>Sign out</span>
+                    </button>
+                    <script>
+                        document.getElementById('logoutBtn').addEventListener('click', async () => {
+                            try { await fetch('/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
+                            window.location.href = '/';
+                        });
+                    </script>
                 </div>
             </div>
         </header>

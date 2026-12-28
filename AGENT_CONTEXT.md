@@ -71,7 +71,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - Profile switching: `GET /api/bot-control/current-profile`, `POST /api/bot-control/switch-profile`
 - Position orders: `POST /api/create-position|close-position` — refuse with 409 outside the resolved bot's market hours (#98); close-position routes scoped `(bucket_group, bucket_id)` pairs to disambiguate upward vs downward buckets (#65); session rules come from the vendored `market_hours.py` (verbatim copy of `tradingbot-bots/trading/market_hours.py`; per-bot `market_region`/`allow_extended_hours` optional in `bots.json`, defaults US/RTH)
 - P&L statement: `GET /api/pnl-statement`
-- Authentication: `POST /authenticate` (access code = today's date in ddmmyy format)
+- Authentication: `POST /authenticate` (rolling TOTP from `access_code.py`). Firebase mode (`DASHBOARD_AUTH_MODE=firebase`, issue #174): Google sign-in, ID token exchanged at `POST /api/auth/session`, TOTP endpoint disabled; session must also be on the `DASHBOARD_AUTHORIZED_EMAILS` allowlist (Secret Manager)
 
 ## Debugging rules
 - Follow adaptation guidelines in `.agents/rules/agent_adaptation_rules.md` for fast diagnostics and incident logging
@@ -82,7 +82,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - For chart rendering issues: check SMA array length — must match chart data length exactly; extend when adding padding
 - For event listener issues: check `attachEventListeners()` in `bot_focus.js` — listeners added inline won't survive re-renders
 - For bot control failures: the bot control API is a separate service; check `tradingbot-services/` and the GCP VM
-- For auth issues: access code is `datetime.now().strftime("%d%m%y")` — changes daily
+- For auth issues: TOTP mode uses a rolling 30s code (`access_code.py`); Firebase mode failures (403 = not on allowlist, 503 = allowlist/SDK not configured) are logged server-side — check the logs first
 - Never read the entire repository unless explicitly required
 
 ## Architecture notes
@@ -91,7 +91,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - SMA arrays must be extended when adding chart padding or Chart.js throws index-out-of-bounds errors
 - Alpha Vantage rate limits chart refresh to 60s minimum interval
 - `bot_focus.js` / `bot_focus.html` is the NVDA-focused view (primary); `dashboard.js` / `index.html` is the overview view
-- Access code rotates daily — hardcoding it will break auth
+- Access code rotates every 30s (TOTP) — hardcoding it will break auth
 
 ## Firestore collections
 | Collection | Written by | Read by | Purpose |

@@ -55,6 +55,7 @@ from security_hardening import (
     validate_month,
     validate_ticker,
 )
+import firebase_auth
 # #98: vendored copy of tradingbot-bots/trading/market_hours.py — the same
 # session rules the bots' command handlers use, so the dashboard's refusal
 # can never disagree with the bot's.
@@ -903,8 +904,105 @@ def get_valid_access_code():
     """
     return derive_access_code(secret_from_env())
 
+def get_firebase_login_page():
+    """Generate the Firebase (Google sign-in) login page HTML.
+
+    The public Firebase web config comes from the environment; when it is
+    incomplete the page says so instead of offering a sign-in that cannot
+    work. After Google sign-in the browser exchanges the ID token at
+    ``POST /api/auth/session``, which re-verifies it server-side and
+    checks the authorised-operator allowlist before minting a session.
+    """
+    config = firebase_auth.firebase_web_config()
+    if config is None:
+        return (
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\">"
+            "<title>Trading Dashboard - Sign-in unavailable</title></head><body>"
+            "<h1>🔒 Trading Dashboard</h1>"
+            "<p>Firebase sign-in is not configured on this deployment "
+            "(missing FIREBASE_* web config).</p></body></html>"
+        )
+    config_json = json.dumps(config).replace("</", "<\\/")
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Trading Dashboard - Sign in</title>
+    <style>
+        body {{ font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }}
+        .login-container {{ background: white; padding: 40px; border-radius: 10px; box-shadow: 0 10px 25px rgba(0,0,0,0.2); text-align: center; max-width: 400px; width: 90%; }}
+        h1 {{ color: #34495e; margin-bottom: 10px; }}
+        .subtitle {{ color: #7f8c8d; margin-bottom: 30px; }}
+        button {{ width: 100%; padding: 12px; font-size: 16px; background-color: #4285f4; color: white; border: none; border-radius: 5px; cursor: pointer; }}
+        button:hover {{ background-color: #3367d6; }}
+        .error {{ color: #e74c3c; margin-top: 15px; display: none; }}
+    </style>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+</head>
+<body>
+    <div class="login-container">
+        <h1>🔒 Trading Dashboard</h1>
+        <p class="subtitle">Sign in with your authorised operator account</p>
+        <button id="googleSignIn" type="button">Sign in with Google</button>
+        <div class="error" id="errorMsg"></div>
+    </div>
+    <script>
+        const FIREBASE_CONFIG = {config_json};
+        firebase.initializeApp(FIREBASE_CONFIG);
+
+        function showError(message) {{
+            const errorMsg = document.getElementById('errorMsg');
+            errorMsg.textContent = message;
+            errorMsg.style.display = 'block';
+        }}
+
+        async function exchangeIdToken(user) {{
+            const idToken = await user.getIdToken();
+            const response = await fetch('/api/auth/session', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                credentials: 'same-origin',
+                body: JSON.stringify({{ id_token: idToken }})
+            }});
+            if (response.ok) {{
+                window.location.href = '/dashboard';
+                return;
+            }}
+            let detail = 'Sign-in was rejected.';
+            try {{ detail = (await response.json()).detail || detail; }} catch (e) {{}}
+            showError('❌ ' + detail);
+        }}
+
+        document.getElementById('googleSignIn').addEventListener('click', async () => {{
+            const provider = new firebase.auth.GoogleAuthProvider();
+            try {{
+                const result = await firebase.auth().signInWithPopup(provider);
+                await exchangeIdToken(result.user);
+            }} catch (e) {{
+                if (e && e.code === 'auth/popup-closed-by-user') {{
+                    showError('❌ Sign-in popup was closed. Try again.');
+                    return;
+                }}
+                await firebase.auth().signInWithRedirect(provider);
+            }}
+        }});
+
+        firebase.auth().getRedirectResult().then(async (result) => {{
+            if (result && result.user) {{
+                await exchangeIdToken(result.user);
+            }}
+        }}).catch(() => {{}});
+    </script>
+</body>
+</html>"""
+
+
 def get_login_page():
-    """Generate login page HTML"""
+    """Generate login page HTML (Firebase in firebase mode, else TOTP code)"""
+    if firebase_auth.firebase_mode():
+        return get_firebase_login_page()
     return """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1016,6 +1114,26 @@ def get_login_page():
 </body>
 </html>"""
 
+def _cookie_csrf_rejected(request: Request) -> bool:
+    """CSRF guard for cookie-authenticated state-changing requests.
+
+    Sessions ride in a cookie, so a cross-site page could otherwise ride
+    them too. ``SameSite=lax`` already withholds the cookie from
+    cross-site POSTs; this adds an Origin check for mutating requests
+    that do carry the cookie: when the browser sends an Origin it must
+    be a first-party origin. Requests without an Origin are not browser
+    CSRF (non-browser clients holding the cookie are the operator or a
+    test harness, not a forged form), and machine clients authenticate
+    with ``X-API-Key`` rather than the cookie, so they never reach here.
+    """
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return False
+    origin = request.headers.get("origin")
+    if not origin:
+        return False
+    return origin.rstrip("/") not in configured_origins()
+
+
 # Middleware to check access code
 @app.middleware("http")
 async def check_access_code(request: Request, call_next):
@@ -1030,6 +1148,8 @@ async def check_access_code(request: Request, call_next):
     # session cookie, so they now require a session or the machine API key.
     if (request.url.path.startswith("/static") or
         request.url.path == "/authenticate" or
+        request.url.path == "/api/auth/session" or
+        request.url.path == "/logout" or
         request.url.path == "/api/health" or
         request.url.path in MACHINE_WRITE_PATHS or  # Allow bot-internal writes (see MACHINE_WRITE_PATHS)
         request.url.path in SENTINEL_INTERNAL_PATHS or  # Token-checked in the handler (bots#214)
@@ -1053,6 +1173,8 @@ async def check_access_code(request: Request, call_next):
             session_expiry = _as_naive_local(authenticated_sessions[session_id])
             if session_expiry and session_expiry > _now_naive():
                 # Session still valid - allow access
+                if _cookie_csrf_rejected(request):
+                    return JSONResponse(status_code=403, content={"detail": "Cross-origin request rejected"})
                 print(f"Valid session (cache): {session_id[:10]}... for path: {request.url.path}")
                 return await call_next(request)
             else:
@@ -1074,6 +1196,8 @@ async def check_access_code(request: Request, call_next):
                     if session_expiry and session_expiry > _now_naive():
                         # Valid session from Firestore, add to local cache
                         authenticated_sessions[session_id] = session_expiry
+                        if _cookie_csrf_rejected(request):
+                            return JSONResponse(status_code=403, content={"detail": "Cross-origin request rejected"})
                         print(f"Valid session (Firestore): {session_id[:10]}... for path: {request.url.path}")
                         return await call_next(request)
             except Exception as e:
@@ -1481,30 +1605,13 @@ load_sessions_from_firestore()
 
 # API Endpoints
 
-@app.post("/authenticate")
-@limiter.limit("10/minute")
-async def authenticate(request: Request):
-    """Authenticate with a TOTP access code (dev-only date fallback).
+def _issue_dashboard_session(request: Request, session_fields: Optional[Dict] = None):
+    """Create a 24h dashboard session (memory + Firestore) and its cookie.
 
-    Rate-limited to blunt brute-force attempts. Verify failures are always a
-    generic 401: leaking exception text here used to turn a bad code into a
-    400 that disclosed server internals.
+    Shared by the TOTP path and the Firebase path so both mint identical
+    sessions; Firebase sign-ins additionally record uid/email/provider
+    for audit, which the shared-secret path cannot attribute.
     """
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body")
-
-    access_code = body.get("access_code", "")
-    if not isinstance(access_code, str) or not access_code.strip():
-        raise HTTPException(status_code=401, detail="Invalid access code")
-
-    # Constant-time comparison; the expected code comes from the configured
-    # secret, not from a shared date convention (see access_code.py).
-    if not code_matches(access_code, secret_from_env()):
-        raise HTTPException(status_code=401, detail="Invalid access code")
-
-    # Generate session ID
     session_id = secrets.token_urlsafe(32)
     # Kept on the same naive-time basis as every other session datetime
     # so comparisons via _as_naive_local() stay consistent.
@@ -1514,11 +1621,14 @@ async def authenticate(request: Request):
     authenticated_sessions[session_id] = expiry_time
 
     # Also persist to Firestore so it survives container restarts
+    session_doc = {
+        'expiry': expiry_time,
+        'created_at': firestore.SERVER_TIMESTAMP,
+    }
+    if session_fields:
+        session_doc.update(session_fields)
     try:
-        sessions_ref.document(session_id).set({
-            'expiry': expiry_time,
-            'created_at': firestore.SERVER_TIMESTAMP
-        })
+        sessions_ref.document(session_id).set(session_doc)
     except Exception as e:
         print(f"Error saving session to Firestore: {e}")
 
@@ -1539,6 +1649,120 @@ async def authenticate(request: Request):
         secure=is_secure,
         samesite="lax"  # Allow cookie to be sent with same-site requests
     )
+    return response
+
+
+@app.post("/authenticate")
+@limiter.limit("10/minute")
+async def authenticate(request: Request):
+    """Authenticate with a TOTP access code (dev-only date fallback).
+
+    Rate-limited to blunt brute-force attempts. Verify failures are always a
+    generic 401: leaking exception text here used to turn a bad code into a
+    400 that disclosed server internals.
+
+    In Firebase mode (issue #174) this legacy path is disabled outright;
+    it is deleted once Firebase sign-in is verified live.
+    """
+    if firebase_auth.firebase_mode():
+        raise HTTPException(
+            status_code=410,
+            detail="Access-code sign-in disabled; use Firebase sign-in",
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    access_code = body.get("access_code", "")
+    if not isinstance(access_code, str) or not access_code.strip():
+        raise HTTPException(status_code=401, detail="Invalid access code")
+
+    # Constant-time comparison; the expected code comes from the configured
+    # secret, not from a shared date convention (see access_code.py).
+    if not code_matches(access_code, secret_from_env()):
+        raise HTTPException(status_code=401, detail="Invalid access code")
+
+    return _issue_dashboard_session(request)
+
+
+@app.post("/api/auth/session")
+@limiter.limit("10/minute")
+async def firebase_session(request: Request):
+    """Exchange a verified Firebase ID token for a dashboard session cookie.
+
+    A valid token alone is not enough: the account's verified email must
+    be on the authorised-operator allowlist (Secret Manager-sourced env
+    var, see firebase_auth.py), otherwise anyone with a Google account
+    could sign in. Every failure mode fails closed with a generic
+    message; configuration problems answer 503, never a session.
+    """
+    if not firebase_auth.firebase_mode():
+        raise HTTPException(status_code=404, detail="Firebase sign-in not enabled")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    id_token = body.get("id_token", "")
+    if not isinstance(id_token, str) or not id_token.strip():
+        raise HTTPException(status_code=401, detail="Invalid sign-in token")
+
+    allowlist = firebase_auth.authorized_emails_from_env()
+    if not allowlist:
+        print("Firebase sign-in rejected: DASHBOARD_AUTHORIZED_EMAILS is not "
+              "configured; failing closed.")
+        raise HTTPException(status_code=503, detail="Sign-in is not configured")
+
+    try:
+        claims = firebase_auth.verify_id_token(id_token.strip())
+    except firebase_auth.FirebaseNotConfigured as e:
+        print(f"Firebase sign-in unavailable: {e}")
+        raise HTTPException(status_code=503, detail="Sign-in is not configured")
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid sign-in token")
+
+    if not firebase_auth.is_authorised(claims, allowlist):
+        print(f"Firebase sign-in denied for non-authorised account: "
+              f"{firebase_auth.claims_email(claims) or '<no-email>'}")
+        raise HTTPException(status_code=403, detail="Account not authorised")
+
+    return _issue_dashboard_session(request, {
+        'auth_provider': 'firebase',
+        'uid': str(claims.get("uid") or ""),
+        'email': firebase_auth.claims_email(claims),
+    })
+
+
+@app.post("/logout")
+async def logout(request: Request):
+    """End the caller's dashboard session and revoke its Firebase tokens.
+
+    Idempotent: logging out without a (valid) session still clears the
+    cookie and succeeds, so a stale cookie can always be shed.
+    """
+    session_id = request.cookies.get("dashboard_session")
+    firebase_uid = ""
+    if session_id:
+        authenticated_sessions.pop(session_id, None)
+        if sessions_ref is not None:
+            try:
+                session_doc = sessions_ref.document(session_id).get()
+                if session_doc.exists:
+                    firebase_uid = str((session_doc.to_dict() or {}).get('uid') or "")
+                sessions_ref.document(session_id).delete()
+            except Exception as e:
+                print(f"Error deleting session on logout: {e}")
+    if firebase_uid:
+        try:
+            firebase_auth.revoke_refresh_tokens(firebase_uid)
+        except Exception as e:
+            print(f"Error revoking Firebase refresh tokens on logout: {e}")
+
+    response = Response(
+        content=json.dumps({"status": "logged_out"}), media_type="application/json"
+    )
+    response.delete_cookie("dashboard_session", path="/")
     return response
 
 @app.get("/", response_class=HTMLResponse)

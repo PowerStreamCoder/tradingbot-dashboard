@@ -94,6 +94,15 @@
                     <span aria-hidden="true">🛑</span>
                     <span id="fleetHaltDot" class="fleet-halt-dot" style="display: none;" aria-hidden="true"></span>
                 </button>
+                <button id="logoutBtn" class="btn btn-outline" title="Sign out of the dashboard">
+                    <span>⏏</span> Sign out
+                </button>
+                <script>
+                    document.getElementById('logoutBtn').addEventListener('click', async () => {
+                        try { await fetch('/logout', { method: 'POST', credentials: 'same-origin' }); } catch (e) {}
+                        window.location.href = '/';
+                    });
+                </script>
             </div>
         </header>
 

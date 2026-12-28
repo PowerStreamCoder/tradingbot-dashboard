@@ -95,6 +95,11 @@ jobs:
           gcloud services enable run.googleapis.com
           gcloud services enable cloudbuild.googleapis.com
           gcloud services enable artifactregistry.googleapis.com
+          # Firebase Auth ID-token verification at runtime (#174). Enabling
+          # the API alone does not switch sign-in on: that additionally
+          # needs DASHBOARD_AUTH_MODE=firebase plus the
+          # DASHBOARD_AUTHORIZED_EMAILS secret mounted on the service.
+          gcloud services enable identitytoolkit.googleapis.com
 
       - name: Deploy to Cloud Run
         run: |
