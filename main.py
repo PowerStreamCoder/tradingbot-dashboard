@@ -1719,7 +1719,12 @@ async def firebase_session(request: Request):
     except firebase_auth.FirebaseNotConfigured as e:
         print(f"Firebase sign-in unavailable: {e}")
         raise HTTPException(status_code=503, detail="Sign-in is not configured")
-    except Exception:
+    except Exception as e:
+        # Log the SDK error code/class (never the token itself): a generic
+        # 401 to the caller hides expired-token vs permission vs audience
+        # failures from the operator trying to diagnose a sign-in.
+        print(f"Firebase ID token verification failed: "
+              f"{type(e).__name__}: {getattr(e, 'code', None) or e}")
         raise HTTPException(status_code=401, detail="Invalid sign-in token")
 
     if not firebase_auth.is_authorised(claims, allowlist):
