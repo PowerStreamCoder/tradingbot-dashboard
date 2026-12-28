@@ -212,11 +212,11 @@ class TestAuditAPI(unittest.TestCase):
         # Unauthenticated page requests return the login page (HTTP 200 with login form)
         r_page = self.client.get("/audit")
         assert r_page.status_code == 200
-        assert "Access Code" in r_page.text or "password" in r_page.text
+        assert "Trading Dashboard" in r_page.text  # Firebase login page (#174)
 
         r_page_rev = self.client.get("/audit-review")
         assert r_page_rev.status_code == 200
-        assert "Access Code" in r_page_rev.text or "password" in r_page_rev.text
+        assert "Trading Dashboard" in r_page_rev.text  # Firebase login page (#174)
 
         # Unauthenticated API requests return 401
         assert self.client.get("/api/audit/runs").status_code == 401

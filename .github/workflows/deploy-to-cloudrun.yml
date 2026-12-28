@@ -95,10 +95,9 @@ jobs:
           gcloud services enable run.googleapis.com
           gcloud services enable cloudbuild.googleapis.com
           gcloud services enable artifactregistry.googleapis.com
-          # Firebase Auth ID-token verification at runtime (#174). Enabling
-          # the API alone does not switch sign-in on: that additionally
-          # needs DASHBOARD_AUTH_MODE=firebase plus the
-          # DASHBOARD_AUTHORIZED_EMAILS secret mounted on the service.
+          # Firebase Auth ID-token verification at runtime (#174); sign-in
+          # additionally needs the DASHBOARD_AUTHORIZED_EMAILS secret and
+          # FIREBASE_* web config mounted/set on the service.
           gcloud services enable identitytoolkit.googleapis.com
 
       - name: Deploy to Cloud Run
@@ -142,7 +141,7 @@ jobs:
             --region ${{ env.REGION }} \
             --format 'json(spec.template.spec.containers[0].env)')
           
-          REQUIRED_VARS=("BOT_CONTROL_API_KEY" "BOT_CONTROL_API_URL" "DASHBOARD_ACCESS_SECRET" "NEWSAPI_KEY" "FINNHUB_API_KEY" "ALPHAVANTAGE_API_KEY" "SEC_USER_AGENT")
+          REQUIRED_VARS=("BOT_CONTROL_API_KEY" "BOT_CONTROL_API_URL" "NEWSAPI_KEY" "FINNHUB_API_KEY" "ALPHAVANTAGE_API_KEY" "SEC_USER_AGENT")
           MISSING=0
           for VAR in "${REQUIRED_VARS[@]}"; do
             if echo "$ENV_VARS" | grep -q "\"name\": \"$VAR\""; then

@@ -36,7 +36,6 @@ from main import (
     load_bot_configs,
     load_bot_parameters,
     get_client_id_for_bot,
-    get_valid_access_code,
     get_login_page,
     load_sessions_from_firestore,
     _bot_config_cache,
@@ -127,19 +126,17 @@ class TestDashboardConfigAndData:
         assert get_client_id_for_bot(999) == 999
         assert get_client_id_for_bot("bad_id") == "bad_id"
 
-    def test_get_valid_access_code(self):
-        code = get_valid_access_code()
-        # The date component is UTC (Cloud Run runs in UTC, and the operator's
-        # helper script runs on their own machine in their own timezone). With
-        # no secret configured the code is that date, unchanged.
-        from access_code import today_code
-        assert code == today_code()
-        assert code == datetime.now(timezone.utc).strftime("%d%m%y")
-
-    def test_get_login_page(self):
+    def test_get_login_page(self, monkeypatch):
+        # Firebase is the only login (#174, TOTP deleted): with no FIREBASE_*
+        # web config in the test env the page says so instead of offering a
+        # sign-in that cannot work.
+        for key in ("FIREBASE_API_KEY", "FIREBASE_AUTH_DOMAIN",
+                    "FIREBASE_PROJECT_ID", "FIREBASE_APP_ID"):
+            monkeypatch.delenv(key, raising=False)
         html = get_login_page()
-        assert "Trading Dashboard - Access Code Required" in html
-        assert "access_code" in html
+        assert "Trading Dashboard" in html
+        assert "not configured" in html
+        assert "access_code" not in html
 
     def test_dashboard_data_methods(self):
         dd = main.DashboardData()
@@ -243,7 +240,7 @@ class TestAuthMiddlewareAndPages:
         for path in ["/", "/dashboard", "/bot-focus", "/nvda-focus", "/bot/1", "/pnl-reporting", "/learning-review", "/governance-review"]:
             res = client.get(path, follow_redirects=False)
             assert res.status_code == 200
-            assert "Trading Dashboard - Access Code Required" in res.text
+            assert "Trading Dashboard" in res.text  # Firebase login page (#174)
 
     def test_unauthenticated_api_returns_401(self):
         client = TestClient(app)
@@ -306,27 +303,12 @@ class TestAuthMiddlewareAndPages:
             res = client.get("/api/bot-overview")
             assert res.status_code == 401
 
-    def test_authenticate_endpoint(self):
+    def test_authenticate_route_deleted(self):
+        # The TOTP /authenticate endpoint was deleted with the Firebase
+        # migration (#174); session exchange is pinned in test_firebase_auth.
         client = TestClient(app)
-        valid_code = get_valid_access_code()
-
-        # Valid authentication
-        with patch.object(main.sessions_ref, "document") as mock_doc_fn:
-            mock_doc = MagicMock()
-            mock_doc_fn.return_value = mock_doc
-            res = client.post("/authenticate", json={"access_code": valid_code})
-            assert res.status_code == 200
-            assert "dashboard_session" in res.cookies
-            mock_doc.set.assert_called()
-
-        # Invalid access code: a verify failure is a clean 401, not a 400 that
-        # leaked the underlying exception text.
-        res = client.post("/authenticate", json={"access_code": "000000"})
-        assert res.status_code == 401
-
-        # Bad json body
-        res = client.post("/authenticate", content="not json")
-        assert res.status_code == 400
+        res = client.post("/authenticate", json={"access_code": "123456"})
+        assert res.status_code == 404
 
     def test_authenticated_pages_rendering(self, auth_client):
         client, _ = auth_client

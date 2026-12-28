@@ -5,11 +5,10 @@ Pins the migration's security properties:
 1. A valid Firebase token alone is **not** enough — the verified email
    must be on the authorised-operator allowlist (no allowlist, no
    session; non-allowlisted account, 403).
-2. Firebase mode fails closed on every misconfiguration (missing
-   allowlist secret, SDK unavailable) with 503, never a session.
-3. The legacy TOTP ``/authenticate`` path is disabled in Firebase mode
-   and untouched outside it (TOTP behaviour itself is pinned by
-   ``test_access_code.py``).
+2. Sign-in fails closed on every misconfiguration (missing allowlist
+   secret, SDK unavailable) with 503, never a session.
+3. The legacy TOTP ``/authenticate`` route is deleted (404); Firebase
+   sign-in is the only human login.
 4. Logout deletes the server session and revokes Firebase refresh
    tokens for Firebase sessions.
 5. Cookie-authenticated mutating requests with a cross-origin Origin
@@ -36,7 +35,6 @@ CLAIMS = {"uid": "uid-1", "email": "Operator@Example.com", "email_verified": Tru
 
 @pytest.fixture
 def firebase_env(monkeypatch):
-    monkeypatch.setenv("DASHBOARD_AUTH_MODE", "firebase")
     monkeypatch.setenv("DASHBOARD_AUTHORIZED_EMAILS", OPERATOR)
     main.limiter.reset()
     yield
@@ -52,23 +50,6 @@ def _patch_verify(monkeypatch, claims=CLAIMS):
 # --------------------------------------------------------------------------- #
 # firebase_auth module units
 # --------------------------------------------------------------------------- #
-class TestAuthMode:
-    def test_default_is_totp(self, monkeypatch):
-        monkeypatch.delenv("DASHBOARD_AUTH_MODE", raising=False)
-        assert firebase_auth.auth_mode() == "totp"
-        assert firebase_auth.firebase_mode() is False
-
-    def test_unknown_value_stays_totp(self, monkeypatch):
-        monkeypatch.setenv("DASHBOARD_AUTH_MODE", "FIREBASE ")
-        # exact (case-insensitive) match only: values are stripped/lowered,
-        # so this IS firebase; anything else is not.
-        assert firebase_auth.auth_mode() == "firebase"
-
-    def test_other_values_are_totp(self, monkeypatch):
-        monkeypatch.setenv("DASHBOARD_AUTH_MODE", "oauth")
-        assert firebase_auth.auth_mode() == "totp"
-
-
 class TestAllowlist:
     def test_parse_normalises_and_drops_junk(self):
         raw = " Operator@Example.com , other@example.com,,no-at-sign, OP2@x.io "
@@ -258,13 +239,15 @@ class TestSessionExchange:
         assert res.status_code == 503
         assert "dashboard_session" not in res.cookies
 
-    def test_endpoint_disabled_outside_firebase_mode(self, monkeypatch):
-        monkeypatch.delenv("DASHBOARD_AUTH_MODE", raising=False)
+    def test_session_save_failure_still_issues_cookie(self, firebase_env, monkeypatch):
+        """Firestore session persistence is best-effort (memory cache still
+        serves this instance), mirroring the deleted TOTP path's contract."""
         _patch_verify(monkeypatch)
-        main.limiter.reset()
-        res = TestClient(app).post("/api/auth/session", json={"id_token": "good"})
-        main.limiter.reset()
-        assert res.status_code == 404
+        with patch.object(main.sessions_ref, "document") as mock_doc_fn:
+            mock_doc_fn.return_value.set.side_effect = Exception("save fail")
+            res = TestClient(app).post("/api/auth/session", json={"id_token": "good"})
+            assert res.status_code == 200
+            assert "dashboard_session" in res.cookies
 
     def test_session_endpoint_is_rate_limited(self, firebase_env, monkeypatch):
         def boom(token):
@@ -280,11 +263,10 @@ class TestSessionExchange:
         assert codes[10] == 429
 
 
-class TestTotpGateInFirebaseMode:
-    def test_authenticate_is_410_in_firebase_mode(self, firebase_env, monkeypatch):
-        monkeypatch.setenv("DASHBOARD_ACCESS_SECRET", "a-test-secret")
+class TestTotpGateDeleted:
+    def test_authenticate_route_is_gone(self):
         res = TestClient(app).post("/authenticate", json={"access_code": "123456"})
-        assert res.status_code == 410
+        assert res.status_code == 404
 
 
 class TestLoginPages:
@@ -307,11 +289,6 @@ class TestLoginPages:
         assert res.status_code == 200
         assert "not configured" in res.text
 
-    def test_totp_login_page_outside_firebase_mode(self, monkeypatch):
-        monkeypatch.delenv("DASHBOARD_AUTH_MODE", raising=False)
-        res = TestClient(app).get("/")
-        assert res.status_code == 200
-        assert "accessCode" in res.text
 
 
 # --------------------------------------------------------------------------- #

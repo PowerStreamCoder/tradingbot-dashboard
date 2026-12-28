@@ -9,8 +9,8 @@ successful responses:
 - Document ids, ticker symbols, month parameters and free-text fields are
   validated before they reach Firestore or a renderer.
 
-Firebase Authentication (the P1 roadmap item) is deliberately out of scope;
-see tradingbot-dashboard#174.
+Firebase Authentication (the P1 roadmap item, #174) lives in
+``firebase_auth.py``; this module keeps the transport/input helpers.
 """
 
 from __future__ import annotations
@@ -21,7 +21,15 @@ from typing import Dict, List, Mapping, Optional
 
 from fastapi import HTTPException
 
-from access_code import is_production
+def is_production(env=None) -> bool:
+    """True if running in production (Cloud Run ``K_SERVICE`` or explicit prod env)."""
+    environ = env if env is not None else os.environ
+    env_name = environ.get("ENVIRONMENT", "").lower()
+    return bool(
+        environ.get("K_SERVICE")
+        or env_name in ("production", "prod")
+        or environ.get("DASHBOARD_STRICT_AUTH", "").lower() in ("1", "true")
+    )
 
 DOCUMENT_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}$")
 TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,10}$")
