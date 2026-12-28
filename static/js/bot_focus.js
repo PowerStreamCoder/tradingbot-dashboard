@@ -1432,10 +1432,10 @@ function renderBotParameters(params) {
             desc: 'Dynamic profit locking, giveback protection, and scaling',
             rows: [
                 { key: 'Adaptive PnL Engine', val: fmtParamPill(params.adaptive_pnl?.enable_adaptive_pnl) },
-                { key: 'Break-Even Stop Lock', val: `<span class="param-val number highlight-blue">${params.adaptive_pnl?.break_even_lock_r_multiple ?? 1.0}R Multiple</span>` },
-                { key: 'Scale-Out Target', val: `<span class="param-val number">${params.adaptive_pnl?.scale_out_target_r ?? 1.5}R (Take ${fmtParamPercent(params.adaptive_pnl?.scale_out_pct ?? 0.5)})</span>` },
-                { key: 'Pyramiding on Trend', val: fmtParamPill(params.adaptive_pnl?.enable_pyramiding, `TRIG ${params.adaptive_pnl?.pyramid_trigger_r_multiple ?? 1.2}R (+${fmtParamPercent(params.adaptive_pnl?.pyramid_add_pct ?? 0.5)})`, 'DISABLED') },
-                { key: 'Peak Giveback Shield', val: fmtParamPill(params.adaptive_pnl?.peak_giveback_shield_enabled, `@ ${params.adaptive_pnl?.peak_giveback_min_r ?? 2.0}R (LOCK ${fmtParamPercent(params.adaptive_pnl?.peak_giveback_protect_pct ?? 0.75)})`, 'DISABLED') },
+                { key: 'Break-Even Stop Lock', val: `<span class="param-val number highlight-blue">${params.adaptive_pnl?.break_even_lock_r_multiple ?? 1.0}R Multiple (hourly ATR)</span>` },
+                { key: 'Scale-Out Target', val: `<span class="param-val number">${params.adaptive_pnl?.scale_out_target_r ?? 1.5}R hourly ATR (Take ${fmtParamPercent(params.adaptive_pnl?.scale_out_pct ?? 0.5)})</span>` },
+                { key: 'Pyramiding on Trend', val: fmtParamPill(params.adaptive_pnl?.enable_pyramiding, `TRIG ${params.adaptive_pnl?.pyramid_trigger_r_multiple ?? 1.2}R hourly ATR (+${fmtParamPercent(params.adaptive_pnl?.pyramid_add_pct ?? 0.5)})`, 'DISABLED') },
+                { key: 'Peak Giveback Shield', val: fmtParamPill(params.adaptive_pnl?.peak_giveback_shield_enabled, `@ ${params.adaptive_pnl?.peak_giveback_min_r ?? 2.0}R hourly ATR (LOCK ${fmtParamPercent(params.adaptive_pnl?.peak_giveback_protect_pct ?? 0.75)})`, 'DISABLED') },
                 { key: 'Re-Entry Suppression', val: fmtParamPill(params.adaptive_pnl?.re_entry_suppression_enabled, `${params.adaptive_pnl?.re_entry_cooldown_bars ?? 4} BARS COOLDOWN`, 'DISABLED') },
                 { key: 'Time Decay Stop', val: fmtParamPill(params.adaptive_pnl?.time_decay_enabled, `${params.adaptive_pnl?.time_decay_max_days ?? 10}d`, 'DISABLED') },
                 { key: 'Learned Regimes (Effective)', val: (() => {
@@ -1465,8 +1465,8 @@ function renderBotParameters(params) {
             desc: 'Coordination between stock exit thresholds, covered call triggers, and time limits',
             rows: [
                 { key: 'Min Move for Call', val: `<span class="param-val number">${params.threshold_coordination?.min_move_for_call_atr ?? 1.0}x ATR / ${fmtParamPercent(params.threshold_coordination?.min_move_for_call_absolute_pct ?? 0.001)}</span>` },
-                { key: 'Take Profit (With Call)', val: `<span class="param-val number highlight-green">${params.threshold_coordination?.take_profit_with_call_atr ?? 3.0}x ATR / ${fmtParamPercent(params.threshold_coordination?.take_profit_absolute_pct ?? 0.005)}</span>` },
-                { key: 'Take Profit (No Call)', val: `<span class="param-val number highlight-green">${params.threshold_coordination?.take_profit_without_call_atr ?? 6.0}x ATR</span>` },
+                { key: 'Take Profit (With Call)', val: `<span class="param-val number highlight-green">${params.threshold_coordination?.take_profit_with_call_atr ?? 3.0}x hourly ATR / ${fmtParamPercent(params.threshold_coordination?.take_profit_absolute_pct ?? 0.005)}</span>` },
+                { key: 'Take Profit (No Call)', val: `<span class="param-val number highlight-green">${params.threshold_coordination?.take_profit_without_call_atr ?? 6.0}x hourly ATR</span>` },
                 // #493/B8: hold cap and slope exit are core policy derived from cc_mode.
                 { key: 'Max Holding Hours', val: (() => {
                     const derived = params.covered_calls?.cc_mode === 'INCOME' ? 144 : 0;
