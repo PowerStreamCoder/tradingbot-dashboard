@@ -115,7 +115,18 @@ def _load_auth_module():
     except ImportError as exc:  # pragma: no cover - exercised only without the package
         raise FirebaseNotConfigured("firebase-admin is not installed") from exc
     if not firebase_admin.apps:
-        firebase_admin.initialize_app()
+        # Pin the project explicitly when configured: token audience checks
+        # compare against it, and ADC project detection is one less thing
+        # to go wrong on Cloud Run.
+        project_id = (
+            os.environ.get("FIREBASE_PROJECT_ID")
+            or os.environ.get("GOOGLE_CLOUD_PROJECT")
+            or ""
+        ).strip()
+        if project_id:
+            firebase_admin.initialize_app(options={"projectId": project_id})
+        else:
+            firebase_admin.initialize_app()
     _auth_module = firebase_auth_module
     return _auth_module
 

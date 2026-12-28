@@ -145,8 +145,9 @@ class TestSdkLoading:
         fake_admin = types.ModuleType("firebase_admin")
         fake_admin.apps = apps
 
-        def initialize_app():
+        def initialize_app(options=None):
             calls["init"] += 1
+            calls["init_options"] = options
             fake_admin.apps.append(object())
 
         fake_admin.initialize_app = initialize_app
@@ -165,6 +166,12 @@ class TestSdkLoading:
         # second load reuses the cached module
         firebase_auth.verify_id_token("tok2")
         assert calls["verify"][-1] == ("tok2", True)
+
+    def test_verify_pins_project_id_when_configured(self, monkeypatch):
+        calls = self._install_fake_sdk(monkeypatch, apps=[])
+        monkeypatch.setenv("FIREBASE_PROJECT_ID", "pin-this-project")
+        firebase_auth.verify_id_token("tok")
+        assert calls["init_options"] == {"projectId": "pin-this-project"}
 
     def test_verify_skips_init_when_app_exists(self, monkeypatch):
         calls = self._install_fake_sdk(monkeypatch, apps=[object()])
