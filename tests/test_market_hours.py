@@ -89,6 +89,7 @@ def test_us_holidays_are_closed():
     assert is_market_hours(et(2026, 11, 26, 10, 0)) is False  # Thanksgiving
     assert is_market_hours(et(2026, 1, 19, 10, 0)) is False  # MLK Day
     assert is_market_hours(et(2026, 2, 16, 10, 0)) is False  # Presidents Day
+    assert is_market_hours(et(2026, 4, 3, 10, 0)) is False   # Good Friday
     assert is_market_hours(et(2026, 5, 25, 10, 0)) is False  # Memorial Day
     assert is_market_hours(et(2026, 6, 19, 10, 0)) is False  # Juneteenth
     assert is_market_hours(et(2026, 9, 7, 10, 0)) is False   # Labor Day
@@ -163,6 +164,10 @@ def test_is_us_holiday_fixed_and_weekday_rules():
     assert is_us_holiday(et(2026, 12, 25, 12, 0)) is True     # Christmas
     assert is_us_holiday(et(2027, 12, 24, 12, 0)) is True     # Observed Fri (Dec 25 Sat)
     assert is_us_holiday(et(2026, 12, 24, 12, 0)) is False    # Thu Christmas Eve (early close)
+    assert is_us_holiday(et(2026, 12, 28, 12, 0)) is False    # Mon after Christmas (trading day)
+    assert is_us_holiday(et(2026, 4, 3, 12, 0)) is True       # Good Friday 2026
+    assert is_us_holiday(et(2027, 3, 26, 12, 0)) is True      # Good Friday 2027
+    assert is_us_holiday(et(2026, 4, 6, 12, 0)) is False      # Easter Monday (open)
     assert is_us_holiday(et(2026, 1, 2, 12, 0)) is False      # Fri Jan 2 (not observed)
     assert is_us_holiday(et(2023, 1, 2, 12, 0)) is True       # Mon Jan 2 (Jan 1 Sun)
     assert is_us_holiday(et(2022, 12, 26, 12, 0)) is True     # Mon Dec 26 (Dec 25 Sun)
@@ -272,3 +277,31 @@ def test_market_hours_calculator_edge_branches(monkeypatch):
         calc.next_market_open(et(2026, 11, 10, 10, 0))
     with _pytest.raises(RuntimeError):
         calc.next_market_close(et(2026, 11, 10, 10, 0))
+
+
+# ---------------------------------------------------------------------------
+# Generated-copy provenance (sync_market_hours.py): this copy is generated
+# from tradingbot-bots/trading/market_hours.py — never hand-edited. The
+# expected 2026 set below pins the canonical NYSE holidays so a stale copy
+# fails here even when the bots checkout is absent from dashboard CI.
+# ---------------------------------------------------------------------------
+
+def test_generated_copy_header_and_2026_holiday_set():
+    from datetime import timedelta
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parent.parent / "market_hours.py").read_text()
+    assert "GENERATED FILE — DO NOT EDIT BY HAND" in source
+    assert "Source-SHA256:" in source
+    assert "tradingbot-bots/trading/market_hours.py" in source
+
+    day = date(2026, 1, 1)
+    holidays = []
+    while day.year == 2026:
+        if day.weekday() < 5 and is_us_holiday(et(day.year, day.month, day.day, 12, 0)):
+            holidays.append(day.isoformat())
+        day += timedelta(days=1)
+    assert holidays == [
+        "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+        "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    ]

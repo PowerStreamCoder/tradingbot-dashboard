@@ -1,21 +1,20 @@
+# GENERATED FILE — DO NOT EDIT BY HAND.
+# Canonical source (only source of truth): tradingbot-bots/trading/market_hours.py
+# Source-SHA256: f7863e2287408c4aa2fb7c57b12f9a762f9b73325afd6cb48e57f3e724207b75
+# Regenerate: python3 tradingbot-tools/scripts/sync_market_hours.py
 """
-Market hours utilities — single source of truth for trading session checks.
+Market hours utilities — GENERATED vendored copy for the dashboard order gate (Cloud Run).
 
-VENDORED COPY (dashboard #187/#209): copied from
-tradingbot-bots/trading/market_hours.py so the dashboard's order endpoints
-(/api/create-position, /api/close-position) refuse commands using the SAME
-session rules the bots' handlers use to refuse them (region- and
-extended-hours-aware, early-close sessions included). This copy was refreshed
-on 2026-12-09 (tools#197 consolidation) to pick up _session_bounds /
-get_session_close alongside the shared US_EARLY_CLOSE_SESSIONS_ET table.
-
-Do not change the logic here in isolation: change it in the bots repo first,
-then re-vendor this copy. tests/test_market_hours.py pins the expected
-behaviour so a divergent copy is caught in CI.
+Generated verbatim (minus the canonical module docstring) from
+``tradingbot-bots/trading/market_hours.py`` by
+``tradingbot-tools/scripts/sync_market_hours.py``. Change the canonical file
+and re-run the sync script; hand edits here will be overwritten and will fail
+the sync --check / hash parity tests.
 """
 
 import logging
 from datetime import date, datetime, time, timedelta
+from functools import lru_cache
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -100,6 +99,31 @@ _EU_HOLIDAYS_FIXED = {
 }
 
 
+def _easter_sunday(year: int) -> date:
+    """Easter Sunday for ``year`` (Anonymous Gregorian computus)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    L = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * L) // 451
+    month = (h + L - 7 * m + 114) // 31
+    day = ((h + L - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+@lru_cache(maxsize=None)
+def _good_friday(year: int) -> date:
+    """Good Friday for ``year``: the Friday before Easter Sunday."""
+    return _easter_sunday(year) - timedelta(days=2)
+
+
 def is_us_holiday(ts: datetime) -> bool:
     """Return True if ts falls on a US stock market holiday."""
     md = (ts.month, ts.day)
@@ -119,6 +143,10 @@ def is_us_holiday(ts: datetime) -> bool:
     if md == (12, 24) and ts.weekday() == 4:
         return True
     if md == (12, 26) and ts.weekday() == 0:
+        return True
+    # Good Friday: Friday before Easter Sunday (full NYSE/NASDAQ closure).
+    gf = _good_friday(ts.year)
+    if md == (gf.month, gf.day):
         return True
     # MLK Day: 3rd Monday of January
     if ts.month == 1 and ts.weekday() == 0 and 15 <= ts.day <= 21:
