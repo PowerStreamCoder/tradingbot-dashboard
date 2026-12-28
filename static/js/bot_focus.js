@@ -1346,7 +1346,7 @@ function renderBotParameters(params) {
                 { key: 'Hard Stop Loss Floor', val: `<span class="param-val number highlight-purple">${fmtParamPercent(1 - (params.risk_management?.stop_loss_threshold ?? 0.95), false)} (${params.risk_management?.stop_loss_threshold ?? 0.95}x)</span>` },
                 { key: 'Net Profit Target', val: `<span class="param-val number highlight-green">${fmtParamPercent(params.risk_management?.profit_target_net ?? 0.015, true)}</span>` },
                 { key: 'ATR Stop Multiplier', val: `<span class="param-val number">${params.exit_logic?.atr_stop_multiplier ?? params.atr_parameters?.atr_stop_multiplier ?? 2.0}x ATR (L0 Invariant Base)</span>` },
-                { key: 'Trailing Stop %', val: `<span class="param-val number">${fmtParamPercent(params.atr_parameters?.trailing_stop_pct ?? 0.03)}</span>` },
+                { key: 'Trailing Stop % (fallback only)', val: `<span class="param-val number">${fmtParamPercent(params.atr_parameters?.trailing_stop_pct ?? 0.03)}</span>` },
                 { key: 'Activation Floor %', val: `<span class="param-val number">${fmtParamPercent(params.atr_parameters?.activation_floor_pct ?? 0.012)}</span>` },
                 { key: 'Trailing Stop ATR', val: `<span class="param-val number">${params.atr_parameters?.trailing_stop_atr_multiplier ?? 2.0}x ATR</span>` },
                 { key: 'Activation Floor ATR', val: `<span class="param-val number">${params.atr_parameters?.activation_floor_atr_multiplier ?? 1.5}x ATR</span>` },

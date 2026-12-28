@@ -163,6 +163,26 @@ jobs:
           curl -f -s ${{ steps.service_url.outputs.url }}/ | grep -q "Trading Dashboard"
           echo "✅ Homepage OK"
 
+      - name: Smoke test - Firebase API key valid (#174)
+        run: |
+          # The login page embeds FIREBASE_API_KEY from the service env. If
+          # Google rotates the project browser key, that copy goes stale and
+          # sign-in fails client-side (auth/api-key-not-valid) — catch it at
+          # deploy time with a bogus-token probe: a valid key answers
+          # INVALID_REFRESH_TOKEN, a rotated/invalid one API_KEY_INVALID.
+          FIREBASE_API_KEY=$(curl -s ${{ steps.service_url.outputs.url }}/ | grep -oE "AIza[0-9A-Za-z_-]{35}" | head -1)
+          if [ -z "$FIREBASE_API_KEY" ]; then
+            echo "❌ No Firebase API key found on the login page!"
+            exit 1
+          fi
+          PROBE_RESP=$(curl -s "https://securetoken.googleapis.com/v1/token?key=$FIREBASE_API_KEY" -X POST -H 'Content-Type: application/json' -d '{"grant_type":"refresh_token","refresh_token":"bogus-probe"}')
+          echo "$PROBE_RESP"
+          if echo "$PROBE_RESP" | grep -q "API_KEY_INVALID"; then
+            echo "❌ FIREBASE_API_KEY is invalid/rotated — re-pull client.apiKey from the Identity Toolkit project config and update the service env var."
+            exit 1
+          fi
+          echo "$PROBE_RESP" | grep -q "INVALID_REFRESH_TOKEN" && echo "✅ Firebase API key valid."
+
       - name: Smoke test - Bot Control Profile Proxy (Issue #97 / #113)
         run: |
           echo "Testing bot-control proxy at ${{ steps.service_url.outputs.url }}/api/bot-control/current-profile..."
