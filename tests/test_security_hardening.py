@@ -127,30 +127,8 @@ class TestInputValidation:
 
 
 class TestAuthenticationHardening:
-    def test_invalid_code_is_401_without_leaking_exception(self):
-        client = TestClient(app)
-        main.limiter.reset()
-        try:
-            with patch.object(main, "code_matches", return_value=False):
-                res = client.post("/authenticate", json={"access_code": "999999"})
-        finally:
-            main.limiter.reset()
-        assert res.status_code == 401
-        assert res.json()["detail"] == "Invalid access code"
-
-    def test_authenticate_is_rate_limited(self):
-        client = TestClient(app)
-        main.limiter.reset()
-        try:
-            with patch.object(main, "code_matches", return_value=False):
-                codes = [
-                    client.post("/authenticate", json={"access_code": "123456"})
-                    for _ in range(11)
-                ]
-        finally:
-            main.limiter.reset()
-        assert [r.status_code for r in codes[:10]] == [401] * 10
-        assert codes[10].status_code == 429
+    # The deleted TOTP /authenticate tests moved to the Firebase session
+    # endpoint equivalents in test_firebase_auth.py (generic 401, rate limit).
 
     def test_only_one_health_route_is_registered(self):
         routes = [

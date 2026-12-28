@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def test_dockerfile_ships_every_root_module():
     """Every root-level .py module must appear in a Dockerfile COPY line.
 
-    ``main.py`` imports root modules by name (``access_code``,
+    ``main.py`` imports root modules by name (``firebase_auth``,
     ``market_hours``), so a module present in the checkout but absent from
     the image only fails at container startup in Cloud Run — the exact
     failure mode of the #98 deploy.

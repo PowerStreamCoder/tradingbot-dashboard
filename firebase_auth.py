@@ -1,30 +1,25 @@
 """Firebase Authentication support for the dashboard login (issue #174).
 
-The dashboard historically accepted a shared TOTP access code at
-``POST /authenticate``. Firebase mode adds Google sign-in: the browser
-obtains a Firebase ID token, posts it to ``POST /api/auth/session``, and
-this module verifies it server-side. Crucially, a valid Firebase token
-only proves the caller controls *some* Google account, so verification
-is paired with an authorised-operator allowlist. The allowlist is a
-comma-separated env var (``DASHBOARD_AUTHORIZED_EMAILS``) sourced from
-Google Secret Manager in production — the running app's service account
-can read it at startup but cannot modify it, unlike a Firestore doc it
-could rewrite.
+Google sign-in is the dashboard's only human login (the previous TOTP
+access-code path was deleted after the Firebase migration verified
+live): the browser obtains a Firebase ID token, posts it to
+``POST /api/auth/session``, and this module verifies it server-side.
+Crucially, a valid Firebase token only proves the caller controls
+*some* Google account, so verification is paired with an
+authorised-operator allowlist. The allowlist is a comma-separated env
+var (``DASHBOARD_AUTHORIZED_EMAILS``) sourced from Google Secret
+Manager in production — the running app's service account can read it
+at startup but cannot modify it, unlike a Firestore doc it could
+rewrite.
 
-Mode selection is deliberate: ``DASHBOARD_AUTH_MODE=firebase`` enables
-the Firebase path (and disables the TOTP endpoint); anything else keeps
-the existing TOTP behaviour. The flag exists so the migration can be
-verified live before the TOTP path is deleted.
-
-``firebase_admin`` is imported lazily: the app must keep starting (and
-the TOTP path keep working) in environments where the package or
-Firebase credentials are absent, e.g. local dev and unit tests.
+``firebase_admin`` is imported lazily: the app must keep starting in
+environments where the package or Firebase credentials are absent,
+e.g. local dev and unit tests (sign-in then answers 503, fail-closed).
 """
 
 import os
 from typing import Dict, FrozenSet, Mapping, Optional
 
-AUTH_MODE_ENV = "DASHBOARD_AUTH_MODE"
 AUTHORIZED_EMAILS_ENV = "DASHBOARD_AUTHORIZED_EMAILS"
 
 #: Public Firebase web-app config env vars (not secrets — they ship to the
@@ -39,16 +34,6 @@ FIREBASE_WEB_CONFIG_ENV = {
 
 class FirebaseNotConfigured(RuntimeError):
     """Firebase Admin SDK unavailable or uninitialised in this environment."""
-
-
-def auth_mode(env: Optional[Mapping[str, str]] = None) -> str:
-    """Return ``"firebase"`` only when explicitly selected, else ``"totp"``."""
-    environ = env if env is not None else os.environ
-    return "firebase" if (environ.get(AUTH_MODE_ENV) or "").strip().lower() == "firebase" else "totp"
-
-
-def firebase_mode(env: Optional[Mapping[str, str]] = None) -> bool:
-    return auth_mode(env) == "firebase"
 
 
 def parse_authorized_emails(raw: Optional[str]) -> FrozenSet[str]:

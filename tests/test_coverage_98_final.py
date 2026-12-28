@@ -586,12 +586,8 @@ def test_main_remaining_branches(auth_client):
         dd = DashboardData()
         assert dd.bot_data == {}
 
-    # Lines 800-801: Login exception saving session to Firestore
-    valid_code = datetime.now().strftime("%d%m%y")
-    with patch.object(main.sessions_ref, "document") as mock_sess_doc:
-        mock_sess_doc.return_value.set.side_effect = Exception("save sess fail")
-        res_login = client.post("/authenticate", json={"access_code": valid_code})
-        assert res_login.status_code == 200
+    # (Login session-save failure is covered via /api/auth/session in
+    # test_firebase_auth.py since the TOTP /authenticate deletion, #174.)
 
     # Line 826: direct call to root()
     import asyncio

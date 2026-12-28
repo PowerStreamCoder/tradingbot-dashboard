@@ -86,7 +86,7 @@ def test_agent_efficiency_page_unauthenticated(client):
     response = client.get("/agent-efficiency")
     assert response.status_code == 200
     assert "text/html" in response.headers.get("content-type", "")
-    assert "Trading Dashboard - Access Code Required" in response.text
+    assert "Trading Dashboard" in response.text  # Firebase login page (#174)
 
 
 def test_agent_efficiency_api_unauthenticated(client):
