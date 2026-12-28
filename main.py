@@ -970,6 +970,10 @@ def get_login_page():
                     showError('❌ Sign-in popup was closed. Try again.');
                     return;
                 }}
+                if (e && e.code === 'auth/cancelled-popup-request') {{
+                    showError('❌ Sign-in was already in progress. Try again.');
+                    return;
+                }}
                 await firebase.auth().signInWithRedirect(provider);
             }}
         }});
@@ -978,7 +982,9 @@ def get_login_page():
             if (result && result.user) {{
                 await exchangeIdToken(result.user);
             }}
-        }}).catch(() => {{}});
+        }}).catch((e) => {{
+            showError('❌ Sign-in failed' + (e && e.code ? ' (' + e.code + ')' : '') + '. Try again.');
+        }});
     </script>
 </body>
 </html>"""
@@ -1462,12 +1468,24 @@ def load_sessions_from_firestore():
     # Note: authenticated_sessions is a module-level dict, no 'global' needed for dict modification
     try:
         now = _now_naive()
+        expired_ids = []
         for doc in sessions_ref.stream():
             session_data = doc.to_dict()
             expiry = _as_naive_local(session_data.get('expiry'))
             if expiry and expiry > now:
                 authenticated_sessions[doc.id] = expiry
+            elif expiry:
+                expired_ids.append(doc.id)
         print(f"Loaded {len(authenticated_sessions)} active sessions from Firestore")
+        # Purge expired session docs opportunistically so the collection
+        # does not accumulate dead sessions (with operator emails) forever.
+        for expired_id in expired_ids:
+            try:
+                sessions_ref.document(expired_id).delete()
+            except Exception as e:
+                print(f"Error purging expired session {expired_id[:10]}...: {e}")
+        if expired_ids:
+            print(f"Purged {len(expired_ids)} expired sessions from Firestore")
     except Exception as e:
         print(f"Error loading sessions from Firestore: {e}")
 
@@ -1532,6 +1550,11 @@ async def firebase_session(request: Request):
     could sign in. Every failure mode fails closed with a generic
     message; configuration problems answer 503, never a session.
     """
+    # A Firebase ID token is ~1 KB; anything far larger is malformed or
+    # abusive — reject before parsing instead of buffering unbounded input.
+    content_length = int(request.headers.get("content-length") or 0)
+    if content_length > 16384:
+        raise HTTPException(status_code=413, detail="Request too large")
     try:
         body = await request.json()
     except Exception:
@@ -1546,6 +1569,12 @@ async def firebase_session(request: Request):
         print("Firebase sign-in rejected: DASHBOARD_AUTHORIZED_EMAILS is not "
               "configured; failing closed.")
         raise HTTPException(status_code=503, detail="Sign-in is not configured")
+    raw_entries = [e.strip() for e in
+                   os.environ.get(firebase_auth.AUTHORIZED_EMAILS_ENV, "").split(",")
+                   if e.strip()]
+    if len(raw_entries) > len(allowlist):
+        print(f"Firebase allowlist: ignored {len(raw_entries) - len(allowlist)} "
+              "malformed/duplicate entries (entries without '@' are dropped)")
 
     try:
         claims = firebase_auth.verify_id_token(id_token.strip())
@@ -1565,9 +1594,16 @@ async def firebase_session(request: Request):
               f"{firebase_auth.claims_email(claims) or '<no-email>'}")
         raise HTTPException(status_code=403, detail="Account not authorised")
 
+    uid = str(claims.get("uid") or claims.get("sub") or "")
+    if not uid:
+        # A genuine Firebase ID token always carries a uid; without one we
+        # cannot attribute or revoke the session, so fail closed.
+        print("Firebase sign-in rejected: verified token carries no uid")
+        raise HTTPException(status_code=401, detail="Invalid sign-in token")
+
     return _issue_dashboard_session(request, {
         'auth_provider': 'firebase',
-        'uid': str(claims.get("uid") or ""),
+        'uid': uid,
         'email': firebase_auth.claims_email(claims),
     })
 
@@ -1579,6 +1615,8 @@ async def logout(request: Request):
     Idempotent: logging out without a (valid) session still clears the
     cookie and succeeds, so a stale cookie can always be shed.
     """
+    if _cookie_csrf_rejected(request):
+        return JSONResponse(status_code=403, content={"detail": "Cross-origin request rejected"})
     session_id = request.cookies.get("dashboard_session")
     firebase_uid = ""
     if session_id:
@@ -1589,6 +1627,18 @@ async def logout(request: Request):
                 if session_doc.exists:
                     firebase_uid = str((session_doc.to_dict() or {}).get('uid') or "")
                 sessions_ref.document(session_id).delete()
+                if firebase_uid:
+                    # Revoke this operator's OTHER dashboard sessions too:
+                    # refresh-token revocation alone leaves cookie sessions
+                    # minted earlier valid until their 24h expiry.
+                    others = sessions_ref.where(
+                        filter=firestore.FieldFilter('uid', '==', firebase_uid)
+                    ).stream()
+                    for other in others:
+                        if other.id == session_id:
+                            continue
+                        authenticated_sessions.pop(other.id, None)
+                        sessions_ref.document(other.id).delete()
             except Exception as e:
                 print(f"Error deleting session on logout: {e}")
     if firebase_uid:
@@ -1600,7 +1650,9 @@ async def logout(request: Request):
     response = Response(
         content=json.dumps({"status": "logged_out"}), media_type="application/json"
     )
-    response.delete_cookie("dashboard_session", path="/")
+    response.delete_cookie(
+        "dashboard_session", path="/", httponly=True, samesite="lax"
+    )
     return response
 
 @app.get("/", response_class=HTMLResponse)

@@ -1684,8 +1684,17 @@ class TestStockPicksEndpoints:
             assert res.status_code == 200
             assert res.json()["status"] == "success"
 
-        # Timeout run
+        # Timeout run. The run slot is released by the future's done-callback,
+        # which may not have dispatched yet between sub-runs (CI flake:
+        # sporadic 409 here) — release it the way the callback would.
         import asyncio
+
+        def _release_run_flag():
+            with _stockpicker_lock:
+                main._stockpicker_running = False
+                main._stockpicker_future = None
+
+        _release_run_flag()
         with patch("stockpicker.runner.run_stockpicker", return_value={}):
             with patch("asyncio.wait_for", side_effect=asyncio.TimeoutError()):
                 res = client.post("/api/stock-picks/run")
@@ -1693,6 +1702,7 @@ class TestStockPicksEndpoints:
                 assert res.json()["status"] == "error"
                 assert "timeout" in res.json()["message"].lower()
 
+            _release_run_flag()
             with patch("asyncio.wait_for", side_effect=Exception("worker error")):
                 res = client.post("/api/stock-picks/run")
                 assert res.status_code == 200
