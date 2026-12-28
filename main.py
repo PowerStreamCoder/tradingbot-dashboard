@@ -45,8 +45,6 @@ except ImportError:  # pragma: no cover
 from io import BytesIO
 import xlsxwriter
 import secrets
-from access_code import access_code as derive_access_code
-from access_code import code_matches, secret_from_env
 from security_hardening import (
     api_docs_settings,
     clean_text,
@@ -891,20 +889,7 @@ def _strategy_mismatch_detail(db, symbol: str):
     )
 
 
-def get_valid_access_code():
-    """Get today's access code.
-
-    The derivation lives in ``access_code.py`` — the same module the
-    operator's helper script (``scripts/dashboard_access_code.py``) uses — so
-    the code printed for the operator and the code the server accepts can
-    never disagree.
-
-    With ``DASHBOARD_ACCESS_SECRET`` configured the code is derived from that
-    secret; without it, it falls back to the legacy ``ddmmyy`` date code.
-    """
-    return derive_access_code(secret_from_env())
-
-def get_firebase_login_page():
+def get_login_page():
     """Generate the Firebase (Google sign-in) login page HTML.
 
     The public Firebase web config comes from the environment; when it is
@@ -999,120 +984,6 @@ def get_firebase_login_page():
 </html>"""
 
 
-def get_login_page():
-    """Generate login page HTML (Firebase in firebase mode, else TOTP code)"""
-    if firebase_auth.firebase_mode():
-        return get_firebase_login_page()
-    return """<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Trading Dashboard - Access Code Required</title>
-    <style>
-        body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-        }
-        .login-container {
-            background: white;
-            padding: 40px;
-            border-radius: 10px;
-            box-shadow: 0 10px 25px rgba(0,0,0,0.2);
-            text-align: center;
-            max-width: 400px;
-            width: 90%;
-        }
-        h1 {
-            color: #34495e;
-            margin-bottom: 10px;
-        }
-        .subtitle {
-            color: #7f8c8d;
-            margin-bottom: 30px;
-        }
-        .hint {
-            background: #ecf0f1;
-            padding: 15px;
-            border-radius: 5px;
-            margin-bottom: 20px;
-            font-size: 0.9em;
-            color: #555;
-        }
-        input {
-            width: 100%;
-            padding: 12px;
-            font-size: 16px;
-            border: 2px solid #ddd;
-            border-radius: 5px;
-            margin-bottom: 20px;
-            box-sizing: border-box;
-            text-align: center;
-            letter-spacing: 2px;
-        }
-        button {
-            width: 100%;
-            padding: 12px;
-            font-size: 16px;
-            background-color: #27ae60;
-            color: white;
-            border: none;
-            border-radius: 5px;
-            cursor: pointer;
-            transition: background-color 0.3s;
-        }
-        button:hover {
-            background-color: #229954;
-        }
-        .error {
-            color: #e74c3c;
-            margin-top: 15px;
-            display: none;
-        }
-    </style>
-</head>
-<body>
-    <div class="login-container">
-        <h1>🔒 Trading Dashboard</h1>
-        <p class="subtitle">Enter 6-digit Google Authenticator code</p>
-        <form id="loginForm">
-            <input type="text" id="accessCode" placeholder="Enter 6-digit code" maxlength="6" pattern="[0-9]{6}" inputmode="numeric" required autofocus>
-            <button type="submit">Access Dashboard</button>
-        </form>
-        <div class="error" id="errorMsg">❌ Invalid code. Check Google Authenticator and try again.</div>
-    </div>
-
-    <script>
-        document.getElementById('loginForm').addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const code = document.getElementById('accessCode').value.trim().toUpperCase();
-            const errorMsg = document.getElementById('errorMsg');
-
-            try {
-                const response = await fetch('/authenticate', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ access_code: code })
-                });
-
-                if (response.ok) {
-                    window.location.href = '/dashboard';
-                } else {
-                    errorMsg.style.display = 'block';
-                    document.getElementById('accessCode').value = '';
-                }
-            } catch (error) {
-                errorMsg.style.display = 'block';
-            }
-        });
-    </script>
-</body>
-</html>"""
 
 def _cookie_csrf_rejected(request: Request) -> bool:
     """CSRF guard for cookie-authenticated state-changing requests.
@@ -1134,10 +1005,10 @@ def _cookie_csrf_rejected(request: Request) -> bool:
     return origin.rstrip("/") not in configured_origins()
 
 
-# Middleware to check access code
+# Middleware to check for a valid dashboard session
 @app.middleware("http")
 async def check_access_code(request: Request, call_next):
-    """Check if user has valid access code (today's date in ddmmyy format)"""
+    """Require a valid session (or machine credential) outside exemptions"""
 
     # Skip authentication only for static files, the authentication endpoint,
     # health check, and token-checked machine writes. Audit H-3: the former
@@ -1147,7 +1018,6 @@ async def check_access_code(request: Request, call_next):
     # the API-key proxy; all frontend callers are post-auth and send the
     # session cookie, so they now require a session or the machine API key.
     if (request.url.path.startswith("/static") or
-        request.url.path == "/authenticate" or
         request.url.path == "/api/auth/session" or
         request.url.path == "/logout" or
         request.url.path == "/api/health" or
@@ -1608,9 +1478,8 @@ load_sessions_from_firestore()
 def _issue_dashboard_session(request: Request, session_fields: Optional[Dict] = None):
     """Create a 24h dashboard session (memory + Firestore) and its cookie.
 
-    Shared by the TOTP path and the Firebase path so both mint identical
-    sessions; Firebase sign-ins additionally record uid/email/provider
-    for audit, which the shared-secret path cannot attribute.
+    Records the Firebase uid/email/provider for audit (the deleted TOTP
+    shared-secret path could not attribute sessions to an operator).
     """
     session_id = secrets.token_urlsafe(32)
     # Kept on the same naive-time basis as every other session datetime
@@ -1652,40 +1521,6 @@ def _issue_dashboard_session(request: Request, session_fields: Optional[Dict] = 
     return response
 
 
-@app.post("/authenticate")
-@limiter.limit("10/minute")
-async def authenticate(request: Request):
-    """Authenticate with a TOTP access code (dev-only date fallback).
-
-    Rate-limited to blunt brute-force attempts. Verify failures are always a
-    generic 401: leaking exception text here used to turn a bad code into a
-    400 that disclosed server internals.
-
-    In Firebase mode (issue #174) this legacy path is disabled outright;
-    it is deleted once Firebase sign-in is verified live.
-    """
-    if firebase_auth.firebase_mode():
-        raise HTTPException(
-            status_code=410,
-            detail="Access-code sign-in disabled; use Firebase sign-in",
-        )
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body")
-
-    access_code = body.get("access_code", "")
-    if not isinstance(access_code, str) or not access_code.strip():
-        raise HTTPException(status_code=401, detail="Invalid access code")
-
-    # Constant-time comparison; the expected code comes from the configured
-    # secret, not from a shared date convention (see access_code.py).
-    if not code_matches(access_code, secret_from_env()):
-        raise HTTPException(status_code=401, detail="Invalid access code")
-
-    return _issue_dashboard_session(request)
-
-
 @app.post("/api/auth/session")
 @limiter.limit("10/minute")
 async def firebase_session(request: Request):
@@ -1697,8 +1532,6 @@ async def firebase_session(request: Request):
     could sign in. Every failure mode fails closed with a generic
     message; configuration problems answer 503, never a session.
     """
-    if not firebase_auth.firebase_mode():
-        raise HTTPException(status_code=404, detail="Firebase sign-in not enabled")
     try:
         body = await request.json()
     except Exception:

@@ -53,7 +53,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - Run API tests only: `pytest tests/api -q`
 - Branching & Deploy: Regular work goes via `feat/*` or `fix/*` PRs into **`develop`** (`pr-checks.yml` runs on both `develop` and `main`). `main` is **protected on GitHub** (PR required, no force pushes/deletions) and blocked locally by `.git/hooks/pre-push`. **Any merge to `main` immediately triggers Cloud Run auto-deploy (~3 min)**, so promote `develop` → `main` with a **regular merge commit** (never squash) during a downtime window. For critical hotfixes, branch `hotfix/*` off `main` (PR → `main`, then back-merge `main` into `develop`) or cherry-pick the fix from `develop` onto a `hotfix/*` branch off `main`.
 - Production URL: https://trading-dashboard-w2n5czslna-uc.a.run.app
-- Update Cloud Run env vars & secrets: Sensitive credentials (`BOT_CONTROL_API_KEY`, `DASHBOARD_ACCESS_SECRET`, `NEWSAPI_KEY`, `FINNHUB_API_KEY`, `ALPHAVANTAGE_API_KEY`, `SEC_USER_AGENT`) are managed in Google Cloud Secret Manager (project `project-dfe26779-9849-4c97-9b6`) and mounted in Cloud Run via `--update-secrets`. Plain configuration variables (like `BOT_CONTROL_API_URL`) use `--update-env-vars KEY=VAL` (merges). NEVER use partial `--set-env-vars` as it deletes all other literal env vars (Issue #97 / Finding D25).
+- Update Cloud Run env vars & secrets: Sensitive credentials (`BOT_CONTROL_API_KEY`, `DASHBOARD_AUTHORIZED_EMAILS`, `NEWSAPI_KEY`, `FINNHUB_API_KEY`, `ALPHAVANTAGE_API_KEY`, `SEC_USER_AGENT`) are managed in Google Cloud Secret Manager (project `project-dfe26779-9849-4c97-9b6`) and mounted in Cloud Run via `--update-secrets`. Plain configuration variables (like `BOT_CONTROL_API_URL`) use `--update-env-vars KEY=VAL` (merges). NEVER use partial `--set-env-vars` as it deletes all other literal env vars (Issue #97 / Finding D25).
 
 ## Common mappings
 - All API route definitions: `main.py` (search for `@app.get` / `@app.post`)
@@ -72,7 +72,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - Profile switching: `GET /api/bot-control/current-profile`, `POST /api/bot-control/switch-profile`
 - Position orders: `POST /api/create-position|close-position` — refuse with 409 outside the resolved bot's market hours (#98); close-position routes scoped `(bucket_group, bucket_id)` pairs to disambiguate upward vs downward buckets (#65); session rules come from the vendored `market_hours.py` (verbatim copy of `tradingbot-bots/trading/market_hours.py`; per-bot `market_region`/`allow_extended_hours` optional in `bots.json`, defaults US/RTH)
 - P&L statement: `GET /api/pnl-statement`
-- Authentication: `POST /authenticate` (rolling TOTP from `access_code.py`). Firebase mode (`DASHBOARD_AUTH_MODE=firebase`, issue #174): Google sign-in, ID token exchanged at `POST /api/auth/session`, TOTP endpoint disabled; session must also be on the `DASHBOARD_AUTHORIZED_EMAILS` allowlist (Secret Manager)
+- Authentication: Firebase Google sign-in (issue #174) — ID token exchanged at `POST /api/auth/session`, verified server-side and checked against the `DASHBOARD_AUTHORIZED_EMAILS` allowlist (Secret Manager); `POST /logout` ends the session. The legacy TOTP `/authenticate` path was deleted after live verification
 
 ## Debugging rules
 - Follow adaptation guidelines in `.agents/rules/agent_adaptation_rules.md` for fast diagnostics and incident logging
@@ -83,7 +83,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - For chart rendering issues: check SMA array length — must match chart data length exactly; extend when adding padding
 - For event listener issues: check `attachEventListeners()` in `bot_focus.js` — listeners added inline won't survive re-renders
 - For bot control failures: the bot control API is a separate service; check `tradingbot-services/` and the GCP VM
-- For auth issues: TOTP mode uses a rolling 30s code (`access_code.py`); Firebase mode failures (403 = not on allowlist, 503 = allowlist/SDK not configured) are logged server-side — check the logs first
+- For auth issues: Firebase failures (401 = token rejected, 403 = not on allowlist, 503 = allowlist/SDK not configured) are logged server-side with the SDK error code — check the logs first
 - Never read the entire repository unless explicitly required
 
 ## Architecture notes
@@ -92,7 +92,7 @@ duties — not guaranteed returns. Current status: not achieved.
 - SMA arrays must be extended when adding chart padding or Chart.js throws index-out-of-bounds errors
 - Alpha Vantage rate limits chart refresh to 60s minimum interval
 - `bot_focus.js` / `bot_focus.html` is the NVDA-focused view (primary); `dashboard.js` / `index.html` is the overview view
-- Access code rotates every 30s (TOTP) — hardcoding it will break auth
+- Human login is Firebase-only since #174 — there is no access-code fallback
 
 ## Firestore collections
 | Collection | Written by | Read by | Purpose |
