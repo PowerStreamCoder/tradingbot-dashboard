@@ -145,6 +145,13 @@ class TestSdkLoading:
         fake_admin = types.ModuleType("firebase_admin")
         fake_admin.apps = apps
 
+        def get_app():
+            if not fake_admin.apps:
+                raise ValueError("No Firebase app initialized")
+            return fake_admin.apps[0]
+
+        fake_admin.get_app = get_app
+
         def initialize_app(options=None):
             calls["init"] += 1
             calls["init_options"] = options
