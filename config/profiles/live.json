@@ -1,0 +1,31 @@
+{
+  "profile_name": "live",
+  "trading_mode": "live",
+  "description": "Live trading with real-time data and production capital",
+
+  "connection": {
+    "tws_port": 4001,
+    "market_data_type": 1
+  },
+
+  "capital": {
+    "capital_per_bucket": 22000.0,
+    "capital_per_bucket_long": 22000.0,
+    "capital_per_bucket_short": 2000.0,
+    "dynamic_capital_utilization": 0.95
+  },
+
+  "orchestrator": {
+    "max_portfolio_gross_exposure_usd": 250000.0,
+    "max_portfolio_drawdown_pct": 3.5
+  },
+
+  "execution": {
+    "use_server_side_trailing_stops": true
+  },
+
+  "safety": {
+    "skip_market_hours_check": false,
+    "portfolio_loss_threshold": 0.25
+  }
+}
