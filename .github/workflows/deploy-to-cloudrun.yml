@@ -75,9 +75,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # #594 Phase 2: bundled config/bots.json + config/bots/*.json in this
-      # repo are refreshed from tradingbot-bots/config/ by the config-sync
-      # PR flow; no config-repo checkout at deploy time.
+      # #594 Phase 2: bundled config/bots.json + config/bots/*.json +
+      # config/profiles/*.json in this repo are refreshed from
+      # tradingbot-bots/config/ by the config-sync PR flow (profiles carry
+      # e.g. dynamic_capital_utilization for bot-params enrichment);
+      # no config-repo checkout at deploy time.
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v2
