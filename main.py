@@ -530,6 +530,63 @@ def _deep_merge_dict(base: dict, overlay: dict) -> dict:
     return result
 
 
+def _profile_search_dirs() -> list:
+    """Candidate profile dirs: canonical bots repo first, then bundled copy."""
+    base = os.path.dirname(os.path.abspath(__file__))
+    return [
+        os.path.join(base, "..", "tradingbot-bots", "config", "profiles"),
+        os.path.join(base, "config", "profiles"),
+        os.path.join(base, "..", "tradingbot-config", "profiles"),  # legacy
+    ]
+
+
+def _profile_name_for_symbol(symbol_clean: str) -> Optional[str]:
+    """Trading profile ('paper'/'live') for a symbol from the bots manifest."""
+    try:
+        cfg = load_bot_configs()
+    except Exception:  # noqa: BLE001 - manifest unavailable => no profile
+        return None
+    for entry in cfg.get("bots", []) or []:
+        if str(entry.get("symbol", "")).strip().lower() == symbol_clean:
+            prof = entry.get("profile")
+            return prof.strip().lower() if isinstance(prof, str) and prof.strip() else None
+    return None
+
+
+def _inject_profile_utilization(params: Any, symbol_clean: str) -> Any:
+    """Surface the profile's dynamic_capital_utilization in bot params.
+
+    Utilization is profile-level config (0.95 in both bots-repo profiles),
+    while bot-params serves per-bot JSON only — without this the UI cannot
+    tell dynamic fleet sizing from legacy fixed bucket capital. A bot-level
+    ``capital.dynamic_capital_utilization`` override always wins (untouched).
+    Returns a new dict when injecting; the input is never mutated.
+    """
+    if not isinstance(params, dict):
+        return params
+    capital = params.get("capital") if isinstance(params.get("capital"), dict) else {}
+    existing = capital.get("dynamic_capital_utilization")
+    if isinstance(existing, (int, float)) and not isinstance(existing, bool):
+        return params
+    profile = _profile_name_for_symbol(symbol_clean)
+    if not profile:
+        return params
+    for directory in _profile_search_dirs():
+        try:
+            with open(os.path.join(directory, f"{profile}.json")) as f:
+                profile_data = json.load(f)
+        except Exception:  # noqa: BLE001 - try next candidate dir
+            continue
+        util = ((profile_data.get("capital") or {}).get("dynamic_capital_utilization"))
+        if isinstance(util, (int, float)) and not isinstance(util, bool):
+            merged = dict(params)
+            merged_capital = dict(capital)
+            merged_capital["dynamic_capital_utilization"] = float(util)
+            merged["capital"] = merged_capital
+            return merged
+    return params
+
+
 def load_bot_parameters(symbol: str) -> Optional[dict]:
     """
     Load bot parameters for a given symbol (e.g. 'IWM' or 'NVDA') from bots/{symbol.lower()}.json,
@@ -572,7 +629,7 @@ def load_bot_parameters(symbol: str) -> Optional[dict]:
             if bot_docs:
                 b_data = bot_docs[0].to_dict() or {}
                 if b_data.get("bot_params"):
-                    params = b_data["bot_params"]
+                    params = _inject_profile_utilization(b_data["bot_params"], symbol_clean)
                     with _bot_params_cache['lock']:
                         _bot_params_cache['params'][symbol_clean] = params
                         _bot_params_cache['mtimes'][symbol_clean] = time.time()
@@ -612,6 +669,7 @@ def load_bot_parameters(symbol: str) -> Optional[dict]:
                 except Exception as ex:
                     logger.warning(f"Failed to merge adaptive overrides from {adaptive_path}: {ex}")
 
+            data = _inject_profile_utilization(data, symbol_clean)
             _bot_params_cache['params'][symbol_clean] = data
             _bot_params_cache['mtimes'][symbol_clean] = cache_key
             logger.info(f"Loaded bot parameters for {symbol_clean.upper()} from {file_path}")
