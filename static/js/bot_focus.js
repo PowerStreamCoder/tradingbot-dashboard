@@ -1325,14 +1325,28 @@ function renderBotParameters(params) {
                 { key: 'Long Bucket Capital', val: `<span class="param-val number highlight-green">${fmtParamCurrency(params.capital?.capital_per_bucket_long ?? 30000)}</span>` },
                 { key: 'Short Bucket Capital', val: `<span class="param-val number">${fmtParamCurrency(params.capital?.capital_per_bucket_short ?? 1000)}</span>` },
                 { key: 'Max Position Capital', val: (() => {
-                    const cap = params.atr_parameters?.position_max_capital ?? params.capital?.capital_per_bucket_long ?? 30000;
-                    return `<span class="param-val number highlight-blue">${fmtParamCurrency(cap)} <small style="font-size:10px;opacity:.7;">(auto-clamped)</small></span>`;
+                    // Explicit-only cap: the engine no longer derives/clamps
+                    // position_max_capital to bucket capital, and dynamic
+                    // slices can exceed the raw bucket cap — so only show a
+                    // value when the bot config actually sets one.
+                    const cap = params.atr_parameters?.position_max_capital;
+                    return cap != null
+                        ? `<span class="param-val number highlight-blue">${fmtParamCurrency(cap)} <small style="font-size:10px;opacity:.7;">(explicit cap)</small></span>`
+                        : '<span class="param-val">No explicit cap</span>';
                 })() },
                 { key: 'Min Position Shares', val: (() => {
                     const shares = params.atr_parameters?.position_min_shares ?? (params.covered_calls?.use_covered_calls ? 100 : 1);
                     return `<span class="param-val number">${shares} shares <small style="font-size:10px;opacity:.7;">(auto-derived)</small></span>`;
                 })() },
-                { key: 'Sizing Method', val: '<span class="param-pill tag highlight-green">Fixed Bucket Capital</span>' },
+                { key: 'Sizing Method', val: (() => {
+                    // Dynamic fleet sizing is profile-level (0.95 in both
+                    // profiles); a bot-level override, when present in
+                    // params, wins. Absent that, sizing follows the profile.
+                    const util = params.capital?.dynamic_capital_utilization ?? params.dynamic_capital_utilization;
+                    return (typeof util === 'number' && util > 0)
+                        ? `<span class="param-pill tag highlight-green">Dynamic Fleet Slice (${Math.round(util * 100)}% of NetLiq)</span>`
+                        : '<span class="param-pill tag highlight-green">Bucket Capital (profile-sized)</span>';
+                })() },
                 { key: 'Risk Scale Multiplier', val: `<span class="param-val number highlight-blue">${Number(params.risk_scale ?? 1.0).toFixed(2)}x</span>` }
             ]
         },

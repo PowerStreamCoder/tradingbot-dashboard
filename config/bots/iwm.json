@@ -16,8 +16,7 @@
     "max_atr_ratio_for_trailing": 2.0,
     "trailing_stop_pct": 0.03,
     "activation_floor_pct": 0.012,
-    "position_min_shares": 100,
-    "position_max_capital": 32500.0
+    "position_min_shares": 100
   },
   "covered_calls": {
     "use_covered_calls": true,
