@@ -6,10 +6,10 @@
       "client_id": 3,
       "script": "bots/UniversalSMABot.py",
       "strategy": "sma_crossover",
-      "enabled": true,
+      "enabled": false,
       "profile": "paper",
       "strategy_track": "INCOME",
-      "description": "IWM SMA 5/20 crossover trader with tick execution"
+      "description": "DISABLED 2026-12-29: US ETF not tradable for EU retail (MiFID/KID Error 201) - re-enable only if account classification changes. IWM SMA 5/20 crossover trader with tick execution"
     },
     {
       "name": "nvda_sma",
@@ -50,10 +50,10 @@
       "client_id": 7,
       "script": "bots/UniversalSMABot.py",
       "strategy": "sma_crossover",
-      "enabled": true,
+      "enabled": false,
       "profile": "paper",
       "strategy_track": "INCOME",
-      "description": "QQQ income: SMA 5/20 long base + covered-call premium harvest (INCOME mode, no rolls); .5k clears the 100-share contract floor; shorts enabled 2026-12-11 (flag-only, $2k short bucket)"
+      "description": "DISABLED 2026-12-29: US ETF not tradable for EU retail (MiFID/KID Error 201) - re-enable only if account classification changes. QQQ income: SMA 5/20 long base + covered-call premium harvest (INCOME mode, no rolls); .5k clears the 100-share contract floor; shorts enabled 2026-12-11 (flag-only, $2k short bucket)"
     },
     {
       "name": "afrm_sma",
