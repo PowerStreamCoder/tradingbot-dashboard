@@ -81,7 +81,9 @@ def test_bot_configs_merges_live_bot_status_paused():
         assert iwm is not None
         assert iwm["is_trading"] is False
         assert iwm["paused"] is True
-        assert iwm["status"] == "paused"
+        # IWM is disabled in config/bots.json (2026-12-29, EU MiFID/KID):
+        # config-disabled takes precedence over the Firestore paused status.
+        assert iwm["status"] == "disabled"
 
 
 def test_bot_configs_merges_live_bot_status_active():
@@ -395,7 +397,8 @@ def test_bot_configs_missing_bot_status_marks_offline_when_fleet_has_statuses():
         iwm = next((b for b in data["bots"] if b.get("symbol") == "IWM"), None)
         assert nvda["status"] == "active"
         assert iwm is not None
-        assert iwm["status"] == "offline"
+        # Disabled in config (2026-12-29) wins over missing-status offline.
+        assert iwm["status"] == "disabled"
         assert iwm["is_trading"] is False
         assert iwm["paused"] is True
 

@@ -1324,16 +1324,8 @@ function renderBotParameters(params) {
             rows: [
                 { key: 'Long Bucket Capital', val: `<span class="param-val number highlight-green">${fmtParamCurrency(params.capital?.capital_per_bucket_long ?? 30000)}</span>` },
                 { key: 'Short Bucket Capital', val: `<span class="param-val number">${fmtParamCurrency(params.capital?.capital_per_bucket_short ?? 1000)}</span>` },
-                { key: 'Max Position Capital', val: (() => {
-                    // Explicit-only cap: the engine no longer derives/clamps
-                    // position_max_capital to bucket capital, and dynamic
-                    // slices can exceed the raw bucket cap — so only show a
-                    // value when the bot config actually sets one.
-                    const cap = params.atr_parameters?.position_max_capital;
-                    return cap != null
-                        ? `<span class="param-val number highlight-blue">${fmtParamCurrency(cap)} <small style="font-size:10px;opacity:.7;">(explicit cap)</small></span>`
-                        : '<span class="param-val">No explicit cap</span>';
-                })() },
+                // No Max Position Capital row: the knob was removed entirely
+                // (2026-12-29) — size is bounded by slice/cash/fleet gates.
                 { key: 'Min Position Shares', val: (() => {
                     const shares = params.atr_parameters?.position_min_shares ?? (params.covered_calls?.use_covered_calls ? 100 : 1);
                     return `<span class="param-val number">${shares} shares <small style="font-size:10px;opacity:.7;">(auto-derived)</small></span>`;
@@ -4926,9 +4918,20 @@ function renderTradeHistoryRows(tradesToRender) {
         const totalPnlClass = totalPnl >= 0 ? 'positive' : 'negative';
         const totalPnlSign = totalPnl >= 0 ? '+' : '';
 
-        // Format option badge
+        // Effective entry order ID (some trades store it only under a
+        // snake_case/metadata key, and recovered/manual/legacy legs have
+        // none at all — passing 'null' made showTradeDetails alert).
+        const _meta = (trade.analysis_metadata && typeof trade.analysis_metadata === 'object') ? trade.analysis_metadata : {};
+        const _rawEntryOrderId = trade.entryOrderId ?? trade.entry_order_id ?? _meta.entry_order_id ?? _meta.entryOrderId ?? '';
+        const entryOrderId = (_rawEntryOrderId === null || _rawEntryOrderId === 'null' || _rawEntryOrderId === 'undefined') ? '' : _rawEntryOrderId;
+        const tradeIdArg = trade.trade_id || _meta.trade_id || trade.id || trade.doc_id || '';
+
+        // Format option badge (clickable only when an entry order ID exists
+        // to fetch option events by; otherwise plain text)
         const optionBadge = optionEventCount > 0
-            ? `<span class="option-badge" title="${optionEventCount} option events" onclick="showTradeDetails('${trade.trade_id || ''}', '${trade.entryOrderId}')">[${optionEventCount} 🔗]</span>`
+            ? (entryOrderId !== ''
+                ? `<span class="option-badge" title="${optionEventCount} option events" onclick="showTradeDetails('${tradeIdArg}', '${entryOrderId}')">[${optionEventCount} 🔗]</span>`
+                : `<span class="option-badge" title="${optionEventCount} option events (no entry order ID recorded)">[${optionEventCount} 🔗]</span>`)
             : '<span class="option-badge-empty">[-]</span>';
 
         // Format entry and exit times
@@ -4953,8 +4956,8 @@ function renderTradeHistoryRows(tradesToRender) {
                 <td style="font-size: 0.9em;">${reason}</td>
                 <td>
                     <div class="trade-actions-cell">
-                        <button class="view-details-btn" onclick="showTradeDetails('${trade.trade_id || ''}', '${trade.entryOrderId}')" title="View trade details">View</button>
-                        <button class="delete-trade-btn" onclick="confirmDeleteTradeHistoryItem('${trade.id || ''}', '${trade.entryOrderId || ''}', '${trade.timestamp || ''}', '${trade.trade_id || (trade.analysis_metadata?.trade_id || '')}', '${seqNum}')" title="Delete trade ${seqNum}">Delete</button>
+                        <button class="view-details-btn" onclick="showTradeDetails('${tradeIdArg}', '${entryOrderId}')" title="View trade details">View</button>
+                        <button class="delete-trade-btn" onclick="confirmDeleteTradeHistoryItem('${trade.id || ''}', '${entryOrderId || ''}', '${trade.timestamp || ''}', '${trade.trade_id || (trade.analysis_metadata?.trade_id || '')}', '${seqNum}')" title="Delete trade ${seqNum}">Delete</button>
                     </div>
                 </td>
             </tr>
@@ -5759,14 +5762,32 @@ function formatTimeSince(seconds) {
  * Show trade details modal with option events timeline
  */
 async function showTradeDetails(tradeId, entryOrderId) {
-    // Parse entryOrderId to integer (passed as string from HTML onclick)
-    const parsedEntryOrderId = parseInt(entryOrderId, 10);
-
-    if (isNaN(parsedEntryOrderId)) {
-        console.error('Invalid entry order ID provided:', entryOrderId);
-        alert(`⚠️ Invalid entry order ID: ${entryOrderId}\n\nThis is likely a bug. Please check the browser console for details.`);
-        return;
-    }
+    // Recovered/manual/legacy trades legitimately have no entry order ID
+    // (null in Firestore). They must still open: look the trade up by
+    // trade_id/doc id and skip the option-events fetch, instead of alerting.
+    const _clean = (v) => (v === null || v === undefined || v === 'null' || v === 'undefined' || v === '') ? '' : String(v);
+    const _tradeEntryOrderId = (t) => _clean(
+        t.entryOrderId ?? t.entry_order_id ?? t.analysis_metadata?.entry_order_id ?? t.analysis_metadata?.entryOrderId
+    );
+    const _findTrade = (trades) => {
+        const wantedTradeId = _clean(tradeId);
+        const wantedOrderId = _clean(entryOrderId);
+        const list = trades || [];
+        // Trade/doc ID first: IBKR order IDs recycle across sessions and
+        // symbols, so an order-ID-only match later in an all-symbols
+        // fallback list must not shadow the exact trade_id match.
+        if (wantedTradeId !== '') {
+            const byTradeId = list.find(t =>
+                _clean(t.trade_id) === wantedTradeId ||
+                _clean(t.analysis_metadata?.trade_id) === wantedTradeId ||
+                _clean(t.id) === wantedTradeId || _clean(t.doc_id) === wantedTradeId);
+            if (byTradeId) return byTradeId;
+        }
+        if (wantedOrderId !== '') {
+            return list.find(t => _tradeEntryOrderId(t) === wantedOrderId) || null;
+        }
+        return null;
+    };
 
     try {
         // Show loading indicator
@@ -5774,18 +5795,7 @@ async function showTradeDetails(tradeId, entryOrderId) {
 
         // Optimization: Get trade from cache (already loaded in trade history table)
         // This avoids re-fetching all 25 trades just to find one
-        let trade = null;
-        const cachedTrades = window._cachedTradeHistory || [];
-        trade = cachedTrades.find(t => t.entryOrderId === parsedEntryOrderId);
-
-        // Fetch option events (only fetch what we don't have)
-        const optionEventsResponse = await fetch(`/api/option-events/${parsedEntryOrderId}`);
-
-        if (!optionEventsResponse.ok) {
-            throw new Error(`API request failed: ${optionEventsResponse.status}`);
-        }
-
-        const optionEventsData = await optionEventsResponse.json();
+        let trade = _findTrade(window._cachedTradeHistory || []);
 
         // If trade not in cache, fall back to API (shouldn't happen)
         if (!trade) {
@@ -5793,17 +5803,38 @@ async function showTradeDetails(tradeId, entryOrderId) {
             const tradesResponse = await fetch('/api/trade-history/all');
             const tradesData = await tradesResponse.json();
             const trades = tradesData.trades || [];
-            trade = trades.find(t => t.entryOrderId === parsedEntryOrderId);
+            trade = _findTrade(trades);
         }
 
         if (!trade) {
-            console.error('Trade not found for entry order ID:', parsedEntryOrderId);
-            alert(`⚠️ Trade Not Found\n\nEntry Order ID: ${parsedEntryOrderId}\n\nThis trade may have been deleted or the data is not yet synchronized.`);
+            console.error('Trade not found for trade/order ID:', tradeId, entryOrderId);
+            alert(`⚠️ Trade Not Found\n\nTrade ID: ${_clean(tradeId) || 'N/A'}\nEntry Order ID: ${_clean(entryOrderId) || 'none recorded'}\n\nThis trade may have been deleted or the data is not yet synchronized.`);
             document.body.style.cursor = 'default';
             return;
         }
 
-        const optionEvents = optionEventsData.events || [];
+        // Fetch option events only when an entry order ID exists to key on;
+        // a fetch failure must not block the stock-position details, but
+        // must be visible: totals below would otherwise silently read as
+        // stock-only P&L.
+        let optionEvents = [];
+        let optionEventsUnavailable = false;
+        const effectiveEntryOrderId = _tradeEntryOrderId(trade);
+        if (effectiveEntryOrderId !== '') {
+            try {
+                const optionEventsResponse = await fetch(`/api/option-events/${effectiveEntryOrderId}`);
+                if (optionEventsResponse.ok) {
+                    const optionEventsData = await optionEventsResponse.json();
+                    optionEvents = optionEventsData.events || [];
+                } else {
+                    optionEventsUnavailable = true;
+                    console.warn(`Option events fetch failed: ${optionEventsResponse.status}`);
+                }
+            } catch (e) {
+                optionEventsUnavailable = true;
+                console.warn('Option events fetch failed, showing trade without them:', e);
+            }
+        }
 
         // Compute option P&L from live events (more reliable than trade.option_pnl which may be stale/missing)
         const optionPnlFromEvents = optionEvents.reduce((sum, e) => sum + (e.premium || 0), 0);
@@ -5828,7 +5859,7 @@ async function showTradeDetails(tradeId, entryOrderId) {
                             <div class="trade-details-grid">
                                 <div class="detail-row">
                                     <span class="label">Entry:</span>
-                                    <span class="value">$${trade.entryPrice?.toFixed(2) || 'N/A'} @ ${formatTime(trade.entryTime || trade.analysis_metadata?.entry_time)} (Order: ${trade.entryOrderId || 'N/A'})</span>
+                                    <span class="value">$${trade.entryPrice?.toFixed(2) || 'N/A'} @ ${formatTime(trade.entryTime || trade.analysis_metadata?.entry_time)} (Order: ${effectiveEntryOrderId || 'N/A'})</span>
                                 </div>
                                 <div class="detail-row">
                                     <span class="label">Exit:</span>
@@ -5845,6 +5876,7 @@ async function showTradeDetails(tradeId, entryOrderId) {
 
                         <!-- Option Events Section -->
                         ${optionEvents.length > 0 ? renderOptionEventsSection(optionEvents) : ''}
+                        ${optionEventsUnavailable ? `<div class="modal-section modal-warning"><h3>Option Events Unavailable</h3><p>Option events could not be loaded for this trade (entry order ${effectiveEntryOrderId}). The P&amp;L below is stock-only and may omit option premium.</p></div>` : ''}
 
                         <!-- Summary Section -->
                         <div class="modal-section modal-summary">
