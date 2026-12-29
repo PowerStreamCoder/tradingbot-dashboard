@@ -1324,16 +1324,8 @@ function renderBotParameters(params) {
             rows: [
                 { key: 'Long Bucket Capital', val: `<span class="param-val number highlight-green">${fmtParamCurrency(params.capital?.capital_per_bucket_long ?? 30000)}</span>` },
                 { key: 'Short Bucket Capital', val: `<span class="param-val number">${fmtParamCurrency(params.capital?.capital_per_bucket_short ?? 1000)}</span>` },
-                { key: 'Max Position Capital', val: (() => {
-                    // Explicit-only cap: the engine no longer derives/clamps
-                    // position_max_capital to bucket capital, and dynamic
-                    // slices can exceed the raw bucket cap — so only show a
-                    // value when the bot config actually sets one.
-                    const cap = params.atr_parameters?.position_max_capital;
-                    return cap != null
-                        ? `<span class="param-val number highlight-blue">${fmtParamCurrency(cap)} <small style="font-size:10px;opacity:.7;">(explicit cap)</small></span>`
-                        : '<span class="param-val">No explicit cap</span>';
-                })() },
+                // No Max Position Capital row: the knob was removed entirely
+                // (2026-12-29) — size is bounded by slice/cash/fleet gates.
                 { key: 'Min Position Shares', val: (() => {
                     const shares = params.atr_parameters?.position_min_shares ?? (params.covered_calls?.use_covered_calls ? 100 : 1);
                     return `<span class="param-val number">${shares} shares <small style="font-size:10px;opacity:.7;">(auto-derived)</small></span>`;
