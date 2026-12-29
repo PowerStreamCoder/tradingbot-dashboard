@@ -157,7 +157,10 @@ def generate_expert_parameter_advice(
                 "atr_period": 14,
                 "trailing_stop_atr_multiplier": trailing_stop_multiplier,
                 "position_min_shares": position_min_shares,
-                "position_max_capital": round(capital * 0.95, 2),
+                # No position_max_capital recommendation: the engine no longer
+                # derives/clamps it to bucket capital, and an explicit cap
+                # above the bucket could never bind. Operators may set one
+                # explicitly in bot config to bind below the slice.
             },
             "strategy": {
                 "sma_fast": sma_fast,
