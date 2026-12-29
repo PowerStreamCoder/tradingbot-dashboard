@@ -1338,7 +1338,15 @@ function renderBotParameters(params) {
                     const shares = params.atr_parameters?.position_min_shares ?? (params.covered_calls?.use_covered_calls ? 100 : 1);
                     return `<span class="param-val number">${shares} shares <small style="font-size:10px;opacity:.7;">(auto-derived)</small></span>`;
                 })() },
-                { key: 'Sizing Method', val: '<span class="param-pill tag highlight-green">Fixed Bucket Capital</span>' },
+                { key: 'Sizing Method', val: (() => {
+                    // Dynamic fleet sizing is profile-level (0.95 in both
+                    // profiles); a bot-level override, when present in
+                    // params, wins. Absent that, sizing follows the profile.
+                    const util = params.capital?.dynamic_capital_utilization ?? params.dynamic_capital_utilization;
+                    return (typeof util === 'number' && util > 0)
+                        ? `<span class="param-pill tag highlight-green">Dynamic Fleet Slice (${Math.round(util * 100)}% of NetLiq)</span>`
+                        : '<span class="param-pill tag highlight-green">Bucket Capital (profile-sized)</span>';
+                })() },
                 { key: 'Risk Scale Multiplier', val: `<span class="param-val number highlight-blue">${Number(params.risk_scale ?? 1.0).toFixed(2)}x</span>` }
             ]
         },
