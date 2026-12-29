@@ -656,7 +656,16 @@ def test_load_bot_parameters_firestore_cache_stays_outside_repo(tmp_path):
              patch("main.os.path.exists", side_effect=exists_without_repository_configs), \
              patch.object(dashboard_data, "db", mock_db):
             params = load_bot_parameters("INSW")
-            assert params == {"symbol": "INSW", "capital": {"capital_per_bucket_long": 5000.0}}
+            # Profile dynamic_capital_utilization (0.95, paper) is injected
+            # into capital by load_bot_parameters — see
+            # test_bot_params_profile_utilization.py.
+            assert params == {
+                "symbol": "INSW",
+                "capital": {
+                    "capital_per_bucket_long": 5000.0,
+                    "dynamic_capital_utilization": 0.95,
+                },
+            }
             assert not os.path.exists(repo_insw)
             cached_file = tmp_path / "tradingbot_dashboard_bots" / "insw.json"
             assert cached_file.is_file()
