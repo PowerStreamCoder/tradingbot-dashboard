@@ -73,11 +73,11 @@
       "client_id": 9,
       "script": "bots/UniversalSMABot.py",
       "strategy": "sma_crossover",
-      "enabled": true,
+      "enabled": false,
       "profile": "paper",
       "strategy_track": "GROWTH",
       "initial_score": 80.64,
-      "description": "INSW automated trader - GROWTH strategy (Moderate risk)"
+      "description": "DISABLED 2026-12-29: removed from trading by operator decision - re-enable by flipping enabled only. INSW automated trader - GROWTH strategy (Moderate risk)"
     },
     {
       "name": "spy_swing",
