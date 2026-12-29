@@ -1322,8 +1322,8 @@ function renderBotParameters(params) {
             title: 'Capital & Position Sizing',
             desc: 'Portfolio bucket sizing, risk allocation, and derived capital invariants',
             rows: [
-                { key: 'Long Bucket Capital', val: `<span class="param-val number highlight-green">${fmtParamCurrency(params.capital?.capital_per_bucket_long ?? 30000)}</span>` },
-                { key: 'Short Bucket Capital', val: `<span class="param-val number">${fmtParamCurrency(params.capital?.capital_per_bucket_short ?? 1000)}</span>` },
+                { key: 'Long Bucket Capital (fleet weight)', val: `<span class="param-val number highlight-green">${fmtParamCurrency(params.capital?.capital_per_bucket_long ?? 30000)}</span> <small style="font-size:10px;opacity:.7;">scaled by fleet factor</small>` },
+                { key: 'Short Bucket Capital (fleet weight)', val: `<span class="param-val number">${fmtParamCurrency(params.capital?.capital_per_bucket_short ?? 1000)}</span> <small style="font-size:10px;opacity:.7;">scaled by fleet factor</small>` },
                 // No Max Position Capital row: the knob was removed entirely
                 // (2026-12-29) — size is bounded by slice/cash/fleet gates.
                 { key: 'Min Position Shares', val: (() => {
