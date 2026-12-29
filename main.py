@@ -1283,6 +1283,17 @@ class DashboardData:
                 if 'trade_id' not in trade and 'analysis_metadata' in trade and isinstance(trade.get('analysis_metadata'), dict):
                     trade['trade_id'] = trade['analysis_metadata'].get('trade_id')
 
+                # Normalize entryOrderId like _parse_trade_doc (snake_case /
+                # metadata fallbacks; legitimately null on some legs) so
+                # every trade-history consumer sees one shape.
+                _meta = trade.get('analysis_metadata') if isinstance(trade.get('analysis_metadata'), dict) else {}
+                _entry_order_id = trade.get('entryOrderId')
+                if _entry_order_id is None or _entry_order_id == '':
+                    _entry_order_id = trade.get('entry_order_id')
+                if _entry_order_id is None or _entry_order_id == '':
+                    _entry_order_id = _meta.get('entry_order_id', _meta.get('entryOrderId'))
+                trade['entryOrderId'] = _entry_order_id
+
                 # Filter out test trades (TEST, TESTBOT symbols)
                 # Check both 'symbol' and 'botName' fields (tests use botName)
                 symbol = trade.get('symbol', '').upper()
@@ -2892,6 +2903,19 @@ def _parse_trade_doc(doc) -> Optional[Dict[str, Any]]:
 
     if 'trade_id' not in trade and 'analysis_metadata' in trade and isinstance(trade.get('analysis_metadata'), dict):
         trade['trade_id'] = trade['analysis_metadata'].get('trade_id')
+
+    # Normalize entryOrderId: some writers store it only as
+    # analysis_metadata.entry_order_id (or top-level entry_order_id), and
+    # recovered/manual/legacy legs legitimately have none (null). Consumers
+    # (bot_focus View button, performance engine) keys off entryOrderId, so
+    # surface the best available value instead of a stray null/missing key.
+    _meta = trade.get('analysis_metadata') if isinstance(trade.get('analysis_metadata'), dict) else {}
+    _entry_order_id = trade.get('entryOrderId')
+    if _entry_order_id is None or _entry_order_id == '':
+        _entry_order_id = trade.get('entry_order_id')
+    if _entry_order_id is None or _entry_order_id == '':
+        _entry_order_id = _meta.get('entry_order_id', _meta.get('entryOrderId'))
+    trade['entryOrderId'] = _entry_order_id
 
     symbol = trade.get('symbol', '').upper()
     bot_name = trade.get('botName', '').upper()
