@@ -821,10 +821,11 @@ class TestAgentEfficiencyService(unittest.TestCase):
         tradingbot-config/bots.json but missing here, so the agent-efficiency
         bot dropdown (fed by summary.active_bots) never offered it.
         """
-        from services.agent_efficiency_service import ACTIVE_SYMBOLS
+        from services.agent_efficiency_service import ACTIVE_SYMBOLS, active_symbols
 
         self.assertIn("INSW", ACTIVE_SYMBOLS)
         self.assertEqual(len(ACTIVE_SYMBOLS), len(set(ACTIVE_SYMBOLS)))
+        self.assertEqual(len(active_symbols()), len(set(active_symbols())))
 
         import json
         from pathlib import Path
@@ -841,10 +842,17 @@ class TestAgentEfficiencyService(unittest.TestCase):
                 / "tradingbot-config" / "bots.json"
             )
         if not registry.exists():
+            # Build-injected bundled copy (CI overlay / Cloud Run image):
+            # config/ is no longer committed in this repo — canonical
+            # config lives in tradingbot-bots/config.
+            registry = Path(__file__).resolve().parents[1] / "config" / "bots.json"
+        if not registry.exists():
             self.skipTest("canonical bots registry not present")
         bots = json.loads(registry.read_text(encoding="utf-8"))["bots"]
         enabled = {b["symbol"] for b in bots if b.get("enabled")}
-        self.assertLessEqual(enabled, set(ACTIVE_SYMBOLS))
+        # Derived list (manifest union) must cover the enabled fleet even
+        # when a symbol is not yet in the legacy ACTIVE_SYMBOLS fallback.
+        self.assertLessEqual(enabled, set(active_symbols()))
 
     def test_registered_auditor_checks_matches_sibling_registry(self):
         """Pin REGISTERED_AUDITOR_CHECKS to the tools registry when present.
