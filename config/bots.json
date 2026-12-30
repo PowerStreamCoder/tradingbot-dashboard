@@ -80,6 +80,28 @@
       "description": "DISABLED 2026-12-29: removed from trading by operator decision - re-enable by flipping enabled only. INSW automated trader - GROWTH strategy (Moderate risk)"
     },
     {
+      "name": "smci_sma",
+      "symbol": "SMCI",
+      "client_id": 10,
+      "script": "bots/UniversalSMABot.py",
+      "strategy": "sma_crossover",
+      "enabled": true,
+      "profile": "paper",
+      "strategy_track": "GROWTH",
+      "description": "SMCI (Super Micro Computer) SMA 5/20 directional trader - GROWTH long-only variant (covered calls off, shorts off); new bot 2026-12-29, paper canary before live promotion"
+    },
+    {
+      "name": "sofi_sma",
+      "symbol": "SOFI",
+      "client_id": 11,
+      "script": "bots/UniversalSMABot.py",
+      "strategy": "sma_crossover",
+      "enabled": true,
+      "profile": "paper",
+      "strategy_track": "GROWTH",
+      "description": "SOFI (SoFi Technologies) SMA 5/20 directional trader - GROWTH long-only variant (covered calls off, shorts off); new bot 2026-12-29, paper canary before live promotion"
+    },
+    {
       "name": "spy_swing",
       "symbol": "SPY",
       "client_id": 20,
