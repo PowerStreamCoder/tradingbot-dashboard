@@ -68,6 +68,46 @@ _LEGACY_TIMESTAMPED_DOC_ID_RE = re.compile(r"^[A-Za-z0-9._-]+_\d{8}_\d{6}_")
 
 ACTIVE_SYMBOLS = ["NVDA", "IWM", "MSFT", "CAT", "QQQ", "AFRM", "INSW", "SMCI", "SOFI", "SPY"]
 
+
+def _manifest_enabled_symbols() -> List[str]:
+    """Enabled symbols from the canonical bots.json manifest, in order.
+
+    Canonical config lives in tradingbot-bots/config (single source of
+    truth): sibling checkout first (local workspace), then the
+    build-injected bundled copy (Cloud Run image / CI overlay). Returns
+    [] when no manifest is readable.
+    """
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    candidates = [
+        root.parent / "tradingbot-bots" / "config" / "bots.json",
+        root / "config" / "bots.json",
+    ]
+    for candidate in candidates:
+        try:
+            bots = json.loads(candidate.read_text(encoding="utf-8")).get("bots", [])
+        except Exception:
+            continue
+        symbols = [
+            str(b.get("symbol")).upper()
+            for b in bots
+            if isinstance(b, dict) and b.get("enabled") and b.get("symbol")
+        ]
+        if symbols:
+            return symbols
+    return []
+
+
+def active_symbols() -> List[str]:
+    """ACTIVE_SYMBOLS (legacy fallback) union manifest-enabled symbols."""
+    merged = list(ACTIVE_SYMBOLS)
+    for sym in _manifest_enabled_symbols():
+        if sym not in merged:
+            merged.append(sym)
+    return merged
+
 HARD_SAFETY_CLAMPS = {
     "break_even_lock_r_multiple": (0.5, 2.0),
     "scale_out_target_r": (0.8, 3.0),
@@ -2016,7 +2056,7 @@ class AgentEfficiencyService:
         }
         result = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "active_bots": ACTIVE_SYMBOLS,
+            "active_bots": active_symbols(),
             "agent_count": len(_agent_scores),
             "fleet_health": fleet_health,
             "aggregate_alpha": {
