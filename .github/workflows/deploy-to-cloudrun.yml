@@ -28,6 +28,26 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # Canonical bot config lives in tradingbot-bots/config (single source
+      # of truth); config/ is build-injected here and never committed in
+      # this repo. Dispatch-triggered runs pin the exact config pair the
+      # VM just applied; other triggers use tradingbot-bots main HEAD.
+      - name: Checkout tradingbot-bots config (build-time only)
+        uses: actions/checkout@v4
+        with:
+          repository: PowerStreamCoder/tradingbot-bots
+          ref: "${{ github.event.client_payload.config_sha || 'main' }}"
+          path: .bots-src
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Overlay canonical bot config into ./config
+        run: |
+          mkdir -p config
+          cp .bots-src/config/bots.json config/bots.json
+          cp -r .bots-src/config/bots config/bots
+          cp -r .bots-src/config/profiles config/profiles
+          rm -rf .bots-src
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -75,11 +95,25 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # #594 Phase 2: bundled config/bots.json + config/bots/*.json +
-      # config/profiles/*.json in this repo are refreshed from
-      # tradingbot-bots/config/ by the config-sync PR flow (profiles carry
-      # e.g. dynamic_capital_utilization for bot-params enrichment);
-      # no config-repo checkout at deploy time.
+      # Canonical bot config lives in tradingbot-bots/config (single source
+      # of truth); config/ is build-injected here and never committed in
+      # this repo. Dispatch-triggered runs pin the exact config pair the
+      # VM just applied; other triggers use tradingbot-bots main HEAD.
+      - name: Checkout tradingbot-bots config (build-time only)
+        uses: actions/checkout@v4
+        with:
+          repository: PowerStreamCoder/tradingbot-bots
+          ref: "${{ github.event.client_payload.config_sha || 'main' }}"
+          path: .bots-src
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Overlay canonical bot config into ./config
+        run: |
+          mkdir -p config
+          cp .bots-src/config/bots.json config/bots.json
+          cp -r .bots-src/config/bots config/bots
+          cp -r .bots-src/config/profiles config/profiles
+          rm -rf .bots-src
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v2

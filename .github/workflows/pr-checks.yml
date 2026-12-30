@@ -32,6 +32,24 @@ jobs:
           path: tradingbot-tools
           token: ${{ secrets.PAT_TOKEN }}
 
+      # Canonical bot config lives in tradingbot-bots/config (single source
+      # of truth); config/ is build-injected here and never committed in
+      # this repo, so overlay it runner-side before running tests.
+      - name: Checkout tradingbot-bots config (build-time only)
+        uses: actions/checkout@v4
+        with:
+          repository: PowerStreamCoder/tradingbot-bots
+          path: .bots-src
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Overlay canonical bot config into ./config
+        run: |
+          mkdir -p config
+          cp .bots-src/config/bots.json config/bots.json
+          cp -r .bots-src/config/bots config/bots
+          cp -r .bots-src/config/profiles config/profiles
+          rm -rf .bots-src
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

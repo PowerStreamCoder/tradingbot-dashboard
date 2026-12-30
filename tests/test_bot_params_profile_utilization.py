@@ -54,10 +54,15 @@ def test_no_profile_or_missing_file_leaves_params_unchanged(tmp_path, monkeypatc
     assert main._inject_profile_utilization(params, "nvda") == params
 
 
-def test_bundled_profiles_carry_utilization():
-    root = Path(main.__file__).resolve().parent / "config" / "profiles"
+def test_canonical_profiles_carry_utilization():
+    # Canonical profiles live in tradingbot-bots/config/profiles; resolve
+    # via the same search dirs runtime uses (sibling, then the
+    # build-injected bundled copy in CI/Cloud Run).
+    roots = [Path(d) for d in main._profile_search_dirs()]
     for name in ("paper", "live"):
-        data = json.loads((root / f"{name}.json").read_text())
+        path = next((r / f"{name}.json" for r in roots if (r / f"{name}.json").exists()), None)
+        assert path is not None, f"{name} profile not found in {roots}"
+        data = json.loads(path.read_text())
         assert data["capital"]["dynamic_capital_utilization"] == 0.95
 
 
